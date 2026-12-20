@@ -419,6 +419,43 @@ def code_models(cfg):
     return dict({"normal": mid, "unfiltered": mid + "-unfiltered"}, **(cfg.get("code_models") or {}))
 
 
+_unf_store = None
+
+
+def unfiltered_ids():
+    """Ids of the configured models (models.json) that declare LoRA adapters, so "<id>-unfiltered" works for
+    them. Read from config, not from what is loaded: the Unfiltered switch is offered for a supported model
+    even while it is unloaded."""
+    global _unf_store
+    try:
+        if _unf_store is None:
+            from shiel.runtime import registry
+            _unf_store = registry.RegistryStore()
+        return list(_unf_store.lora_model_ids())
+    except Exception:  # noqa: BLE001  no registry (single-model setups) means no per-model support
+        return []
+
+
+def unfiltered_name(model):
+    """The api_proxy.py name that turns `model`'s adapter on ("<model>-unfiltered"), or None when the model
+    has no adapters. A name that already ends in "-unfiltered" is returned as is."""
+    if not model:
+        return None
+    if model.endswith("-unfiltered"):
+        return model
+    return model + "-unfiltered" if model in unfiltered_ids() else None
+
+
+def _model_for(prefs):
+    """The model name a session's prefs point the agent at: the picked model (or the default one), as its
+    "-unfiltered" name when Unfiltered is on and the model has adapters; with no model picked, the
+    code_models unfiltered name."""
+    m = (prefs or {}).get("model")
+    if (prefs or {}).get("unfiltered"):
+        return (unfiltered_name(m) or m) if m else code_models(_cfg)["unfiltered"]
+    return m or code_models(_cfg)["normal"]
+
+
 def _agents_cfg():
     c = _cfg.get("code_agents")
     return c if isinstance(c, dict) else {}
@@ -548,7 +585,12 @@ def _validate_prefs_patch(raw):
             if not isinstance(val, str) or not _MODEL_ID_RE.fullmatch(val):
                 return None, "Invalid model identifier."
             if "unfiltered" not in patch:
-                patch["unfiltered"] = (val == code_models(_cfg).get("unfiltered"))
+                # a "-unfiltered" name is the switch on; a model without adapters turns it off; a model with
+                # adapters leaves it as it is (the page sends both together)
+                if val.endswith("-unfiltered"):
+                    patch["unfiltered"] = True
+                elif unfiltered_name(val) is None:
+                    patch["unfiltered"] = False
     elif "unfiltered" in patch and isinstance(patch["unfiltered"], bool):
         patch["model"] = ""
     return patch, None
@@ -623,6 +665,16 @@ def _picker_models(admin):
 
 
 def _agent_models(name, admin):
+    """_agent_model_ids plus "unfiltered_models": the ids in that menu whose configured model has LoRA adapters
+    (the page offers the Unfiltered switch for those, even while the model is unloaded)."""
+    out = _agent_model_ids(name, admin)
+    if out.get("models"):
+        lora = set(unfiltered_ids())
+        out["unfiltered_models"] = [m for m in out["models"] if m in lora]
+    return out
+
+
+def _agent_model_ids(name, admin):
     """{"models": [ids]} for an agent's model menu in /api/code/status ({"models": None}: no menu); the page
     names them from the same /api/config list as Chat's model menu. Shiel Code takes any proxy model; Claude Code
     takes local models and Anthropic's (the proxy has no Messages API for other providers), or its own list
@@ -762,7 +814,7 @@ def hub():
             _hub = code_bridge.Hub(agents(), on_install=_logged_install, on_activity=_activity,
                                    prefs=FilePrefs(os.path.join(code_home(), "session-prefs.json")),
                                    summaries=FileSummaries(os.path.join(code_home(), "compact-summaries.json")),
-                                   models=code_models(_cfg), ceiling=_session_ceiling, agent_of=_agent_of,
+                                   models=code_models(_cfg), unfiltered_of=unfiltered_name, ceiling=_session_ceiling, agent_of=_agent_of,
                                    cwd_of=_cwd_of, prepare_cwd=_prepare_cwd)
         return _hub
 
@@ -1455,7 +1507,7 @@ def _environment(h, sid, project, admin, owner):
     model = None
     if a is not None:
         if (s.prefs or {}).get("model"):
-            model = s.prefs["model"]
+            model = _model_for(s.prefs)
         elif s.applied.get("model"):
             model = s.applied["model"]
         elif a.name == "claude":
@@ -1793,8 +1845,7 @@ def handle(h, method, path, query, email, owner, read_json):
                     if hub().get(sid) is None and ("model" in patch or "unfiltered" in patch):
                         a = hub().adapter_for(sid)
                         if a.capabilities.get("models"):
-                            m_val = (code_models(_cfg)["unfiltered"] if prefs.get("unfiltered")
-                                     else (prefs.get("model") or code_models(_cfg)["normal"]))
+                            m_val = _model_for(prefs)
                             try:
                                 a.set_model(sid, m_val)
                             except (code_bridge.DaemonDown, RuntimeError):

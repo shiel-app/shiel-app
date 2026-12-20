@@ -351,6 +351,18 @@ class Settings(Bridge):
                          {"mode": "auto", "effort": "low", "unfiltered": True})
         self.assertEqual(cb.clean_prefs({"uncensored": True})["unfiltered"], True)
 
+    def test_unfiltered_with_a_picked_model_uses_its_unfiltered_name(self):
+        self.hub.unfiltered_of = lambda m: m + "-unfiltered" if m == "gemma" else None
+        self.fake.settings.clear()
+        self.hub.set_prefs("s1", {"model": "gemma", "unfiltered": True})
+        self.assertIn(("model", "gemma-unfiltered"), self.fake.settings)
+        self.fake.settings.clear()
+        self.hub.set_prefs("s1", {"model": "other"})      # no adapters: the plain model
+        self.assertIn(("model", "other"), self.fake.settings)
+        self.fake.settings.clear()
+        self.hub.set_prefs("s1", {"model": ""})           # none picked: the default Unfiltered name
+        self.assertIn(("model", "qwen4-35b-a3b-unfiltered"), self.fake.settings)
+
     def test_unfiltered_switches_model_then_effort(self):
         self.fake.settings.clear()
         prefs = self.hub.set_prefs("s1", {"unfiltered": True, "effort": "low", "mode": "bogus"})

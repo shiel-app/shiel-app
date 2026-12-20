@@ -474,5 +474,35 @@ class DiscoverLocalModelsTests(unittest.TestCase):
         self.assertGreater(specs[0].est_total_gb, 10.0)
 
 
+class UnfilteredNameTests(unittest.TestCase):
+    """"<model>-unfiltered" resolves for any configured model with LoRA adapters (Code's Unfiltered switch)."""
+
+    def _store(self, tmp, aliases=None):
+        path = os.path.join(tmp, "models.json")
+        lora = {"adapters": [{"id": "a", "path": "/x/a.gguf"}], "active": "a"}
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"models": {"m-lora": {"name": "M", "engine": "llama", "lora": lora},
+                                  "m-plain": {"name": "P", "engine": "llama"}},
+                       "aliases": aliases or {}}, f)
+        return registry.RegistryStore(config_path=path, stack_path=os.path.join(tmp, "stack.json"),
+                                      webui_path=os.path.join(tmp, "webui.json"),
+                                      api_proxy_path=os.path.join(tmp, "api-proxy.json"))
+
+    def test_resolves_for_models_with_adapters_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            spec, lora, rid = store.resolve("m-lora-unfiltered")
+            self.assertEqual((spec.id, rid, lora), ("m-lora", "m-lora", [{"id": 0, "scale": 1.0}]))
+            spec, lora, rid = store.resolve("m-plain-unfiltered")
+            self.assertIsNone(spec)
+            self.assertIsNone(lora)
+            self.assertEqual(store.lora_model_ids(), ["m-lora"])
+
+    def test_explicit_alias_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp, {"m-lora-unfiltered": {"model": "m-lora", "lora": [{"id": 0, "scale": 0.5}]}})
+            self.assertEqual(store.resolve("m-lora-unfiltered")[1], [{"id": 0, "scale": 0.5}])
+
+
 if __name__ == "__main__":
     unittest.main()

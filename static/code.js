@@ -259,7 +259,11 @@
       onSelect: (v) => setPrefs({ effort: v }),
     });
     els.unf = h("button", { type: "button", class: "pill toggle code-unf code-fold", "aria-pressed": "false", hidden: true }, h("span", { class: "knob", "aria-hidden": "true" }), "Unfiltered");
-    els.unf.onclick = () => setPrefs({ unfiltered: els.unf.getAttribute("aria-pressed") !== "true" });
+    els.unf.onclick = () => {
+      // with a model that has adapters, name it too, so the switch turns that model's adapter on (and off)
+      const eff = unfModel();
+      setPrefs({ unfiltered: els.unf.getAttribute("aria-pressed") !== "true", ...(eff ? { model: eff } : {}) });
+    };
     els.modelPill = h("button", { type: "button", class: "pill menu-pill code-model-pill code-fold", "aria-label": "Model", "aria-haspopup": "listbox", "aria-expanded": "false", hidden: true },
       h("span", { class: "menu-val", text: "Model" }), svg(ICON.chev));
     els.modelMenu = window.appShell.pillMenu(els.modelPill, {
@@ -267,7 +271,7 @@
       options: [],
       value: "",
       search: window.appShell.modelSearch || 6,   // the same search field as Chat's model menu
-      onSelect: (v) => setPrefs({ model: v }),
+      onSelect: (v) => setPrefs({ model: v, ...(st.prefs.unfiltered ? { unfiltered: unfSupports(v) } : {}) }),
     });
     // phones: Branch, Agent, Thinking, Model and Unfiltered fold into this one pill, which opens a sheet listing them
     // (code.css hides the folded pills at <= 860px; they stay in the DOM, so their menus and state work as ever)
@@ -789,6 +793,18 @@
     };
     els.suggest.replaceChildren(btn);
   }
+  // Unfiltered is offered for a model whose config has LoRA adapters (the agent's unfiltered_models), loaded or not
+  function unfSupports(model, agent) {
+    const a = agent || agentOf(st.sid ? (st.sessAgent || st.agent) : st.agent);
+    return !!model && (a?.unfiltered_models || []).includes(model);
+  }
+  // the model the switch applies to: the picked one, else the agent's first; "" when it has no adapters
+  function unfModel() {
+    const a = agentOf(st.sid ? (st.sessAgent || st.agent) : st.agent);
+    const models = a?.models || [];
+    const eff = st.prefs.model && models.includes(st.prefs.model) ? st.prefs.model : models[0];
+    return unfSupports(eff, a) ? eff : "";
+  }
   function paintPrefs() {
     const p = st.prefs;
     const caps = capsNow();
@@ -820,8 +836,13 @@
       els.modelMenu.setValue(p.model && models.includes(p.model) ? p.model : models[0]);
     }
     const supportsUnf = caps ? (caps.models && caps.unfiltered !== false) : true;
-    els.unf.hidden = (!st.lora && !p.unfiltered) || !supportsUnf;
-    els.unf.setAttribute("aria-pressed", String(!!p.unfiltered));
+    // an agent with a model menu: by the selected model's config; otherwise (or when no model anywhere has
+    // adapters in config) by whether the model server has an adapter loaded
+    const byModel = models.length > 0 && (curAgent?.unfiltered_models || []).length > 0;
+    const unfOn = byModel ? !!unfModel() : !!st.lora;
+    if (byModel && !unfOn && p.unfiltered) p.unfiltered = false;   // the selected model has no adapters: off
+    els.unf.hidden = (!unfOn && !(p.unfiltered && !byModel)) || !supportsUnf;
+    els.unf.setAttribute("aria-pressed", String(!!p.unfiltered && !els.unf.hidden));
     paintHead(); paintSuggest(); paintRowEnd();
   }
   async function setPrefs(patch) {

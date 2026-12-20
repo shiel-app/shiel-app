@@ -1104,7 +1104,21 @@ class RegistryStore:
                 if nxt == cur:
                     break
                 cur = nxt
+            # "<model>-unfiltered" for any configured model with LoRA adapters (Code mode's Unfiltered switch):
+            # that model with the adapter slot on. Explicit aliases (followed above) win.
+            if not seen and cur.endswith("-unfiltered") and cur not in self._models:
+                base = cur[:-len("-unfiltered")]
+                spec = self._models.get(base)
+                if spec is not None and lora_adapters(spec.lora):
+                    return base, [{"id": 0, "scale": 1.0}]
             return cur, lora
+
+    def lora_model_ids(self):
+        """Ids of the configured models that declare LoRA adapters, so they can serve "<id>-unfiltered"
+        (from config, whether or not the model is loaded)."""
+        with self._lock:
+            self.reload()
+            return [m.id for m in self._models.values() if lora_adapters(m.lora)]
 
     def resolve(self, name_or_alias):
         """Resolve a model id or alias to `(ModelSpec | None, lora_override | None, resolved_id)`."""

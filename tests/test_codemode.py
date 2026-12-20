@@ -493,6 +493,25 @@ class AgentColumn(unittest.TestCase):
 
 
 class Prefs(Base):
+    def test_unfiltered_follows_the_models_config_not_what_is_loaded(self):
+        with mock.patch.object(codemode, "unfiltered_ids", return_value=["gemma", "qwen4-35b-a3b"]):
+            self.assertEqual(codemode.unfiltered_name("gemma"), "gemma-unfiltered")
+            self.assertEqual(codemode.unfiltered_name("gemma-unfiltered"), "gemma-unfiltered")
+            self.assertIsNone(codemode.unfiltered_name("openai/gpt"))
+            # picking a model with adapters leaves the switch alone; one without turns it off
+            self.assertNotIn("unfiltered", codemode._validate_prefs_patch({"model": "gemma"})[0])
+            self.assertIs(codemode._validate_prefs_patch({"model": "openai/gpt"})[0]["unfiltered"], False)
+            self.assertIs(codemode._validate_prefs_patch({"model": "gemma-unfiltered"})[0]["unfiltered"], True)
+            patch = codemode._validate_prefs_patch({"model": "gemma", "unfiltered": True})[0]
+            self.assertEqual((patch["model"], patch["unfiltered"]), ("gemma", True))
+            self.assertEqual(codemode._model_for({"model": "gemma", "unfiltered": True}), "gemma-unfiltered")
+            self.assertEqual(codemode._model_for({"model": "openai/gpt", "unfiltered": True}), "openai/gpt")
+            self.assertEqual(codemode._model_for({"unfiltered": True}), codemode.code_models(codemode._cfg)["unfiltered"])
+            with mock.patch.object(codemode, "_agent_model_ids", return_value={"models": ["gemma", "openai/gpt"]}):
+                self.assertEqual(codemode._agent_models("native", True),
+                                 {"models": ["gemma", "openai/gpt"], "unfiltered_models": ["gemma"]})
+
+
     def test_file_prefs_roundtrip(self):
         fp = codemode.FilePrefs(os.path.join(self.code_home, "p.json"))
         self.assertIsNone(fp.get("a"))

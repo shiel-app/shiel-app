@@ -8,6 +8,7 @@ pre-releases.
 
 ## [Unreleased]
 
+- Code mode offers the Unfiltered switch for any selected model that has LoRA adapters in `models.json`, whether or not it is loaded (it used to appear only while the model server had an adapter loaded). Unfiltered stays on when you change to another model with adapters and turns off for one without; the agent is pointed at `<model>-unfiltered`, which the registry now resolves for every configured model with adapters (an explicit alias of that name still wins). `/api/code/status` lists them per agent as `unfiltered_models`.
 - The model proxy can record every model exchange (request messages, reply text, reasoning, tool calls, token usage, time to first token, Context Guard changes) to a daily JSON Lines file when `SHIEL_TRACE_DIR` is set; it is off by default and never records API keys
 - Admin > System > Providers: paste an OpenAI, Anthropic, Google Gemini, OpenRouter or other OpenAI-compatible API key, pick the models to offer, and they appear in Chat, Code and the API as models that go outside; the key stays on this computer and the model proxy adds it (`providers.json`)
 - The privacy indicator moved from the composer to the top bar as an icon button (a lock, a globe, or a question mark), and the Details panel now has a Privacy section listing what stays on this computer and what goes outside.

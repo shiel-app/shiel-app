@@ -219,7 +219,7 @@ class Hub:
     agent_of: session id -> the agent recorded for it (None: the default)."""
 
     def __init__(self, agents, on_install=None, prefs=None, models=None, on_activity=None, ceiling=None,
-                 agent_of=None, cwd_of=None, prepare_cwd=None, summaries=None):
+                 agent_of=None, cwd_of=None, prepare_cwd=None, summaries=None, unfiltered_of=None):
         self.agents = dict(agents) if isinstance(agents, dict) else {agents.name: agents}
         self.default = next(iter(self.agents))
         self.agent_of = agent_of
@@ -230,6 +230,7 @@ class Hub:
         self.ceiling = ceiling           # session id -> highest permission mode its owner may use (None: no cap)
         self.prefs = prefs or MemoryPrefs()
         self.summaries = summaries or MemorySummaries()
+        self.unfiltered_of = unfiltered_of   # model -> its "-unfiltered" name, or None when it has no adapters
         self.models = dict({"normal": "qwen4-35b-a3b", "unfiltered": "qwen4-35b-a3b-unfiltered"}, **(models or {}))
         self.sessions = {}
         self.lock = threading.Lock()
@@ -331,7 +332,9 @@ class Hub:
         caps = a.capabilities
         if caps.get("models"):
             if caps.get("unfiltered", True) and s.prefs.get("unfiltered"):
-                model = self.models["unfiltered"]
+                picked = s.prefs.get("model")
+                model = (self.unfiltered_of(picked) or picked) if (picked and self.unfiltered_of) \
+                    else self.models["unfiltered"]
             elif s.prefs.get("model"):
                 model = s.prefs["model"]
             else:
