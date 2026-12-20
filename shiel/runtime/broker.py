@@ -401,6 +401,9 @@ def _engine_kwargs_from_policy(pol: dict[str, Any], default_key_file: str = "") 
     (where the broker keeps each oMLX model's settings and SSD cache, default `<user cache>/Shiel/omlx`;
     never `~/.omlx`), `omlx_memory_guard` (the fork's memory guard tier for every oMLX model: `safe`,
     `balanced`, `aggressive` (default), `off` or a ceiling in GB; a model's `pack_meta` `omlx_memory_guard` wins),
+    `omlx_port` (a fixed port for every oMLX server), `omlx_dashboard` (serve the /admin web UI) and
+    `omlx_app_link` (macOS: use the oMLX app's port and API key, which also turns the dashboard on; each can be
+    set per model in `pack_meta`, which wins),
     `api_key_file` (spawned servers require the master key; defaults to the config dir's `api-key`
     when that file exists, and `none` turns the key off), and
     `engine_log_dir` (each spawned engine logs to `<dir>/<model id>.log`), and `cache_ram_mib`
@@ -426,6 +429,9 @@ def _engine_kwargs_from_policy(pol: dict[str, Any], default_key_file: str = "") 
         default_key = os.path.expanduser(default_key_file) if default_key_file else hostos.config_path("api-key")
         if os.path.isfile(default_key):
             out["api_key_file"] = default_key
+    for key in ("omlx_port", "omlx_dashboard", "omlx_app_link"):
+        if pol.get(key) is not None:
+            out[key] = pol[key]   # kept as it is: a bad port is an error when the model starts
     raw = pol.get("cache_ram_mib")
     if isinstance(raw, (int, str)) and not isinstance(raw, bool) and str(raw).strip():
         try:
@@ -1097,6 +1103,28 @@ class ModelBroker:
 
     # ------------------------------------------------------------------ Turn Leases
 
+    @staticmethod
+    def _engine_key(worker: Any, spec: registry.ModelSpec) -> str:
+        """The key to send a running engine: one its launch chose (oMLX with the app link), else the model's own."""
+        fn = getattr(worker, "engine_api_key", None)
+        if callable(fn):
+            try:
+                key = fn(spec.id)
+            except Exception:
+                key = ""
+            if isinstance(key, str) and key:
+                return key
+        return spec.api_key
+
+    def engine_api_key(self, model_id: str) -> str:
+        """`_engine_key` for a model by id ("" when its engine uses the usual key). Never put it in a status or a log."""
+        worker = self._workers.get(model_id)
+        spec = self.registry.get_model(model_id)
+        if worker is None or spec is None:
+            return ""
+        key = self._engine_key(worker, spec)
+        return key if key != spec.api_key else ""
+
     def _make_turn_lease(
         self,
         spec: registry.ModelSpec,
@@ -1116,7 +1144,7 @@ class ModelBroker:
             resolved_model=resolved_model,
             endpoint_url=rt.endpoint_url,
             lora=lora_override,
-            api_key=spec.api_key,
+            api_key=self._engine_key(worker, spec),
             worker=worker,
             spec=spec,
             acquired_at=acquired_at,

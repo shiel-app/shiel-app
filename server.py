@@ -2581,9 +2581,9 @@ class Job:
                 c["function"]["arguments"] += fn.get("arguments") or ""
             if choice.get("finish_reason"):
                 finish = choice["finish_reason"]
-            t = j.get("timings") or {}
-            if t.get("predicted_per_second") and not quiet:
-                self.tps = t["predicted_per_second"]
+            gen_tps = telemetry.speed_from(j).get("gen_tps")   # llama "timings" or oMLX "usage"
+            if gen_tps and not quiet:
+                self.tps = gen_tps
             tok = telemetry.tokens_from(j)
             if tok:
                 round_tokens = tok

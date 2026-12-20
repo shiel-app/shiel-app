@@ -20,7 +20,7 @@ The `omlx` engine (the Shiel fork of oMLX, Apple Silicon): `path` is an MLX mode
 own `omlx serve` process. Nothing is read from or written to `~/.omlx`: the worker builds a base folder per model
 under `omlx_dir` (policy key `omlx_dir`, default `<user cache>/Shiel/omlx`), `<omlx_dir>/<model id>/`:
 
-    settings.json         host 127.0.0.1, the picked port, auth.api_key (the policy key file's key, when there
+    settings.json         host 127.0.0.1, the picked port (or the fixed omlx_port), auth.api_key (the policy key file's key, when there
                           is one; the file is mode 0600), model_dirs [models/], single_model_mode and
                           model_fallback (any model name reaches the one model), hf_cache_enabled false (the
                           Hugging Face cache is not scanned), memory (the fork's memory guard, see below),
@@ -29,15 +29,16 @@ under `omlx_dir` (policy key `omlx_dir`, default `<user cache>/Shiel/omlx`), `<o
     models/<model id>     a symlink to the model folder (the name oMLX serves it under)
     model_settings.json   for that model: is_pinned (oMLX loads it at startup, and GET /health answers 503
                           "loading" until it has: that is the only health probe, /v1/models answers earlier),
-                          is_default, max_context_window = ctx, mtp_enabled (always written, see below), and
-                          `lora_adapters`
+                          is_default, max_context_window = ctx, mtp_enabled (see below), and
+                          `lora_adapters` (removed when there are none; both files are merged, see below)
                           [{"name": adapter id, "path": omlx-lora folder, "scale": 0}] in the order of the
                           model's `lora` block (adapter ids 0, 1, ...; the default scale is 0, or the legacy
                           block's own `scale`)
     cache/                the paged SSD prefix cache
     logs/                 oMLX's own log
 
-and starts `<omlx_bin> serve --base-path <dir> --model-dir <dir>/models --host H --port P --headless`
+and starts `<omlx_bin> serve --base-path <dir> --model-dir <dir>/models --host H --port P --headless` (no `--headless`
+with the dashboard, see "App link")
 (`omlx_bin` in the policy, default `omlx`) plus the entry's `extra_args`. The API key is never put on the command
 line. A `lora` adapter that is a llama.cpp GGUF is converted by `lora_gguf.omlx_adapter_dir` first (cached next to
 the GGUF, keyed by its checksum); one that is already a folder is used as it is. If a conversion fails the model
@@ -67,6 +68,31 @@ that saved record, so the worker writes `mtp_enabled` explicitly: false unless t
 true`. (On an M1 Max MTP gave no decode speedup on Qwen4-35B-A3B and costs about 1.5 GB; llama.cpp entries have no
 equivalent key: they only name `--spec-type ngram-mod` in `extra_args`.)
 
+App link (opt-in, macOS): the oMLX Mac app only finds a server on its own port, and its Take Over then calls the
+admin API with its own key. Three settings (policy keys in `models.json`, each overridable per model in `pack_meta`,
+the entry wins) let the app manage Shiel's server: `omlx_port` (a fixed port, 1..65535; if it is busy at launch the
+usual ephemeral port is used and a warning is logged, never a failed load; an invalid value stops the launch),
+`omlx_dashboard` (true drops `--headless`, so the /admin web UI is served) and `omlx_app_link` (true implies
+`omlx_dashboard`; unless `omlx_port` is set it uses the app's `server.port` (default 8000), and it uses the app's
+`auth.api_key` as the engine's key). The app's settings.json is `<base>/settings.json`, where `<base>` is the path in
+`~/Library/Application Support/oMLX/base-path`, else `~/.omlx` (Shiel's own OMLX_BASE_PATH is not the app's). With no
+usable file or key the master key is kept and a note is logged (never the key); off macOS the link is ignored. The
+launch spec then carries `api_key`, kept as `procs[id]["engine_key"]`; `engine_api_key(model_id)` returns it and the
+broker puts it in the turn lease (`TurnLease.api_key`), so health checks, request forwarding, the guard's /props and
+/tokenize probes, compat probes, /v1/models and the /props, /lora-adapters passthrough all use it. It is never in
+/api/runtime/status or a log. The key is read at launch: if it is changed in the app or dashboard afterwards, Shiel
+gets 401s until the model reloads (the reload re-enforces the app's key). A fixed port counts as busy when anything
+listens on it, on any address.
+
+settings.json and model_settings.json are merged into what is on disk (the app and dashboard edit them), not
+rewritten: invalid JSON or a non-object file is replaced (logged). Enforced each launch: settings.json `version`,
+`server.host` and `port`, `model.model_dirs`, `model_dir`, `model_fallback`, `single_model_mode`, the `memory` guard
+keys, `scheduler.max_concurrent_requests`, `cache.enabled` and `ssd_cache_dir` (`ssd_cache_max_size` only when
+`pack_meta` sets it, else the saved value or the default), `auth.api_key`, `huggingface.hf_cache_enabled`; in
+model_settings.json `version` and this model's `max_context_window`, `is_pinned`, `is_default`, `lora_adapters` (the key
+is removed when Shiel has none, and a `lora_adapter` key always, since the fork rejects both) and `mtp_enabled` (only
+when `pack_meta` `mtp` is set; otherwise the saved value, else false). Other keys and models are left alone.
+
 Standard library + repo imports only.
 """
 from __future__ import annotations
@@ -78,6 +104,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -435,6 +462,101 @@ def omlx_memory_settings(value: Any, default: str = OMLX_MEMORY_GUARD) -> dict[s
     if tier not in OMLX_MEMORY_GUARD_TIERS:
         raise ValueError(f"oMLX memory guard must be one of {', '.join(OMLX_MEMORY_GUARD_TIERS)}, off or a number of GB, got {raw!r}")
     return {"prefill_memory_guard": True, "memory_guard_tier": tier}
+
+
+OMLX_APP_DEFAULT_BASE = "~/.omlx"   # the oMLX Mac app's base folder unless its base-path file names another
+OMLX_APP_BASE_PATH_FILE = "~/Library/Application Support/oMLX/base-path"
+OMLX_APP_DEFAULT_PORT = 8000
+
+
+def omlx_port_setting(value: Any) -> int | None:
+    """The fixed oMLX port a policy or `pack_meta` `omlx_port` asks for: None when unset, else an int 1..65535.
+    Anything else is a ValueError, so a typo stops the launch like the other bad oMLX settings."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool) or not (isinstance(value, int) or (isinstance(value, str) and value.strip().isdigit())):
+        raise ValueError(f"oMLX port (omlx_port) must be a whole number from 1 to 65535, got {value!r}")
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise ValueError(f"oMLX port (omlx_port) must be a whole number from 1 to 65535, got {value!r}")
+    return port
+
+
+def _omlx_is_mac() -> bool:
+    import hostos
+    return bool(hostos.IS_MAC)
+
+
+def omlx_app_settings() -> tuple[int, str]:
+    """(port, api key) the oMLX Mac app is configured with: its base folder is the path in the app's base-path
+    file, else `~/.omlx` (Shiel's own OMLX_BASE_PATH is not the app's), and settings.json there holds
+    `server.port` (default 8000) and `auth.api_key`. Raises OSError/ValueError when the file can't be used;
+    a missing key comes back as ""."""
+    base = OMLX_APP_DEFAULT_BASE
+    try:
+        with open(os.path.expanduser(OMLX_APP_BASE_PATH_FILE), encoding="utf-8") as f:
+            named = f.read().strip()
+        if named:
+            base = named
+    except OSError:
+        pass
+    with open(os.path.join(os.path.expanduser(base), "settings.json"), encoding="utf-8") as f:
+        doc = json.load(f)
+    if not isinstance(doc, dict):
+        raise ValueError("settings.json is not an object")
+    server = doc.get("server") if isinstance(doc.get("server"), dict) else {}
+    auth = doc.get("auth") if isinstance(doc.get("auth"), dict) else {}
+    try:
+        port = omlx_port_setting(server.get("port")) or OMLX_APP_DEFAULT_PORT
+    except ValueError:
+        port = OMLX_APP_DEFAULT_PORT
+    key = auth.get("api_key")
+    return port, key.strip() if isinstance(key, str) else ""
+
+
+def _port_is_free(host: str, port: int) -> bool:
+    """Whether nothing listens on `port`, on any address: a wildcard bind (no SO_REUSEADDR, which on macOS would
+    let a loopback bind coexist with a 0.0.0.0 listener) and a connect to `host` must both fail to find one."""
+    v6 = ":" in host
+    family = socket.AF_INET6 if v6 else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.bind(("::" if v6 else "0.0.0.0", int(port)))
+    except OSError:
+        return False
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.3)
+            return sock.connect_ex((host, int(port))) != 0
+    except OSError:
+        return True
+
+
+def _read_json_object(path: str) -> dict[str, Any]:
+    """The JSON object in `path`, or {} when it is missing, unreadable, not JSON or not an object (the last three are
+    logged: the file is then replaced)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        log.warning("oMLX settings file %s is unreadable (%s); replacing it", path, exc.__class__.__name__)
+        return {}
+    if not isinstance(doc, dict):
+        log.warning("oMLX settings file %s is not a JSON object; replacing it", path)
+        return {}
+    return doc
+
+
+def _deep_merge(base: dict[str, Any], owned: dict[str, Any]) -> dict[str, Any]:
+    """`base` with every key of `owned` set in it (nested objects merged, anything else replaced)."""
+    for k, v in owned.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            _deep_merge(base[k], v)
+        else:
+            base[k] = v
+    return base
 
 
 def _omlx_convert_adapter(path: str, base_meta: dict[str, Any]) -> str:
@@ -930,6 +1052,9 @@ class StandaloneProcessWorker(EngineWorker):
         omlx_bin: str = "omlx",
         omlx_dir: str = "",
         omlx_memory_guard: str = "",
+        omlx_port: Any = None,
+        omlx_dashboard: Any = None,
+        omlx_app_link: Any = None,
         adapter_fn=None,
         paths: dict[str, str] | None = None,
         api_key_file: str | None = None,
@@ -955,6 +1080,9 @@ class StandaloneProcessWorker(EngineWorker):
         self.omlx_bin = omlx_bin
         self.omlx_dir = os.path.expanduser(str(omlx_dir or "")) or _omlx_default_dir()
         self.omlx_memory_guard = str(omlx_memory_guard or "").strip()
+        self.omlx_port = omlx_port            # policy defaults for the app link (a model's pack_meta wins)
+        self.omlx_dashboard = omlx_dashboard
+        self.omlx_app_link = omlx_app_link
         self._adapter_fn = adapter_fn or _omlx_convert_adapter
         self._explicit_paths = dict(paths) if paths else None
         self._temp_root: str | None = None
@@ -1187,6 +1315,41 @@ class StandaloneProcessWorker(EngineWorker):
         memory = omlx_memory_settings(guard if guard not in (None, "") else (self.omlx_memory_guard or None))
         name = omlx_served_name(model_id)
         key = str(_spec_get(spec, "api_key", "") or self.api_key or "")
+
+        def option(k: str, policy: Any) -> Any:   # the model's entry wins over the policy
+            v = pack_meta.get(k)
+            return policy if v is None or (isinstance(v, str) and not v.strip()) else v
+
+        from shiel.runtime.registry import omlx_flag  # lazy: registry pulls in setup/hw probes
+        want_port = omlx_port_setting(option("omlx_port", self.omlx_port))
+        app_link = omlx_flag(option("omlx_app_link", self.omlx_app_link))
+        dashboard = omlx_flag(option("omlx_dashboard", self.omlx_dashboard))
+        engine_key = ""   # set only when the engine's key is not the one every other engine gets
+        if app_link:
+            if not _omlx_is_mac():
+                log.info("oMLX app link ignored: the oMLX app exists on macOS only")
+                app_link = False
+            else:
+                dashboard = True
+                try:
+                    app_port, app_key = omlx_app_settings()
+                except (OSError, ValueError) as exc:
+                    log.info("oMLX app link: the oMLX app's settings.json is not usable (%s); "
+                             "using Shiel's key and the usual port", exc.__class__.__name__)
+                else:
+                    if want_port is None:
+                        want_port = app_port
+                    if app_key:
+                        key = engine_key = app_key
+                    else:
+                        log.info("oMLX app link: the oMLX app's settings.json has no API key; using Shiel's key")
+        if want_port is not None and want_port != int(port):
+            if _port_is_free(self.host, want_port):
+                port = want_port
+            else:
+                log.warning("oMLX port %d is busy; %r starts on port %d instead", want_port, model_id, int(port))
+        elif want_port is not None:
+            port = want_port
         url = f"http://{self.host}:{int(port)}"
 
         base = os.path.join(self.omlx_dir, name)
@@ -1203,33 +1366,56 @@ class StandaloneProcessWorker(EngineWorker):
         if not os.path.lexists(link):
             os.symlink(target, link)
 
-        from shiel.runtime.registry import omlx_flag  # lazy: registry pulls in setup/hw probes
         adapters = self._omlx_adapters(spec, target, model_id)
-        _write_private_json(os.path.join(base, "settings.json"), {
+        # The files are merged into what is there (the oMLX app and dashboard write them too): what Shiel's
+        # admission and routing depend on is set every launch, everything else the user changed is kept.
+        settings_path = os.path.join(base, "settings.json")
+        settings = _deep_merge(_read_json_object(settings_path), {
             "version": OMLX_SETTINGS_VERSION,
-            "server": {"host": self.host, "port": int(port), "log_level": "info"},
+            "server": {"host": self.host, "port": int(port)},
             "model": {"model_dirs": [models_dir], "model_dir": models_dir, "model_fallback": True,
                       "single_model_mode": True},
             "memory": memory,
             "scheduler": {"max_concurrent_requests": parallel},
-            "cache": {"enabled": True, "ssd_cache_dir": cache_dir,
-                      "ssd_cache_max_size": str(pack_meta.get("ssd_cache_max_size") or OMLX_SSD_CACHE_MAX)},
+            "cache": {"enabled": True, "ssd_cache_dir": cache_dir},
             "auth": {"api_key": key or None},
             "huggingface": {"hf_cache_enabled": False},
         })
-        # mtp_enabled is always written: oMLX turns MTP on by itself only for a model that has no saved settings
-        # yet, and this file is the saved settings. Off unless the entry asks (pack_meta "mtp": true).
-        model_settings: dict[str, Any] = {"max_context_window": ctx, "is_pinned": True, "is_default": True,
-                                          "mtp_enabled": omlx_flag(pack_meta.get("mtp"))}
+        settings["server"].setdefault("log_level", "info")
+        if memory.get("memory_guard_tier") != "custom":
+            settings["memory"].pop("memory_guard_custom_ceiling_gb", None)   # a stale ceiling from an earlier choice
+        if pack_meta.get("ssd_cache_max_size"):
+            settings["cache"]["ssd_cache_max_size"] = str(pack_meta["ssd_cache_max_size"])
+        else:
+            settings["cache"].setdefault("ssd_cache_max_size", OMLX_SSD_CACHE_MAX)
+        _write_private_json(settings_path, settings)
+
+        ms_path = os.path.join(base, "model_settings.json")
+        ms_doc = _read_json_object(ms_path)
+        models = ms_doc.get("models") if isinstance(ms_doc.get("models"), dict) else {}
+        model_settings = models.get(name) if isinstance(models.get(name), dict) else {}
+        model_settings.update({"max_context_window": ctx, "is_pinned": True, "is_default": True})
+        # mtp_enabled: oMLX turns MTP on by itself only for a model that has no saved settings yet, and this file is
+        # the saved settings. The entry's pack_meta "mtp" decides when it is set; otherwise the saved value stays
+        # (false when there is none).
+        if pack_meta.get("mtp") is not None:
+            model_settings["mtp_enabled"] = omlx_flag(pack_meta.get("mtp"))
+        else:
+            model_settings["mtp_enabled"] = omlx_flag(model_settings.get("mtp_enabled"))
+        model_settings.pop("lora_adapter", None)   # the fork rejects it next to lora_adapters
         if adapters:
             model_settings["lora_adapters"] = adapters
-        _write_private_json(os.path.join(base, "model_settings.json"), {
-            "version": OMLX_MODEL_SETTINGS_VERSION, "models": {name: model_settings},
-        })
+        else:
+            model_settings.pop("lora_adapters", None)
+        models[name] = model_settings
+        ms_doc.update({"version": OMLX_MODEL_SETTINGS_VERSION, "models": models})
+        _write_private_json(ms_path, ms_doc)
 
         exe = str(_spec_get(spec, "bin") or self._bin_for_engine("omlx", pack_meta))
         argv = [exe, "serve", "--base-path", base, "--model-dir", models_dir,
-                "--host", self.host, "--port", str(int(port)), "--headless"]
+                "--host", self.host, "--port", str(int(port))]
+        if not dashboard:
+            argv.append("--headless")   # no /admin web dashboard
         argv.extend(extra_args)
         env = {"OMLX_BASE_PATH": base, "HF_HUB_OFFLINE": "1"}
         env.update(pack_meta.get("env") or {})
@@ -1241,11 +1427,21 @@ class StandaloneProcessWorker(EngineWorker):
             "health_only": True,   # /v1/models answers before the pinned model has loaded; /health doesn't
             "api_base": url,
             "cleanup_cmd": None,
+            "port": int(port),
+            **({"api_key": engine_key} if engine_key else {}),   # the oMLX app's key: not Shiel's
         }
 
-    def _headers_for(self, spec: Any = None) -> dict[str, str]:
-        key = str(_spec_get(spec, "api_key", "") or self.api_key or "")
+    def _headers_for(self, spec: Any = None, engine_key: str = "") -> dict[str, str]:
+        """Auth headers for an engine: `engine_key` (a key the launch chose, see the app link) else the model's own
+        key, else the master key."""
+        key = str(engine_key or _spec_get(spec, "api_key", "") or self.api_key or "")
         return _auth_headers(key)
+
+    def engine_api_key(self, model_id: str) -> str:
+        """The key a running engine requires when it is not the usual one (the oMLX app link's), else "". Read
+        without the worker lock: a load holds it for minutes."""
+        entry = self.procs.get(model_id)
+        return str(entry.get("engine_key") or "") if isinstance(entry, dict) else ""
 
     def _wait_healthy(
         self,
@@ -1312,10 +1508,12 @@ class StandaloneProcessWorker(EngineWorker):
 
             port = int(self._pick_port(self.host))
             launch = self._build_launch_spec(spec, port)
+            port = int(launch.get("port") or port)   # oMLX may run on a fixed port
             api_base = launch["api_base"]
             health_url = launch["health_url"]
             cleanup_cmd = launch.get("cleanup_cmd")
-            headers = self._headers_for(spec)
+            engine_key = str(launch.get("api_key") or "")
+            headers = self._headers_for(spec, engine_key)
 
             popen_kw: dict[str, Any] = {"env": launch.get("env") or None, "cwd": launch.get("working_dir")}
             if self.log_dir:
@@ -1347,6 +1545,7 @@ class StandaloneProcessWorker(EngineWorker):
                 "health_url": health_url,
                 "health_only": health_only,
                 "cleanup_cmd": cleanup_cmd,
+                "engine_key": engine_key,
             }
             return api_base
 
@@ -1436,7 +1635,7 @@ class StandaloneProcessWorker(EngineWorker):
                                 proc,
                                 entry["health_url"],
                                 entry["url"],
-                                self._headers_for(entry.get("spec")),
+                                self._headers_for(entry.get("spec"), entry.get("engine_key") or ""),
                                 timeout_s,
                                 model_id,
                                 bool(entry.get("health_only")),
@@ -1504,7 +1703,7 @@ class StandaloneProcessWorker(EngineWorker):
             proc = entry.get("proc")
             if proc is None or proc.poll() is not None or entry.get("checkpointed"):
                 return False
-            headers = self._headers_for(entry.get("spec"))
+            headers = self._headers_for(entry.get("spec"), entry.get("engine_key") or "")
             status, _ = self._http("GET", entry["health_url"], None, headers, 3.0)
             if not (200 <= status < 400):
                 return False
@@ -1648,6 +1847,9 @@ _STANDALONE_KWARGS = {
     "omlx_bin",
     "omlx_dir",
     "omlx_memory_guard",
+    "omlx_port",
+    "omlx_dashboard",
+    "omlx_app_link",
     "adapter_fn",
     "paths",
     "api_key_file",

@@ -815,15 +815,19 @@ class Handler(BaseHTTPRequestHandler):
         # Other endpoints (e.g. /slots, /props, /metrics) route to a loaded worker or fallback upstream.
         endpoint = cfg["upstream"]
         loaded_ep = None
+        loaded_key = ""
         try:
             st = broker.status()
-            loaded_ep = next(
-                (m.get("endpoint_url") for m in st.get("models", [])
+            loaded = next(
+                (m for m in st.get("models", [])
                  if m.get("state") == "loaded" and m.get("endpoint_url")),
                 None,
             )
+            loaded_ep = loaded.get("endpoint_url") if loaded else None
             if loaded_ep:
                 endpoint = loaded_ep
+                if hasattr(broker, "engine_api_key"):
+                    loaded_key = broker.engine_api_key(loaded.get("model_id")) or ""
         except Exception:
             pass
 
@@ -837,7 +841,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json_response(200, listing)
 
         headers = {k: v for k, v in self.headers.items() if k.lower() not in SKIP_REQUEST}
-        if self._account and master:
+        if loaded_key:   # the loaded engine wants its own key (oMLX app link), not the caller's or the master key
+            headers = {k: v for k, v in headers.items() if k.lower() not in ("authorization", "x-api-key")}
+            headers["Authorization"] = f"Bearer {loaded_key}"
+        elif self._account and master:
             headers = {k: v for k, v in headers.items() if k.lower() not in ("authorization", "x-api-key")}
             headers["Authorization"] = f"Bearer {master}"
         if body or self.command in ("POST", "PUT", "PATCH"):
@@ -864,7 +871,9 @@ class Handler(BaseHTTPRequestHandler):
             spec = broker.registry.get_model(m.get("model_id"))
             if spec is not None and spec.provider:
                 continue   # a provider's own model list is not Shiel's: the admin chose which of its models to offer
-            ep_key = _upstream_key(ep, spec.api_key if spec else "", master, spec.engine if spec else "")
+            own_key = (broker.engine_api_key(m.get("model_id")) if hasattr(broker, "engine_api_key") else "") \
+                or (spec.api_key if spec else "")   # an engine with its own key (oMLX app link) first
+            ep_key = _upstream_key(ep, own_key, master, spec.engine if spec else "")
             try:
                 conn, base_path = _open_http_connection(ep, timeout=2)
                 try:

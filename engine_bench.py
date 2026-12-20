@@ -1468,6 +1468,13 @@ def _measure_chat_completion(api_base, model_id, prompt, max_tokens, api_key="",
         if tg_ts <= 0 and g_n > 0 and decode_ms > 0:
             tg_ts = g_n / (decode_ms / 1000.0)
         ttft_ms = prompt_ms
+    if isinstance(data, dict) and (tg_ts <= 0 or pp_ts <= 0 or ttft_ms <= 0):
+        # oMLX reports its speeds in "usage" instead of "timings".
+        from shiel.ops import telemetry
+        sp = telemetry.speed_from(data)
+        tg_ts = tg_ts or sp.get("gen_tps", 0.0)
+        pp_ts = pp_ts or sp.get("prompt_tps", 0.0)
+        ttft_ms = ttft_ms or sp.get("ttft_s", 0.0) * 1000.0
     if tg_ts <= 0:
         comp_toks = int((usage or {}).get("completion_tokens") or 0)
         if comp_toks <= 0:

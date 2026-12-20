@@ -89,6 +89,53 @@ def device_of(ua):
     return f"{browser} on {os_name}" if os_name else browser
 
 
+def _num(v):
+    """A positive float, or None for anything missing, zero, negative, non-finite or non-numeric."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f > 0 and f == f and f != float("inf") else None
+
+
+def speed_from(obj):
+    """Speed figures from a model reply or stream chunk: {} when it carries none, else any of
+    "gen_tps" (tokens/s generated), "prompt_tps" (tokens/s of the prompt that was computed),
+    "ttft_s" (seconds to the first token), "cached" (prompt tokens read from the cache) and
+    "prompt_n" (prompt tokens computed, cache excluded). Keys are absent when unknown.
+    llama-server reports them in "timings" (prompt_per_second, predicted_per_second, prompt_ms,
+    cache_n, prompt_n); the oMLX engine in "usage" (generation_tokens_per_second,
+    prompt_tokens_per_second, time_to_first_token or prompt_eval_duration,
+    prompt_tokens_details.cached_tokens), in the final stream chunk (empty "choices", sent when
+    stream_options.include_usage is set) and in a non-streaming reply. "timings" wins when both
+    are present; an all-zero usage block yields {}."""
+    out = {}
+    if not isinstance(obj, dict):
+        return out
+    t = obj.get("timings")
+    if isinstance(t, dict):
+        for key, v in (("gen_tps", _num(t.get("predicted_per_second"))),
+                       ("prompt_tps", _num(t.get("prompt_per_second"))),
+                       ("ttft_s", (_num(t.get("prompt_ms")) or 0) / 1000 or None),
+                       ("cached", int(_num(t.get("cache_n")) or 0) or None),
+                       ("prompt_n", int(_num(t.get("prompt_n")) or 0) or None)):
+            if v:
+                out[key] = v
+    u = obj.get("usage")
+    if isinstance(u, dict):
+        cached = int(_num((u.get("prompt_tokens_details") or {}).get("cached_tokens")) or 0) \
+            if isinstance(u.get("prompt_tokens_details"), dict) else 0
+        total = int(_num(u.get("prompt_tokens")) or 0)
+        for key, v in (("gen_tps", _num(u.get("generation_tokens_per_second"))),
+                       ("prompt_tps", _num(u.get("prompt_tokens_per_second"))),
+                       ("ttft_s", _num(u.get("time_to_first_token")) or _num(u.get("prompt_eval_duration"))),
+                       ("cached", cached or None),
+                       ("prompt_n", max(total - cached, 0) or None)):
+            if v and key not in out:
+                out[key] = v
+    return out
+
+
 def tokens_from(obj):
     """(prompt, cached, completion) from a model reply or stream chunk, or None.
     llama-server's "timings" are preferred (prompt_n excludes the cached part); else OpenAI or
