@@ -24,6 +24,12 @@ Which agents are on (webui.json; without it only "qwen", as before):
   "code_subagents":  {"enabled": true, "max_parallel": 2, "slots": 2}: the scout/builder/checker subagent roles
                      and how many run at once (code_subagents.py)
 
+Sub-sessions (code_subsessions.py): an agent can start a session of its own under the current one (the start_session
+tool; Shiel Code and Claude Code get it through their adapters' sessions_fn=start_session, Qwen Code's daemon has
+create_sub_session, which Shiel follows and adopts). A sub-session is recorded with the session that started it
+(store.code_sessions.parent) under the same owner, agent, folder and settings; every session in the lists carries
+"parent" (its id or null). See _SubHost for how one is created and discarded.
+
 Web search and page reading: the model proxy serves a built-in MCP server (code_web.py), and every agent is
 given it with no setup: Claude Code and ACP agents get it per session with the account's model key (the
 credentials' "web_origin" / "web_key"), the shared Qwen Code daemon through its settings.json (setup_web).
@@ -78,6 +84,7 @@ from shiel.code import code_native
 from shiel.code import code_policy
 from shiel.code import code_sandbox
 from shiel.code import code_subagents
+from shiel.code import code_subsessions
 import hostos
 from shiel.chat import compaction
 from shiel.chat import store as store_mod
@@ -103,6 +110,7 @@ _home = os.path.expanduser("~")
 _hub = None
 _owners = {}          # session id -> account that created it, when there is no store (tests); else store.code_sessions
 _agents = {}          # session id -> its agent, likewise
+_parents = {}         # session id -> the session that started it (code_subsessions), likewise
 _access_mem = {}      # project path -> {"owner", "shared"} when there is no store (tests); else store.code_projects
 _titles = {}          # session id -> title from the daemon's session list (for notifications)
 titler = None         # (prompt text, account) -> short title or None; server.py sets it (a model call)
@@ -135,6 +143,9 @@ def configure(cfg, store, home=None, reopen=False, notifier=None, github_token=N
     _hub = None
     _owners.clear()
     _agents.clear()
+    _parents.clear()
+    _watching.clear()
+    code_subsessions.reset()
     _title_tried.clear()
     _access_mem.clear()
     with _models_lock:
@@ -772,7 +783,8 @@ def agents():
     for name in on:
         if name == "native":
             out[name] = code_native.NativeAdapter(state, credentials=_credentials, sandbox=box, pool=pool,
-                                                 cfg_fn=lambda: _cfg, connectors_fn=_connectors_fn)
+                                                 cfg_fn=lambda: _cfg, connectors_fn=_connectors_fn,
+                                                 sessions_fn=start_session)
         elif name == "qwen":
             out[name] = code_agents.QwenAdapter(_cfg.get("code_daemon") or DEFAULT_DAEMON, _token(), home=code_home(),
                                                 service=_cfg.get("code_service", SERVICE))
@@ -780,7 +792,7 @@ def agents():
             out[name] = code_claude.ClaudeAdapter(
                 state, command=_agents_cfg().get("claude_command"),
                 credentials=_claude_credentials, pool=pool, sandbox=box,
-                cfg_fn=lambda: _cfg, connectors_fn=_connectors_fn,
+                cfg_fn=lambda: _cfg, connectors_fn=_connectors_fn, sessions_fn=start_session,
             )
         else:
             out[name] = code_acp.AcpAdapter(defs[name], state, credentials=_credentials, pool=pool, sandbox=box,
@@ -849,7 +861,7 @@ def hub():
                                    prefs=FilePrefs(os.path.join(code_home(), "session-prefs.json")),
                                    summaries=FileSummaries(os.path.join(code_home(), "compact-summaries.json")),
                                    models=code_models(_cfg), unfiltered_of=unfiltered_name, ceiling=_session_ceiling, agent_of=_agent_of,
-                                   cwd_of=_cwd_of, prepare_cwd=_prepare_cwd)
+                                   cwd_of=_cwd_of, prepare_cwd=_prepare_cwd, on_launch=_launched)
         return _hub
 
 
@@ -871,14 +883,40 @@ def _agent_of(sid):
     return agent
 
 
-def _claim(sid, owner, project=None, agent=None):
+def _claim(sid, owner, project=None, agent=None, parent=None):
     """Records owner as sid's owner unless it already has one (never takes it from anyone), with
-    the agent it runs on. Returns the owner on record."""
+    the agent it runs on and, for a sub-session, the session that started it. Returns the owner on record."""
     if _store:
-        return _store.claim_code_session(sid, owner, project, agent or "qwen")
+        return _store.claim_code_session(sid, owner, project, agent or "qwen", parent)
     if sid not in _owners and agent:
         _agents[sid] = agent
+    if sid not in _owners and parent:
+        _parents[sid] = parent
     return _owners.setdefault(sid, owner)
+
+
+def _parent_of(sid):
+    """The session that started sid (code_subsessions), or None."""
+    return (_store.code_session_parents([sid]) if _store else _parents).get(sid)
+
+
+def _parents_of(sids):
+    return _store.code_session_parents(sids) if _store else {s: _parents[s] for s in sids if s in _parents}
+
+
+def _children_of(sid):
+    if _store:
+        return _store.code_session_children(sid)
+    return [c for c, p in _parents.items() if p == sid]
+
+
+def _forget_session(sid):
+    """Drops every record of a session Shiel made and deleted again."""
+    if _store:
+        _store.forget_code_session(sid)
+    for d in (_owners, _agents, _parents):
+        d.pop(sid, None)
+    envs().forget(sid)
 
 
 def _email(account):
@@ -1411,7 +1449,7 @@ def _list_sessions(project):
     for it in out:
         if it["title"] and it["title"] != "New session":
             _titles[it["id"]] = it["title"]
-    return out
+    return _adopt_listed(out, project)
 
 
 def search_sessions(query, owner, limit=20):
@@ -1460,10 +1498,13 @@ def visible_sessions(items, owner, admin):
     owners = _owners_of([i["id"] for i in items])
     items = items if admin else [i for i in items if owners.get(i["id"]) == owner]
     meta = _store.code_meta([i["id"] for i in items]) if _store is not None else {}
+    parents = _parents_of([i["id"] for i in items])
     out = []
     for i in items:
         m = meta.get(i["id"]) or {}
-        i = dict(i, pinned=bool(m.get("pinned")), archived=m.get("archived") or 0)
+        # "parent": the session that started it (a person only gets this for sessions they may see: those listed here)
+        i = dict(i, pinned=bool(m.get("pinned")), archived=m.get("archived") or 0,
+                 parent=parents.get(i["id"]) or i.get("parent") or None)
         if m.get("title"):
             i["title"] = m["title"]
         out.append(dict(i, owner=owners.get(i["id"])) if admin else i)
@@ -2004,7 +2045,7 @@ def _compact_new_session(owner, src, _summary):
         rec = _env_rec(src.id)
         if rec:
             envs().put(new.id, rec)
-    _claim(new.id, owner, src.project, src.agent)
+    _claim(new.id, owner, src.project, src.agent, parent=_parent_of(src.id))   # a sub-session stays under its parent
     if _store:
         title = (_store.code_meta([src.id]).get(src.id) or {}).get("title") or _titles.get(src.id)
         if title:
@@ -2027,6 +2068,197 @@ def _fork(h, hb, src, body, owner):
     return h._json(200, {"id": s.id, "project": s.project, "prefs": s.prefs, "agent": s.agent,
                          "environment": "worktree" if rec else "local",
                          "path": rec["path"] if rec else s.project, "branch": rec.get("branch") if rec else None})
+
+
+# ---------------------------------------------------------------- sub-sessions (code_subsessions.py)
+_watching = set()     # (session id, tool call id) of Qwen Code launches being followed for the session they start
+FOLLOW_EVERY = 1.0    # seconds between looks at the daemon's session list while a launch runs
+
+
+class _SubHost:
+    """code_subsessions.Host over the live hub, the session records and the worktree records."""
+
+    def parent_of(self, sid):
+        return _parent_of(sid)
+
+    def children(self, sid):
+        return _children_of(sid)
+
+    def session(self, sid):
+        return hub().get(sid)
+
+    def busy(self, sid):
+        s = hub().get(sid)
+        return bool(s and s.alive and not s.closed and s.busy)
+
+    def mode(self, sid):
+        s = hub().get(sid)
+        return s.prefs.get("mode") if s else None
+
+    def announce(self, parent, frame):
+        s = hub().get(parent)
+        if s:
+            s.add(frame)
+
+    def send(self, child, text):
+        hub().prompt(child, text)
+
+    def create(self, parent, title, branch):
+        """A new session for `parent`: the parent's owner, agent, project, folder and settings (capped by the
+        owner's ceiling; the sandbox only off where the owner may turn it off). branch None: an empty conversation
+        (and, for Shiel Code, without the start_session tool); else a fork at that turn_end branch."""
+        ps = hub().get(parent)
+        owner = _owner_of(parent)
+        if ps is None or not ps.alive or ps.closed:
+            raise code_subsessions.Refused("This session isn't open any more.")
+        if not owner:
+            raise code_subsessions.Refused("This session has no owner on record, so it can't start another one.")
+        ceiling = _session_ceiling(parent)
+        email = _email(owner)
+        sandbox_off = telemetry.is_admin(email, _cfg) or bool(code_sandbox.settings(_cfg)["allow_user_disable"])
+        prefs = code_bridge.clean_prefs(ps.prefs, ceiling=ceiling, sandbox_off=sandbox_off)
+        rec = _env_rec(parent)
+        child = None
+        try:
+            if branch is None:
+                s = hub().open_new(ps.project, dict(prefs, sessions=False), ceiling, ps.agent, owner=owner,
+                                   cwd=ps.cwd, sandbox_off=sandbox_off)
+                child = s.id
+                if rec:
+                    envs().put(child, rec)
+            else:
+                child = hub().fork(parent, ps.project, branch)
+                hub().prefs.put(child, prefs)
+                if rec:
+                    envs().put(child, rec)
+            _claim(child, owner, ps.project, ps.agent, parent=parent)
+            _titles[child] = title
+            if _store:
+                _store.set_auto_code_title(child, title)
+            if branch is not None:
+                hub().open(child, ps.project)
+            return child
+        except BaseException:
+            if child:
+                self.discard(child, ps.project)
+            raise
+
+    def discard(self, child, project=None):
+        """Deletes a sub-session that couldn't be started: its history, its records and its worktree RECORD
+        (never the worktree folder, which is the parent's too)."""
+        s = hub().get(child)
+        try:
+            hub().delete(child, (s.project if s else None) or project or "")
+        except Exception:  # noqa: BLE001  (best effort: the records below must go either way)
+            pass
+        _forget_session(child)
+        _titles.pop(child, None)
+
+
+_sub_host = _SubHost()
+
+
+def start_session(parent, args, stopped):
+    """The start_session tool for a session (what the adapters call): (ok, text), see code_subsessions."""
+    return code_subsessions.start(parent, args, stopped, _sub_host)
+
+
+def _adopt_child(cid, ps, owner, announce=True, follow=True):
+    """Records a session the daemon says `ps` started (Qwen Code's create_sub_session) under the parent's owner,
+    with the parent's settings and worktree record. A session that already has an owner is never touched.
+    announce: tell the parent's page; follow: open it so its approvals reach the user. True when it was taken."""
+    if _owner_of(cid) or _claim(cid, owner, ps.project, ps.agent, parent=ps.id) != owner:
+        return False
+    sandbox_off = telemetry.is_admin(_email(owner), _cfg) or bool(code_sandbox.settings(_cfg)["allow_user_disable"])
+    hub().prefs.put(cid, code_bridge.clean_prefs(ps.prefs, ceiling=_session_ceiling(ps.id), sandbox_off=sandbox_off))
+    rec = _env_rec(ps.id)
+    if rec:
+        envs().put(cid, rec)
+    if announce:
+        ps.add({"type": "child", "id": cid, "title": _titles.get(cid) or "Sub-session", "context": "fresh"})
+    if follow:
+        try:
+            hub().open(cid, ps.project)
+        except (code_bridge.DaemonDown, RuntimeError):
+            pass
+    return True
+
+
+def _adopt_listed(items, project):
+    """Qwen Code sessions in a list that a session of an account started and nobody owns yet become that account's."""
+    for it in items:
+        parent = it.get("parent")
+        if not parent or _owner_of(it["id"]):
+            continue
+        owner = _owner_of(parent)
+        if not owner:
+            continue
+        ps = hub().get(parent)
+        if ps is None or not ps.alive:
+            ps = _stand_in(parent, project)
+        _adopt_child(it["id"], ps, owner, announce=False, follow=False)
+    return items
+
+
+class _stand_in:
+    """The little of a parent's live session adoption needs, when the parent isn't open."""
+
+    def __init__(self, sid, project):
+        self.id, self.agent = sid, _agent_of(sid) or "qwen"
+        self.project = (_store.code_session_project(sid) if _store else None) or project
+        self.prefs = hub().prefs.get(sid) or dict(code_bridge.DEFAULT_PREFS)
+
+    def add(self, _frame):
+        pass
+
+
+def _launched(s, f):
+    """A live start_session tool frame in session s (code_bridge.Hub calls this once per frame, never for history).
+    Qwen Code's daemon starts the session itself, so Shiel follows the launch for the session that appears."""
+    if s.agent != "qwen" or f.get("status") in ("completed", "failed") or not f.get("id"):
+        return
+    key = (s.id, f["id"])
+    with _lock:
+        if key in _watching:
+            return
+        _watching.add(key)
+    with s.cond:
+        since = s.n
+    threading.Thread(target=_follow_launch, args=(s, f["id"], since), daemon=True, name=f"code-sub-{s.id[:8]}").start()
+
+
+def _follow_launch(s, tool_id, since):
+    """Polls the daemon's session list about once a second until the launch finishes (and once more), adopting
+    the sessions it lists as started by s. `since`: the session's frame number when the launch began."""
+    owner = _owner_of(s.id)
+    folders = [x for x in dict.fromkeys([s.cwd, s.project]) if x]
+    deadline = time.time() + 30 * 60
+    try:
+        while owner and s.alive and not s.closed:
+            done = _launch_done(s, tool_id, since)
+            for folder in folders:
+                try:
+                    items = hub().adapter(s.agent).list(folder)
+                except (RuntimeError, code_bridge.DaemonDown):
+                    continue
+                for it in items:
+                    if it.get("parent") == s.id and not _owner_of(it["id"]):
+                        _titles.setdefault(it["id"], it.get("title") or "Sub-session")
+                        _adopt_child(it["id"], s, owner)
+            if done or time.time() > deadline:
+                return      # the list above was taken after the launch finished: the last try
+            time.sleep(FOLLOW_EVERY)
+    finally:
+        with _lock:
+            _watching.discard((s.id, tool_id))
+
+
+def _launch_done(s, tool_id, since):
+    """The launch's tool frame finished, or the turn it was in ended."""
+    with s.cond:
+        frames = list(s.frames)
+    return any((f.get("type") == "tool" and f.get("id") == tool_id and f.get("status") in ("completed", "failed"))
+               or (f.get("type") == "turn_end" and f["n"] > since) for f in reversed(frames))
 
 
 def _assign(h, sid, admin, body_obj):

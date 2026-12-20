@@ -162,11 +162,14 @@
     els.headProt.onclick = () => {
       const open = els.headProtWhy.hidden; els.headProtWhy.hidden = !open; els.headProt.setAttribute("aria-expanded", String(open));
     };
+    // a sub-session says which session started it, and goes back to it
+    els.headFrom = h("button", { type: "button", class: "code-session-from-link" });
+    els.headFromRow = h("div", { class: "code-session-from", hidden: true }, els.headFrom);
     els.head = h("header", { class: "code-session", hidden: true },
       h("div", { class: "code-session-in" },
         h("div", { class: "code-session-where" }, els.headRepo, els.headBranch, els.headPath),
         h("div", { class: "code-session-state" }, els.headBusy, els.headEnded, els.headProt, els.headAgent, els.headEnv, els.headMode, els.headUnf)),
-      els.headProtWhy);
+      els.headFromRow, els.headProtWhy);
     els.emptyTitle = h("h1", {}, "What are you working on?");
     els.emptyText = h("p");
     // phones (chat.css shows these only at ≤ 860px): where a new session starts, ways to start, the
@@ -746,6 +749,15 @@
     els.head.hidden = !p;
     if (!p) return;
     els.headRepo.textContent = st.list.find((x) => x.id === st.sid)?.title || "New session";   // the session's name; the repo is in the sidebar and the path chip
+    const cur = st.list.find((x) => x.id === st.sid);
+    const from = cur?.parent && cur.parent !== cur.id ? st.list.find((x) => x.id === cur.parent) : null;
+    els.headFromRow.hidden = !from;
+    if (from) {
+      const name = from.title || "New session";
+      els.headFrom.replaceChildren(svg(ICON.back || ICON.chevron), h("span", { text: `From ${name}` }));
+      els.headFrom.setAttribute("aria-label", `Back to the session that started this one: ${name}`);
+      els.headFrom.onclick = () => { nav("code=" + from.id); open(from.id); };
+    }
     const wt = st.sessEnv?.kind === "worktree", branch = (wt && st.sessEnv.branch) || p.branch;
     els.headEnv.hidden = !wt;
     els.headBranch.hidden = !branch;
@@ -1095,7 +1107,7 @@
         failed && j.error ? h("p", { class: "code-clone-why", text: String(j.error).trim() }) : null));
     }
     for (const p of st.projects) {
-      const items = shown.filter((s) => s.project === p.path).sort((a, b) => !!b.pinned - !!a.pinned);
+      const items = shown.filter((s) => s.project === p.path);
       if (q && !items.length) continue;
       const closed = st.collapsed.has(p.path) && !q;
       const toggle = h("button", { type: "button", class: "code-repo-toggle", "aria-expanded": String(!closed) });
@@ -1125,7 +1137,7 @@
       if (st.sharing === p.path && p.manage) out.push(sharePanel(p));
       if (closed) continue;
       if (!items.length) out.push(h("p", { class: "chat-none code-repo-none", text: st.up === false ? OFFLINE_NONE : "No sessions yet." }));
-      for (const s of items) out.push(sessionRow(s, false));
+      for (const r of familyRows(items, false)) out.push(r);
     }
     return out;
   }
@@ -1205,21 +1217,31 @@
   function byDate(shown) {
     const now = Date.now(), day = 864e5;
     const groups = [["Pinned", []], ["Today", []], ["Previous 7 days", []], ["Older", []]];
-    for (const s of shown) {
-      const age = now - (Date.parse(s.updatedAt) || now);
-      groups[s.pinned ? 0 : age < day ? 1 : age < 7 * day ? 2 : 3][1].push(s);
+    // a family (a session and the sub-sessions under it) sits in the group of its newest activity
+    for (const f of window.CodeFamilies.families(shown, st.list)) {
+      const age = now - (f.newest || now);
+      groups[f.root.pinned ? 0 : age < day ? 1 : age < 7 * day ? 2 : 3][1].push(f);
     }
     const out = [];
-    for (const [label, items] of groups) {
-      if (!items.length) continue;
+    for (const [label, fams] of groups) {
+      if (!fams.length) continue;
       out.push(h("div", { class: "chat-group", text: label }));
-      for (const s of items) out.push(sessionRow(s, st.projects.length > 1));
+      for (const r of familyRows(null, st.projects.length > 1, fams)) out.push(r);
     }
     return out;
   }
-  function sessionRow(s, withRepo) {
+  // rows of families: each session's row, its sub-sessions directly under it (indented)
+  function familyRows(items, withRepo, fams) {
+    const out = [];
+    for (const f of fams || window.CodeFamilies.families(items, st.list)) {
+      out.push(sessionRow(f.root, withRepo));
+      for (const k of f.kids) out.push(sessionRow(k, withRepo, f.root));
+    }
+    return out;
+  }
+  function sessionRow(s, withRepo, parent) {
     const active = s.id === st.sid;
-    const row = h("div", { class: "chat-item" + (active ? " active" : "") + (withRepo ? "" : " code-in-repo") + (s.pinned ? " pinned" : ""), "data-id": s.id });
+    const row = h("div", { class: "chat-item" + (active ? " active" : "") + (withRepo ? "" : " code-in-repo") + (s.pinned ? " pinned" : "") + (parent ? " code-sub" : ""), "data-id": s.id });
     const a = h("a", { href: "#code=" + s.id, "aria-current": active ? "page" : null });
     a.onclick = (e) => {
       if (e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -1229,6 +1251,7 @@
       open(s.id);
     };
     a.append(h("span", { class: "code-row-title", text: s.title || "New session" }));
+    if (parent) a.append(h("span", { class: "sr-only", text: `, sub-session of ${parent.title || "New session"}` }));
     if (withRepo) a.append(h("span", { class: "code-row-repo", text: repoLabel(projectOf(s.project)) }));
     if (hasSavedDraft(s.id)) a.append(h("span", { class: "tag chat-draft", text: "Draft" }));   // unsent words, kept per session
     const del = h("button", { type: "button", html: ICON.trash, "aria-label": `Delete "${s.title || "New session"}"`, "data-tooltip": "Delete" });
@@ -1449,6 +1472,18 @@
         return;
       }
       case "tool": closeUser(); tool(f.id, f); return;
+      case "child": {
+        if (!f.id) return;
+        const mine = [...st.tools.values()].find((t) => t.name === "start_session" && !t.session?.id && (t.session?.title || t.description) === f.title);
+        if (mine) mine.session = { ...mine.session, id: f.id };
+        if (!st.list.some((x) => x.id === f.id)) {
+          const me = st.list.find((x) => x.id === st.sid);
+          st.list.unshift({ id: f.id, title: f.title || "New session", updatedAt: new Date().toISOString(), parent: st.sid, project: me?.project || st.project, agent: me?.agent, environment: me?.environment, busy: true });
+          paintSessions();
+        }
+        refreshList();
+        return;
+      }
       case "sub_chunk": { const p = st.tools.get(f.parent); if (p) p.report = (p.report || "") + (f.text || ""); return; }
       case "permission": {
         const tc = f.tool || {};
@@ -1503,6 +1538,7 @@
     }
   }
   function byRid(rid) { for (const t of st.tools.values()) if (t.perm?.rid === rid) return t; return null; }
+  function refreshSoon() { clearTimeout(refreshSoon.t); refreshSoon.t = setTimeout(refreshList, 300); }
   // a tool frame carries only what changed: merge it into what is known
   function tool(id, tc) {
     let t = st.tools.get(id);
@@ -1516,9 +1552,11 @@
       for (const k of ["title", "kind", "name", "status", "command", "path", "description", "blocked", "parent", "agent", "delegate", "detail", "ask", "quiet", "findings", "plan"]) if (tc[k]) t[k] = tc[k];
       if (t.name === "agent" && !t.startedAt) t.startedAt = Date.now();
       if (t.name === "agent" && (t.status === "completed" || t.status === "failed") && !t.endedAt) t.endedAt = Date.now();
+      if (tc.session && typeof tc.session === "object") t.session = { ...t.session, ...tc.session };
       if (Array.isArray(tc.content) && tc.content.length) t.content = tc.content;
       if (Array.isArray(tc.locations) && tc.locations.length) t.locations = tc.locations;
     }
+    if (t.name === "start_session" && (t.status === "completed" || t.status === "failed") && !t.listed && !st.loading) { t.listed = true; refreshSoon(); }
     if ((t.status === "completed" || t.status === "failed") && !touched.has(id) && ["edit", "delete", "move", "execute"].includes(t.kind)) { touched.add(id); noteEdit(); }
     return t;
   }
@@ -1601,7 +1639,7 @@
         // a running subagent's card shows its time: repaint each second, but only while the card can be seen
         const ticking = !!window.Subagents?.running(run);
         const seconds = ticking && (run.length === 1 || st.openSteps.has("g:" + it.id)) ? Math.floor(Date.now() / 1000) : 0;
-        keep(it, sigOf(run, run.map((t) => st.openOut.has(t.id)), seconds), () => {
+        keep(it, sigOf(run, run.map((t) => st.openOut.has(t.id)), seconds, run.map((t) => t.session?.id && st.list.some((x) => x.id === t.session.id) ? st.list.find((x) => x.id === t.session.id).title : null)), () => {
           // a subagent card added to a group that is already on screen enters; in a group that is itself new, the group enters
           const motion = settled && nodeCache.has(it);
           const rows = run.map((t) => window.Subagents?.isAgent(t) ? window.Subagents.row(t, { ...subEnv(), motion }) : stepRow(t));
@@ -1719,6 +1757,10 @@
     const running = t.status === "in_progress" || t.status === "pending";
     if (asks(t)) return t.perm?.state === "pending" ? "Answer needed" : t.perm?.questions ? `Asked ${plural(t.perm.questions.length, "question")}` : "Asked a question";
     if (t.perm?.state === "pending") return t.perm.install ? `Install ${t.perm.install}?` : t.kind === "execute" ? "Run command?" : "Approval needed";
+    if (t.name === "start_session") {
+      const name = t.session?.title || t.description || (t.title || "").replace(/^Start a session:?\s*/, "");
+      return `${t.perm?.state === "rejected" ? "Didn't start a session" : failedStep(t) ? "Couldn't start a session" : running ? "Starting a session" : "Started a session"}${name ? ": " + name : ""}`;
+    }
     if (t.kind === "execute") return `${t.perm?.state === "rejected" ? "Didn't run" : running ? "Running" : "Ran"} ${cmdOf(t) || t.title}`;
     if (t.kind === "edit") return `${t.perm?.state === "rejected" ? "Didn't edit" : running ? "Editing" : "Edited"} ${base(pathOf(t)) || t.title}`;
     if (t.kind === "read") return `${running ? "Reading" : "Read"} ${base(pathOf(t)) || t.title}`;
@@ -1735,16 +1777,18 @@
     delete: (rs, a) => `${a ? "Deleting" : "Deleted"} ${plural(filesOf(rs), "file")}`,
     move: (rs, a) => `${a ? "Moving" : "Moved"} ${plural(filesOf(rs), "file")}`,
     agent: (rs, a) => `${a ? "Running" : "Ran"} ${plural(rs.length, "subagent")}`,
+    session: (rs, a) => `${a ? "Starting" : "Started"} ${plural(rs.length, "session")}`,
     other: (rs, a, alone) => `${a ? "Using" : "Used"} ${plural(rs.length, alone ? "tool" : "other tool")}`,
   };
   const plural = (n, one, many) => window.StepGroup.plural(n, one, many);
   const asks = (t) => t.name === "AskUserQuestion" || t.name === "ask_user_question" || !!t.perm?.questions?.length;
   // skipping a question reaches the agent as a refused tool call, which is not a failure to point at
-  const failedStep = (t) => t.status === "failed" && !(asks(t) && t.perm?.state === "rejected");
+  // a stopped wait ends as a failed call, but a session that has an id did start
+  const failedStep = (t) => t.status === "failed" && !(asks(t) && t.perm?.state === "rejected") && !(t.name === "start_session" && t.session?.id);
   function stepRow(t) {
     const waiting = t.perm?.state === "pending";
     const running = t.status === "in_progress" && !waiting;
-    return { node: renderTool(t), cat: t.kind, id: t.id, path: pathOf(t), running, waiting, failed: failedStep(t),
+    return { node: renderTool(t), cat: t.name === "start_session" ? "session" : t.kind, id: t.id, path: pathOf(t), running, waiting, failed: failedStep(t),
              ask: asks(t) || t.name === "elicitation" ? "needs an answer" : "needs approval",
              what: cmdOf(t) || base(pathOf(t)) || t.title || "",
              icon: failedStep(t) ? ICON.warn : waiting ? '<span class="code-wait-dot" aria-hidden="true"></span>'
@@ -1775,6 +1819,13 @@
       : t.blocked ? "blocked by the sandbox" : waiting ? "needs approval" : t.perm?.state === "auto" ? ({ auto: "auto", full: "full access", session: "allowed for session" }[t.perm.mode] || "in project")
       : t.perm?.state === "allowed" ? (t.perm.scope === "session" ? "allowed for session" : "you allowed") : t.perm?.state === "rejected" ? "you rejected" : "";
     if (meta) sum.append(h("span", { class: "step-meta", text: meta }));
+    if (t.name === "start_session") {
+      const kid = t.session?.id && st.list.find((x) => x.id === t.session.id);
+      if (failed) { const why = textOf(t.content).trim().split("\n")[0]; if (why) sum.append(h("span", { class: "step-error", text: why })); }
+      // beside the label, where a thumb reaches it without opening the step; it must not toggle the step
+      if (kid) sum.append(h("button", { type: "button", class: "step-open", text: "Open", "aria-label": `Open session "${kid.title || "New session"}"`,
+        onclick: (e) => { e.preventDefault(); e.stopPropagation(); window.appShell?.closeDrawer(); nav("code=" + kid.id); open(kid.id); } }));
+    }
     d.append(sum);
     const detail = toolDetail(t);
     // the sandbox stopped this step: say so plainly above the raw output
@@ -2032,8 +2083,10 @@
     if (t.kind === "execute" && cmdOf(t)) { box.append(runBlock(cmdOf(t), t, out)); out = ""; }
     const diff = t.kind === "edit" ? diffOf(t.content) : null;
     if (diff) box.append(diff);
+    if (t.name === "start_session" && out && t.detail) box.append(h("p", { class: "sa-label", text: "Result" }));
     if (out) box.append(h("div", { class: "code-run" }, outBlock(t, out)));
     if (t.detail && t.kind !== "execute") box.prepend(h("pre", { class: "cc-args", text: t.detail }));
+    if (t.name === "start_session" && t.detail) box.prepend(h("p", { class: "sa-label", text: "Prompt" }));
     if (!box.childNodes.length && t.kind !== "execute" && pathOf(t)) box.append(h("div", { class: "code-path", text: pathOf(t) }));
     return box.childNodes.length ? box : null;
   }
@@ -2046,6 +2099,7 @@
     if (t.kind === "read") return ["Read a file outside the project", base(pathOf(t))];
     if (t.name === "agent" && window.Subagents?.workflow(t)) return ["Run a workflow", t.description || null];
     if (t.kind === "search") return [t.name === "list_files" ? "List files" : "Search files", pathOf(t) ? base(pathOf(t)) : null];
+    if (t.name === "start_session") return ["Start a session", t.session?.title || t.description || null];
     if (t.name === "agent") return [`Start a ${t.delegate?.type || "general-purpose"} subagent`, t.description || null];
     if (t.ask) return [t.ask, null];
     return [`Use ${t.title || (t.name || "a tool").replace(/_/g, " ")}`, null];
@@ -2204,13 +2258,16 @@
     if (t.name === "agent" && window.Subagents?.workflow(t)) {
       body.prepend(h("p", { class: "code-why", text: "This starts several agents. Each one asks the way the main agent does." }));
     }
+    if (t.name === "start_session") {
+      body.prepend(h("p", { class: "code-why", text: "It works in the same folder with the same settings as this session." + (t.session?.context === "fork" ? " It starts with a copy of this conversation." : "") }));
+    }
     if (t.detail && t.kind !== "execute" && t.kind !== "edit") body.append(h("pre", { class: "cc-args", text: t.detail }));
     if (t.name === "agent" && window.Subagents && !window.Subagents.managed(t) && !window.Subagents.workflow(t)) {
       body.append(h("p", { class: "code-warn" }, svg(ICON.warn), h("span", { text: "This kind of subagent edits files without asking you each time. Shiel's scout, builder and checker ask the way the main agent does." })));
     }
     const from = window.Subagents?.who(t, st.tools);
     if (from) body.append(h("p", { class: "code-why", text: from === "workflow" ? "Asked by the workflow." : `Asked by the ${from} subagent.` }));
-    if (t.description && t.name !== "agent") body.append(h("p", { class: "code-why", text: t.description }));
+    if (t.description && t.name !== "agent" && t.name !== "start_session") body.append(h("p", { class: "code-why", text: t.description }));
     if (t.perm.trust) body.append(h("p", { class: "code-warn" }, svg(ICON.warn), h("span", { text: "This adds the plugin with --trust: its tools would run without asking you. Decline and ask Shiel to install it without --trust." })));
     const allow = h("button", { type: "button", class: "btn-primary code-allow", text: t.perm.install ? "Install" : "Allow" });
     const reject = h("button", { type: "button", class: "btn-quiet code-reject", text: t.perm.install ? "Decline" : "Reject" });

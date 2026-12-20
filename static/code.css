@@ -442,6 +442,15 @@ button.code-repo-toggle:hover { background: var(--fill-1); color: var(--ink); }
   color: var(--muted); font: 400 var(--t-xs)/1.4 var(--font); overflow-wrap: anywhere;
 }
 .code-repo-none { padding-top: var(--s1); padding-bottom: var(--s2); }
+/* a sub-session (one an agent started) sits under its parent's row, indented, with an elbow to the parent */
+.chat-item.code-sub a { padding-left: calc(var(--row-inset, .75rem) + 1.25rem); }
+.chat-item.code-sub::before, .chat-item.code-sub:has(+ .code-sub)::after {
+  content: ""; position: absolute; left: calc(var(--row-inset, .75rem) + .25rem); width: .5rem;
+  border: 0 solid var(--line); pointer-events: none;
+}
+.chat-item.code-sub::before { top: -1px; height: calc(50% + 1px); border-left-width: 1px; border-bottom-width: 1px; border-bottom-left-radius: .3125rem; }
+.chat-item.code-sub:has(+ .code-sub)::after { top: 50%; bottom: -1px; border-left-width: 1px; }
+
 /* grouped by date, a row also says which repo */
 .code-row-title, .code-row-repo { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .code-row-repo { margin-top: .1rem; color: var(--muted); font-size: var(--t-xs); font-weight: 400; }
@@ -612,3 +621,32 @@ button.code-session-prot { border: 0; cursor: pointer; font-family: var(--font);
   /* the waiting card leaves the session in view, also with the keyboard up (the app's height, not the screen's) */
   .code-card { max-height: calc(var(--app-h, 100dvh) * .45); }
 }
+
+/* Open on the step that started a session: beside the label, so it is reachable without expanding the step */
+.step-open {
+  flex: none; min-height: 1.75rem; margin-left: auto; padding: 0 var(--s3);
+  border: 0; border-radius: var(--r-pill); background: var(--fill-1); color: var(--ink-2);
+  font: 500 var(--t-xs)/1 var(--font); letter-spacing: var(--track-body);
+  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease), transform var(--dur-1) var(--ease);
+}
+.step-open:hover { background: var(--fill-2); color: var(--ink); }
+.step-open:active { transform: scale(.96); }
+.step-open + .step-meta { margin-left: 0; }
+@media (pointer: coarse) { .step-open { min-height: 2.5rem; min-width: 2.5rem; padding: 0 var(--s4); } }
+
+/* a sub-session's header: the way back to the session that started it, a line under the title */
+.code-session-from {
+  max-width: calc(var(--col) + 2 * var(--pad, 2rem)); margin: calc(-1 * var(--s2)) auto 0;
+  padding: 0 var(--pad, 2rem) var(--s2); min-width: 0;
+}
+.code-session-from-link {
+  display: inline-flex; align-items: center; gap: .25rem; max-width: 100%; min-height: 1.75rem;
+  margin-left: -.25rem; padding: 0 .5rem 0 .25rem; border: 0; border-radius: var(--r-ctl); background: none;
+  color: var(--muted); font: 400 var(--t-sm)/1.3 var(--font); letter-spacing: var(--track-body); text-align: left;
+  transition: background var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
+}
+.code-session-from-link:hover { background: var(--fill-1); color: var(--ink); }
+.code-session-from-link svg { flex: none; width: .875rem; height: .875rem; stroke-width: 2.25; }
+.code-session-from-link span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 860px) { .code-session-from { padding: 0 var(--pad, 1.25rem) var(--s2); } }
+@media (pointer: coarse) { .code-session-from-link { min-height: 2.5rem; } .code-session-from { margin-top: calc(-1 * var(--s3)); padding-bottom: 0; } }

@@ -20,6 +20,13 @@ Features supported:
 - Prompt suggestions (`--prompt-suggestions`), hook lifecycle events (`--include-hook-events`),
   per-session cost/budget caps (`--max-budget-usd`), and `--restricted` mode
 - Connectors & MCP servers (`--mcp-config`, `--strict-mcp-config`, `--plugin-dir`)
+- Sub-sessions (code_subsessions.py): when the host passes sessions_fn the MCP config also holds the in-process server
+  `shiel_sessions` ({"type": "sdk"}: no network, no token). The CLI talks to it through `mcp_message` control requests
+  on stdio (initialize, notifications, tools/list, tools/call), which answer with {"mcp_response": <JSON-RPC reply>}; a
+  tools/call runs on a thread of its own (a `wait` blocks for minutes and the stdout reader must never block) and ends
+  early on Stop, on the CLI's cancellation (JSON-RPC notifications/cancelled, control_cancel_request) or when the process
+  exits. The tool is mcp__shiel_sessions__start_session; it asks through can_use_tool like any MCP tool (plan mode
+  refuses it before asking). The entry replaces a user's server of that name and is hidden from plugins().
 - Web search and page reading: the MCP config always holds Shiel's built-in server `shiel` (code_web.py, served by the
   model proxy; it replaces a connector of the same name). It is addressed as the sandboxed agent sees the proxy
   (box.model_url_inside) with the account's model key (credentials "web_origin" / "web_key"), and its tools ask through
@@ -52,6 +59,7 @@ from shiel.code import code_claude_ui as ui
 from shiel.code import code_policy
 from shiel.code import code_sandbox
 from shiel.code import code_subagents
+from shiel.code import code_subsessions
 from shiel.code import code_web
 from shiel.runtime import providers
 import hostos
@@ -360,6 +368,8 @@ class _Sess:
         self.background = set()    # task ids that outlive their turn, to say when they finish
         self.task_tools = {}       # tool_use_id that started a task -> its task id (a card's Stop button)
         self.stopping = False      # the user pressed Stop: the turn's end is theirs, not an error
+        self.stop_ev = threading.Event()   # set by Stop (a new one for each prompt): ends waits of start_session
+        self.mcp_calls = {}        # control request id -> {"rpc", "ev", "dropped"}: tools/call of shiel_sessions in flight
 
 
 def _iso(t):
@@ -392,7 +402,7 @@ class ClaudeAdapter:
     _PLUGIN_CMD = re.compile(r"\bclaude\s+mcp\s+(add|remove)\b")
 
     def __init__(self, state_dir, *, command=None, credentials=None, pool=None, sandbox=None,
-                 cfg_fn=None, connectors_fn=None):
+                 cfg_fn=None, connectors_fn=None, sessions_fn=None):
         self.state_dir = os.path.join(state_dir, self.name)
         self.command = command
         self.credentials = credentials      # owner -> {"anthropic_url", "api_key", "auth_token", "oauth_token", "model", "fallback_model", "max_budget_usd", ...}
@@ -401,6 +411,7 @@ class ClaudeAdapter:
         self.capabilities = dict(self.capabilities, sandbox=self.sandbox.settings["mode"] == "on")
         self.cfg_fn = cfg_fn or (lambda: {})
         self.connectors_fn = connectors_fn  # owner -> {"mcp_servers": {...}, "plugin_dirs": [...]}
+        self.sessions_fn = sessions_fn      # (session id, arguments, stopped) -> (ok, text): start_session; None: no tool
         self.journal = code_acp.Journal(os.path.join(self.state_dir, "journal"))
         self.sessions = {}
         self.lock = threading.Lock()
@@ -532,6 +543,9 @@ class ClaudeAdapter:
         servers.pop(code_web.SERVER_NAME, None)      # Shiel's own entry replaces any other of that name
         if web and web[0] and web[1]:
             servers[code_web.SERVER_NAME] = code_web.entry(web[0], web[1])
+        servers.pop(code_subsessions.SERVER_NAME, None)   # likewise: only the host's own entry, and only with a host
+        if self.sessions_fn:
+            servers[code_subsessions.SERVER_NAME] = {"type": "sdk", "name": code_subsessions.SERVER_NAME}
         mtmp = mpath + ".tmp"
         with open(mtmp, "w", encoding="utf-8") as f:
             json.dump({"mcpServers": servers}, f, indent=2)
@@ -913,6 +927,7 @@ class ClaudeAdapter:
             s.resume_session = True
             self.journal.update(sid, title=s.meta.get("title", ""), updated=s.meta["updated"], resume_session=True)
             s.prompting, s.last = True, time.time()
+            s.stop_ev = threading.Event()
             s.stream_blocks.clear()
             s.streamed_text.clear()
             s.call_usage = False
@@ -952,6 +967,8 @@ class ClaudeAdapter:
 
     def cancel(self, sid):
         s = self._sess(sid)
+        if s:
+            s.stop_ev.set()       # a start_session that waits for its sub-session stops waiting
         proc = s and s.proc
         if not proc or not proc.alive:
             return True
@@ -1200,14 +1217,14 @@ class ClaudeAdapter:
         m = self._read_mcp_file(self._mcp_path(owner)).get("mcpServers") or {}
         out = []
         for name, c in m.items():
-            if isinstance(c, dict) and name != code_web.SERVER_NAME:     # Shiel's own: not the user's to list
+            if isinstance(c, dict) and name not in (code_web.SERVER_NAME, code_subsessions.SERVER_NAME):   # Shiel's own: not the user's to list
                 out.append({"name": name, "command": c.get("command") or c.get("url") or "",
                             "args": c.get("args") or [], "trust": False})
         return out
 
     def remove_plugin(self, name, owner="local"):
-        if name == code_web.SERVER_NAME:
-            return False        # Shiel's built-in web server stays
+        if name in (code_web.SERVER_NAME, code_subsessions.SERVER_NAME):
+            return False        # Shiel's built-in servers stay
         if name in (self._read_managed(self._managed_path(owner)) or set()):
             return False        # from Connectors: the next launch would add it back
         mpath = self._mcp_path(owner)
@@ -1269,12 +1286,19 @@ class ClaudeAdapter:
         if req.get("subtype") == "elicitation":
             self._on_elicitation(s, proc, req_id, req)
             return
+        if req.get("subtype") == "mcp_message":
+            self._on_mcp_message(s, proc, req_id, req)
+            return
         if req.get("subtype") != "can_use_tool":
             proc.respond_control(req_id, error=f"Unsupported control request: {req.get('subtype')}")
             return
         tool_name = str(req.get("tool_name") or "")
         tool_input = req.get("input") if isinstance(req.get("input"), dict) else {}
         tid = str(req.get("tool_use_id") or req_id)
+        if code_subsessions.is_session_tool(tool_name) and s.mode == "plan":
+            # refused before any prompt reaches the user (the call's own result says why)
+            proc.respond_control(req_id, {"behavior": "deny", "message": code_subsessions.PLAN_MODE})
+            return
         own_plans = os.path.join(self.home(s.meta.get("owner") or "local"), "home", ".claude", "plans")
         # planning only ever restricts, and the plan file is Claude Code's own note: neither needs asking
         if tool_name == "EnterPlanMode" or ui.is_plan_file(tool_name, tool_input, own_plans):
@@ -1293,6 +1317,40 @@ class ClaudeAdapter:
             intent.ask, intent.title = "plan", "Plan ready for review"
             asked["ui"] = {"kind": "plan", "plan": frame.get("plan") or ""}
         self._emit(s, asked)
+
+    def _on_mcp_message(self, s, proc, req_id, req):
+        """A message for an in-process MCP server (shiel_sessions), as JSON-RPC in the control request. Everything
+        but tools/call is answered here; a tools/call runs on its own thread."""
+        msg = req.get("message") if isinstance(req.get("message"), dict) else {}
+        if req.get("server_name") != code_subsessions.SERVER_NAME or not self.sessions_fn:
+            proc.respond_control(req_id, error=f"Unknown MCP server: {req.get('server_name')}")
+            return
+        if msg.get("method") == "notifications/cancelled":
+            rpc = (msg.get("params") if isinstance(msg.get("params"), dict) else {}).get("requestId")
+            for call in list(s.mcp_calls.values()):
+                if call["rpc"] == rpc:
+                    call["ev"].set()
+        if msg.get("method") != "tools/call" or "id" not in msg:
+            proc.respond_control(req_id, {"mcp_response": code_subsessions.mcp_handle(msg, None)})
+            return
+        call = {"rpc": msg.get("id"), "ev": threading.Event(), "dropped": False}
+        s.mcp_calls[req_id] = call
+        turn_stop = s.stop_ev
+
+        def stopped():
+            return call["ev"].is_set() or turn_stop.is_set() or not proc.alive or s.proc is not proc
+
+        def run():
+            try:
+                reply = code_subsessions.mcp_handle(msg, lambda args: self.sessions_fn(s.sid, args, stopped))
+            except Exception as e:  # noqa: BLE001
+                reply = {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32603, "message": str(e) or "failed"}}
+            finally:
+                s.mcp_calls.pop(req_id, None)
+            if not call["dropped"]:
+                proc.respond_control(req_id, {"mcp_response": reply})
+
+        threading.Thread(target=run, daemon=True, name=f"claude-mcp-{s.sid[:8]}").start()
 
     def _on_elicitation(self, s, proc, req_id, req):
         """An MCP server asks the user for something: a few fields, or a page to visit."""
@@ -1317,6 +1375,10 @@ class ClaudeAdapter:
 
     def _on_cancel_request(self, s, msg):
         """Claude Code no longer needs an answer (a hook or another client gave one)."""
+        call = s.mcp_calls.get(msg.get("request_id"))
+        if call:
+            call["dropped"] = True       # nobody waits for the answer any more
+            call["ev"].set()
         rid = f"p{msg.get('request_id')}"
         if s.perms.pop(rid, None) is not None:
             self._emit(s, {"type": "resolved", "rid": rid, "allowed": False})
@@ -1464,6 +1526,10 @@ class ClaudeAdapter:
                 f["parent"] = parent
             if text:
                 f["content"] = [{"type": "text", "text": text}]
+            if prev.get("name") == code_subsessions.TOOL_NAME and isinstance(prev.get("session"), dict) and not is_err:
+                sub = code_subsessions.session_id_from(text)
+                if sub:
+                    f["session"] = dict(prev["session"], id=sub)
             if s.plan is not None and text:
                 why = code_sandbox.classify(text, prev.get("command"), s.plan.network, plan=s.plan)
                 if why:
@@ -1635,6 +1701,7 @@ class ClaudeAdapter:
         self.journal.flush(s.sid)
 
     def _exited(self, s, proc, key, code):
+        getattr(s, "stop_ev", threading.Event()).set()
         self.journal.flush(s.sid)
         if s.proc is not proc:
             # A newer process owns the pool slot now; releasing here would uncount it.

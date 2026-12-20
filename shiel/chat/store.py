@@ -221,7 +221,7 @@ class Store:
                 session TEXT, command TEXT, target TEXT, outcome TEXT);
             CREATE TABLE IF NOT EXISTS code_sessions (
                 session_id TEXT PRIMARY KEY, owner TEXT NOT NULL, project TEXT, created REAL NOT NULL,
-                agent TEXT NOT NULL DEFAULT 'qwen');
+                agent TEXT NOT NULL DEFAULT 'qwen', parent TEXT);
             CREATE INDEX IF NOT EXISTS code_sessions_owner ON code_sessions(owner);
             -- what a person did to a Code session in the sidebar (the agent keeps its own title and
             -- history): pinned, renamed (title), archived (when, ms; 0 = not)
@@ -286,6 +286,9 @@ class Store:
         # Code sessions from before other agents: all Qwen Code's
         if "agent" not in [r[1] for r in self.db.execute("PRAGMA table_info(code_sessions)")]:
             self.db.execute("ALTER TABLE code_sessions ADD COLUMN agent TEXT NOT NULL DEFAULT 'qwen'")
+        # the session that started a sub-session (code_subsessions); NULL for every other session
+        if "parent" not in [r[1] for r in self.db.execute("PRAGMA table_info(code_sessions)")]:
+            self.db.execute("ALTER TABLE code_sessions ADD COLUMN parent TEXT")
         # chats from before profiles: file them under the profile they'll continue with
         for owner, cid, raw in self.db.execute("SELECT owner, id, doc FROM chats WHERE profile IS NULL").fetchall():
             try:
@@ -1223,13 +1226,31 @@ class Store:
                                            % ",".join("?" * len(part)), part).fetchall())
         return out
 
-    def claim_code_session(self, sid, owner, project=None, agent="qwen"):
-        """Records owner (and the coding agent it runs on) for sid unless it already has an owner.
-        Returns the owner now on record."""
+    def claim_code_session(self, sid, owner, project=None, agent="qwen", parent=None):
+        """Records owner (and the coding agent it runs on, and the session that started it) for sid unless it
+        already has an owner. Returns the owner now on record."""
         with self.lock:
-            self.db.execute("INSERT OR IGNORE INTO code_sessions(session_id, owner, project, created, agent) "
-                            "VALUES(?,?,?,?,?)", (sid, owner_key(owner), project, time.time(), agent or "qwen"))
+            self.db.execute("INSERT OR IGNORE INTO code_sessions(session_id, owner, project, created, agent, parent) "
+                            "VALUES(?,?,?,?,?,?)", (sid, owner_key(owner), project, time.time(), agent or "qwen",
+                                                    parent if isinstance(parent, str) and parent else None))
             return self.code_session_owner(sid)
+
+    def code_session_parents(self, sids):
+        """{session id: parent session id} for those of sids that a session started."""
+        sids = [s for s in dict.fromkeys(sids) if isinstance(s, str)]
+        out = {}
+        with self.lock:
+            for i in range(0, len(sids), 500):
+                part = sids[i:i + 500]
+                out.update(self.db.execute("SELECT session_id, parent FROM code_sessions WHERE parent IS NOT NULL "
+                                           "AND session_id IN (%s)" % ",".join("?" * len(part)), part).fetchall())
+        return out
+
+    def code_session_children(self, parent):
+        """Ids of the sessions `parent` started, oldest first."""
+        with self.lock:
+            return [r[0] for r in self.db.execute(
+                "SELECT session_id FROM code_sessions WHERE parent=? ORDER BY created, rowid", (parent,)).fetchall()]
 
     def code_session_project(self, sid):
         with self.lock:

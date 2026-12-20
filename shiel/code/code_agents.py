@@ -23,7 +23,8 @@ Adapter interface
     load(sid, project) -> (history, cwd)     an existing session made live again; history is
                                              Shiel frames (permission frames already answered
                                              carry "settled": True, so they are shown, not voted on)
-    list(project) -> [{"id", "title", "updatedAt", "busy", "live"}]
+    list(project) -> [{"id", "title", "updatedAt", "busy", "live"[, "parent"]}]    parent: the session that started it,
+                                             when the agent says so (Qwen Code's parentSessionId)
     delete(sid, project) -> bool             ends it and deletes its history (a session never
                                              saved counts as deleted)
     prompt(sid, blocks)                      blocks: [{"type": "text", "text"}] + refs from attach()
@@ -63,7 +64,10 @@ Shiel frames (what events() and load() yield; the Hub numbers and keeps them, th
         kind (code_policy.KINDS or another ACP kind), title, name (the agent's tool name),
         status (pending|in_progress|completed|failed), command, path, description,
         content [{"type": "text", "text"} | {"type": "diff", "path", "oldText", "newText"}],
-        locations [{"path", "line"}]
+        locations [{"path", "line"}],
+        a start_session launch (code_subsessions; Qwen Code's create_sub_session without sessionId or workspace and Claude
+        Code's mcp__shiel_sessions__start_session are renamed to it): name "start_session", description (the title),
+        session {"title", "context": fresh|fork[, "id" once it is started]}, detail (the prompt)
     {"type": "permission", "rid", "tool": {tool fields}, "intent": Intent[, "settled": True]}
     {"type": "resolved", "rid", "allowed": bool}   the agent took an answer (from anyone)
     {"type": "turn_start"}                          a queued prompt started
@@ -105,6 +109,7 @@ import urllib.request
 from shiel.code import code_claude_ui
 from shiel.code import code_policy
 from shiel.code import code_subagents
+from shiel.code import code_subsessions
 from shiel.code import code_web
 
 READ_TIMEOUT = 45          # qwen serve sends a heartbeat every 15 s
@@ -345,7 +350,27 @@ def normalize_qwen(tc):
     if intent.tool == "ask_user_question":
         intent.questions = _claude_questions(raw)
         intent.title = "Answer a question from Qwen Code"
+    if is_qwen_session(intent.tool, raw):
+        # Qwen Code's own create_sub_session is a start_session: the same card, and the same rule (ask, except in full)
+        intent.subagent = code_subsessions.INTENT
+        intent.title = code_subsessions.intent_title(qwen_session_args(raw))
     return intent
+
+
+def is_qwen_session(tool, raw):
+    """A create_sub_session call that starts a plain new session in the same workspace (no sessionId to continue,
+    no other workspace): the one kind code_subsessions covers. Any other call is left as the daemon makes it."""
+    raw = _dict(raw)
+    return (tool == "create_sub_session" and isinstance(raw.get("prompt"), str)
+            and not raw.get("sessionId") and not raw.get("workspace"))
+
+
+def qwen_session_args(raw):
+    """create_sub_session's {prompt, name, ...} as start_session's arguments (context is always fresh)."""
+    raw = _dict(raw)
+    prompt = raw.get("prompt") if isinstance(raw.get("prompt"), str) else ""
+    title = raw.get("name") if isinstance(raw.get("name"), str) and raw["name"].strip() else prompt
+    return {"title": title, "prompt": prompt, "context": "fresh"}
 
 
 CLAUDE_EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
@@ -462,6 +487,10 @@ def normalize_claude(tc):
         intent.title = f"Start a workflow that runs several agents: {what}" if what else "Start a workflow that runs several agents"
     elif name in CLAUDE_COORD_TOOLS:
         intent.subagent = COORDINATION
+    elif code_subsessions.is_session_tool(name):
+        intent.subagent = code_subsessions.INTENT
+        intent.title = code_subsessions.intent_title(raw)
+        intent.tool = code_subsessions.TOOL_NAME
     return intent
 
 
@@ -528,7 +557,13 @@ def claude_tool(tc, tid):
         what = _workflow_what(raw)
         if what:
             f["description"] = what[:300]
-    return code_claude_ui.decorate(f, name, raw)
+    f = code_claude_ui.decorate(f, name, raw)
+    if code_subsessions.is_session_tool(name):
+        f["name"] = code_subsessions.TOOL_NAME
+        f["title"] = code_subsessions.intent_title(raw)
+        f["ask"] = "Start a session"
+        f.update(code_subsessions.frame_fields(raw))
+    return f
 
 
 _TASK_KINDS = {"shell": "shell", "local_bash": "shell", "agent": "agent", "local_agent": "agent",
@@ -565,9 +600,28 @@ def _content(items):
     return out
 
 
-def qwen_tool(tc, tid):
-    """A Shiel tool frame from a Qwen tool_call / tool_call_update / permission toolCall."""
-    return acp_tool(tc, tid, QWEN_SPEC)
+def qwen_tool(tc, tid, sessions=None):
+    """A Shiel tool frame from a Qwen tool_call / tool_call_update / permission toolCall. sessions: the ids of the
+    create_sub_session calls already seen to start a plain new session, so that a later update (which may not repeat
+    the arguments) keeps the start_session name; it grows with each such call."""
+    f = acp_tool(tc, tid, QWEN_SPEC)
+    raw = _dict(_dict(tc).get("rawInput"))
+    seen = sessions if sessions is not None else set()
+    if is_qwen_session(f.get("name"), raw):
+        seen.add(tid)
+    if f.get("name") == "create_sub_session" and tid in seen:
+        f["name"] = code_subsessions.TOOL_NAME
+        if raw:
+            args = qwen_session_args(raw)
+            f["title"] = code_subsessions.intent_title(args)
+            f.update(code_subsessions.frame_fields(args))
+        if f.get("status") == "completed":
+            for c in f.get("content") or []:
+                sid = code_subsessions.qwen_session_id(c.get("text")) if isinstance(c, dict) else None
+                if sid:
+                    f["session"] = dict(f.get("session") or {}, id=sid)
+                    break
+    return f
 
 
 def acp_tool(tc, tid, spec):
@@ -648,6 +702,7 @@ class _Live:
         self.options = {}         # requestId -> the request's permission options
         self.requests = {}        # requestId -> toolCall, for answer_user_question updates
         self.asked = None         # prompt id of a user message still being answered
+        self.sessions = set()     # ids of create_sub_session calls that start a plain new session (see qwen_tool)
 
 
 class QwenAdapter:
@@ -737,9 +792,11 @@ class QwenAdapter:
         for it in items:
             sid = isinstance(it, dict) and (it.get("sessionId") or it.get("id"))
             if sid:
+                parent = it.get("parentSessionId")
                 out.append({"id": sid, "title": it.get("displayName") or it.get("title") or "New session",
                             "updatedAt": it.get("updatedAt") or it.get("createdAt"),
-                            "busy": bool(it.get("hasActivePrompt")), "live": bool(it.get("live") or it.get("clientCount"))})
+                            "busy": bool(it.get("hasActivePrompt")), "live": bool(it.get("live") or it.get("clientCount")),
+                            "parent": parent if isinstance(parent, str) and parent else None})
         return out
 
     def delete(self, sid, project):
@@ -904,7 +961,7 @@ class QwenAdapter:
                     f["file"] = _user_file(c)
                 return [f]
             if su in ("tool_call", "tool_call_update"):
-                return [qwen_tool(u, u.get("toolCallId"))]
+                return [qwen_tool(u, u.get("toolCallId"), live.sessions)]
             if su == "usage_update":
                 f = context_frame(u.get("used"), u.get("size"))
                 return [f] if f else []
@@ -913,7 +970,7 @@ class QwenAdapter:
             rid, tc = d.get("requestId"), _dict(d.get("toolCall"))
             live.options[rid] = d.get("options") if isinstance(d.get("options"), list) else []
             live.requests[rid] = {"toolCall": tc}
-            f = {"type": "permission", "rid": rid, "tool": qwen_tool(tc, tc.get("toolCallId") or rid),
+            f = {"type": "permission", "rid": rid, "tool": qwen_tool(tc, tc.get("toolCallId") or rid, live.sessions),
                  "intent": normalize_qwen(tc)}
             if rid in settled:
                 f["settled"] = True

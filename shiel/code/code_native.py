@@ -114,6 +114,16 @@ finishes "cancelled"); a launch still queued then returns "Cancelled by user." w
 every SUB_FLUSH_SECONDS (or SUB_FLUSH_CHARS), flushed before the run's next other frame and before its final frame;
 the edit locks (_path_lock) are keyed by (device, inode) for an existing file, so aliases of a file share a lock.
 
+Sub-sessions (the Code mode `start_session` tool, shiel/code/code_subsessions.py): a session created while the host passes
+sessions_fn has the tool (after the agent tool) and a short "Sessions" paragraph in its system prompt. That is decided
+once and saved as "sessions" in messages.json (copied by fork); a session saved without it never gets either, so its
+prompt and tool list stay byte-identical, and a session started by start_session is created without it (one level;
+sub-runs never have it). In plan mode a call is refused before any permission frame. The launch is a tool frame {name
+"start_session", description <title>, session {title, context}, detail <prompt>} (the permission frame's tool carries the
+same); its permission intent has subagent "session", so code_policy asks, except in full access. After approval
+sessions_fn(sid, args, stopped) -> (ok, text) runs on the turn's thread (a wait blocks the turn until the reply, or
+until Stop), and the finished frame adds session.id read from the first line of the result.
+
 Standard library only.
 """
 import base64
@@ -144,6 +154,7 @@ from shiel.code import code_native_mcp
 from shiel.code import code_policy
 from shiel.code import code_sandbox
 from shiel.code import code_subagents
+from shiel.code import code_subsessions
 from shiel.code import code_web
 
 USER_AGENT = "shiel-native/1"
@@ -374,6 +385,25 @@ AGENT_TOOL = {
         },
     },
 }
+
+# Sessions created with sub-sessions (messages.json "sessions": true) add this tool after the agent tool (the text and
+# schema are code_subsessions', fixed, so a session's tool list never changes).
+SESSION_TOOL = {
+    "type": "function",
+    "function": {
+        "name": code_subsessions.TOOL_NAME,
+        "description": code_subsessions.DESCRIPTION,
+        "parameters": code_subsessions.PARAMETERS,
+    },
+}
+
+_SESSIONS = (
+    "Sessions:\n"
+    "- start_session starts a separate session the user can open and follow. Use it for separate work, not for a "
+    "result you need to carry on now (that is what a subagent is for). It shares this folder, so give it its own "
+    "files, and put in its prompt everything it needs: it can't see this conversation unless you fork it, and a "
+    "fork lacks the turn that is running."
+)
 
 # Added to the system prompt of sessions that have the agent tool only (older sessions keep their prompt).
 _DELEGATION = (
@@ -847,7 +877,7 @@ def _denial_note(intent, cwd):
 
 class _NativeSession:
     def __init__(self, sid, project, cwd, owner, tmp, home_dir, model="", effort="xhigh", mode="manual",
-                 sandbox=True, web_enabled=True, agents_md="", subagents=False):
+                 sandbox=True, web_enabled=True, agents_md="", subagents=False, sessions=False):
         self.id = sid
         self.project = project
         self.cwd = cwd
@@ -860,6 +890,7 @@ class _NativeSession:
         self.sandbox = sandbox
         self.web_enabled = bool(web_enabled)
         self.subagents = bool(subagents)   # has the agent tool; fixed at creation and saved (like web_enabled)
+        self.sessions = bool(sessions)     # has the start_session tool (code_subsessions); fixed and saved likewise
         self.agents_md = str(agents_md or "")
         self.messages = []           # OpenAI chat messages (excluding system prompt)
         self.events = queue.Queue()
@@ -1006,6 +1037,7 @@ class _SubRun:
         self.tools = tools
         self.tool_names = frozenset(t["function"]["name"] for t in tools)
         self.slot = slot                  # keeps concurrent runs' relay sockets apart (bwrap)
+        self.sessions = False             # a subagent never starts a session
         self.messages = []
         self.cancel_ev = threading.Event()
         self.stopped = False              # stopped by its own card's Stop, not by the session's
@@ -1052,7 +1084,7 @@ class NativeAdapter:
     }
 
     def __init__(self, state_dir, credentials=None, sandbox=None, http_stream=None, web_call=None, web_enabled=True,
-                 pool=None, connectors_fn=None, mcp_factory=None, cfg_fn=None):
+                 pool=None, connectors_fn=None, mcp_factory=None, cfg_fn=None, sessions_fn=None):
         """
         connectors_fn: callable(owner) -> {"mcp_servers": {...}, "skills": [...]} (code_native_mcp); new sessions
                      freeze the enabled servers' tools and a skills index from it.
@@ -1060,6 +1092,8 @@ class NativeAdapter:
         cfg_fn:      callable() -> the webui.json dict. With it, a new session gets the agent tool when
                      code_subagents.enabled(cfg) (saved with the session); without it no session has subagents.
                      Its "upstream" and "code_subagents" keys give the parallel budget (code_subagents.max_parallel).
+        sessions_fn: callable(parent session id, arguments, stopped) -> (ok, text): the start_session tool
+                     (code_subsessions). With it a new session has the tool (saved with the session); without it none does.
         state_dir:   root directory for native harness state (usually ~/.config/shiel/code-agents).
         credentials: callable(owner) -> {"base_url", "api_key", "model", ...}.
         sandbox:     code_sandbox.Box (or None for unsandboxed in tests).
@@ -1086,6 +1120,7 @@ class NativeAdapter:
         self._connectors_fn = connectors_fn
         self._mcp_factory = mcp_factory or code_native_mcp.default_factory
         self._cfg_fn = cfg_fn
+        self._sessions_fn = sessions_fn
         self._budget = None                 # (limit, expires): code_subagents.max_parallel, which may probe the server
         self._budget_lock = threading.Lock()   # guards _budget and _budget_probing only; the probe runs outside it
         self._budget_probing = False
@@ -1179,6 +1214,7 @@ class NativeAdapter:
             "effort": st.effort,
             "web_enabled": st.web_enabled,
             "subagents": st.subagents,
+            "sessions": st.sessions,
             "agents_md": st.agents_md,
             "mcp_tools": st.mcp_tools,
             "mcp_map": st.mcp_map,
@@ -1231,11 +1267,12 @@ class NativeAdapter:
             sbx = True  # an admin requires the sandbox: a session can't opt out
         web_on = prefs.get("web_enabled") if isinstance(prefs.get("web_enabled"), bool) else self._web_enabled
         subs = prefs.get("subagents") if isinstance(prefs.get("subagents"), bool) else self._subagents_enabled()
+        sess = prefs.get("sessions") if isinstance(prefs.get("sessions"), bool) else self._sessions_fn is not None
         amd = _load_agents_md(cwd) if agents_md is None else str(agents_md)
         st = _NativeSession(
             sid, project, cwd, owner, tmp, hdir,
             model=model, effort=effort, mode=mode, sandbox=sbx,
-            web_enabled=web_on, agents_md=amd, subagents=subs,
+            web_enabled=web_on, agents_md=amd, subagents=subs, sessions=sess,
         )
         self._attach_connectors(st, saved)
         return st
@@ -1311,6 +1348,7 @@ class NativeAdapter:
         if isinstance(saved.get("web_enabled"), bool):
             load_prefs["web_enabled"] = saved["web_enabled"]
         load_prefs["subagents"] = saved.get("subagents") is True   # a session saved before subagents never has them
+        load_prefs["sessions"] = saved.get("sessions") is True     # nor one saved before sub-sessions the tool
         saved_amd = saved.get("agents_md") if isinstance(saved.get("agents_md"), str) else None
         st = self._make_session(sid, proj, work_cwd, owner, load_prefs, agents_md=saved_amd, saved=saved)
         if isinstance(saved.get("messages"), list):
@@ -1660,6 +1698,8 @@ class NativeAdapter:
         parts = [_SYSTEM_BASE.format(cwd=st.cwd)]
         if st.subagents:
             parts.append(_DELEGATION)
+        if st.sessions:
+            parts.append(_SESSIONS)
         if st.sandbox_note:
             parts.append(st.sandbox_note)
         if st.agents_md:
@@ -1705,6 +1745,8 @@ class NativeAdapter:
         base = TOOLS if st.web_enabled else CORE_TOOLS
         if st.subagents:
             base = base + [AGENT_TOOL]
+        if st.sessions:
+            base = base + [SESSION_TOOL]
         return base + st.mcp_tools if st.mcp_tools else base
 
     def _run_turn(self, st, blocks):
@@ -2426,7 +2468,8 @@ class NativeAdapter:
                         pass
         note = saved.get("sandbox_note")
         data = {key: saved.get(key) for key in ("project", "cwd", "owner", "model", "effort", "web_enabled",
-                                                "subagents", "agents_md", "mcp_tools", "mcp_map", "skills_index")}
+                                                "subagents", "sessions", "agents_md", "mcp_tools", "mcp_map",
+                                                "skills_index")}
         data.update({
             "announced": self._announced_from(messages),
             "sandbox_note": note.replace(old_tmp, new_tmp) if isinstance(note, str) else note,
@@ -2508,6 +2551,10 @@ class NativeAdapter:
             # code_policy approves a launch of Shiel's own role (plan mode: scout only); its own requests come back here
             return code_policy.Intent(kind="other", title=f"{title}: {what}" if what else title, tool=name,
                                       subagent=role)
+        if name == code_subsessions.TOOL_NAME:
+            # code_policy asks the user (full access: goes ahead); plan mode is refused before this is asked
+            return code_policy.Intent(kind="other", title=code_subsessions.intent_title(args), tool=name,
+                                      subagent=code_subsessions.INTENT)
         return code_policy.Intent(kind="other", title=name or "tool", tool=name)
 
     # -- file tool guards
@@ -2672,6 +2719,10 @@ class NativeAdapter:
             if st.mode == "plan" and args["role"] != "scout":
                 return "In plan mode only a scout subagent can run (it is read-only). Plan first, then delegate once the plan is approved."
             return None
+        if name == code_subsessions.TOOL_NAME and st.sessions:
+            if st.mode == "plan":
+                return code_subsessions.PLAN_MODE
+            return code_subsessions.validate(args)[1]
         if name == "run_command":
             if not text("command"):
                 return "run_command needs a non-empty `command` string."
@@ -2738,7 +2789,7 @@ class NativeAdapter:
         names = ", ".join(t["function"]["name"] for t in self._tools_for(st))
         return f"unknown tool '{name}'. Available tools: {names}."
 
-    def _request_permission(self, st, tc_id, name, args, intent, diff_content=None, ui=None):
+    def _request_permission(self, st, tc_id, name, args, intent, diff_content=None, ui=None, extra=None):
         rid = "req-" + secrets.token_hex(6)
         ev = threading.Event()
         req = {"ev": ev, "allow": False, "answers": None, "reply": None,
@@ -2755,6 +2806,8 @@ class NativeAdapter:
         }
         if diff_content:
             tool_info["content"] = diff_content
+        if extra:
+            tool_info.update(extra)
         asked = {"type": "permission", "rid": rid, "tool": tool_info, "intent": intent}
         if ui:
             asked["ui"] = ui
@@ -2791,6 +2844,10 @@ class NativeAdapter:
         if name == "agent" and st.subagents and intent.subagent and not isinstance(st, _SubRun):   # the launch card: role, task, and where it works (no card for a call to a tool the session lacks)
             tool_base["description"] = " ".join(str(args.get("task") or "").split())[:120]
             tool_base["delegate"] = {"type": intent.subagent, "isolation": None, "background": False}
+        extra = None
+        if name == code_subsessions.TOOL_NAME and st.sessions and not isinstance(st, _SubRun):
+            extra = code_subsessions.frame_fields(args)   # the card: title, whether it forks, the prompt
+            tool_base.update(extra)
         self._emit(st, dict(tool_base, status="pending"))
 
         if name == "exit_plan_mode" and not isinstance(st, _SubRun):   # its own checks (plan mode, plan text) come before any permission frame
@@ -2806,7 +2863,8 @@ class NativeAdapter:
             return bad if bad.startswith("Error:") else "Error: " + bad
 
         diff_content = self._preview_diff(st, name, args)
-        allowed, answers, _reply = self._request_permission(st, tc_id, name, args, intent, diff_content=diff_content)
+        allowed, answers, _reply = self._request_permission(st, tc_id, name, args, intent, diff_content=diff_content,
+                                                            extra=extra)
         if not allowed and (st.cancel_ev.is_set() or st.closed):   # Stop (or a delete) ended the wait: not a denial
             self._emit(st, dict(tool_base, status="failed", content=[{"type": "text", "text": "Cancelled by user."}]))
             return "Cancelled by user."
@@ -2823,6 +2881,8 @@ class NativeAdapter:
         self._emit(st, dict(tool_base, status="in_progress"))
         if name == "agent":   # the run reports through its own frames; agent calls in parallel share no progress slot
             return self._launch_agent(st, tc, tool_base, args)
+        if extra is not None:
+            return self._start_session(st, tc, tool_base, args)
         st.tool_progress = lambda text: self._emit(
             st, dict(tool_base, status="in_progress", content=[{"type": "text", "text": text}]), record=False)
         try:
@@ -2836,6 +2896,22 @@ class NativeAdapter:
         self._emit(st, done_frame)
         tc["ok"] = bool(ok)  # lets _run_turn tell a write that landed from one that failed
         return text
+
+    def _start_session(self, st, tc, tool_base, args):
+        """Runs an approved start_session call (code_subsessions.start through the host's sessions_fn). With
+        wait it returns when the sub-session's first reply is in, or when this turn is stopped."""
+        stopped = lambda: st.cancel_ev.is_set() or st.closed   # noqa: E731
+        try:
+            ok, text = self._sessions_fn(st.id, args, stopped) if self._sessions_fn else (False, "Sub-sessions aren't available here.")
+        except Exception as e:  # noqa: BLE001
+            ok, text = False, f"Couldn't start the sub-session: {e}"
+        done = dict(tool_base, status="completed" if ok else "failed", content=[{"type": "text", "text": text[:16000]}])
+        sid = code_subsessions.session_id_from(text) if ok else None
+        if sid:
+            done["session"] = dict(done.get("session") or {}, id=sid)
+        self._emit(st, done)
+        tc["ok"] = bool(ok)
+        return text if ok else "Error: " + text
 
     # -- subagents
     def _sub_tools(self, st, role):

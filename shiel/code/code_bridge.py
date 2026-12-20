@@ -246,11 +246,12 @@ class Hub:
     agent_of: session id -> the agent recorded for it (None: the default).
     sandbox_off: session id -> whether its owner may turn the sandbox off (None: anyone may). Where it says
     no, a `sandbox: false` preference is stored and applied as true (open_new's own sandbox_off=False does
-    the same for a session not yet on record)."""
+    the same for a session not yet on record).
+    on_launch: (session, frame), called for every live start_session tool frame (code_subsessions), never for history."""
 
     def __init__(self, agents, on_install=None, prefs=None, models=None, on_activity=None, ceiling=None,
                  agent_of=None, cwd_of=None, prepare_cwd=None, summaries=None, unfiltered_of=None,
-                 sandbox_off=None):
+                 sandbox_off=None, on_launch=None):
         self.agents = dict(agents) if isinstance(agents, dict) else {agents.name: agents}
         self.default = next(iter(self.agents))
         self.agent_of = agent_of
@@ -260,6 +261,7 @@ class Hub:
         self.on_activity = on_activity   # (session, state, detail): "running" | "waiting" | "done" | "error" | None
         self.ceiling = ceiling           # session id -> highest permission mode its owner may use (None: no cap)
         self.sandbox_off = sandbox_off   # session id -> may its owner turn the sandbox off (None: anyone may)
+        self.on_launch = on_launch       # (session, tool frame): a live start_session launch (code_subsessions), never history
         self.prefs = prefs or MemoryPrefs()
         self.summaries = summaries or MemorySummaries()
         self.unfiltered_of = unfiltered_of   # model -> its "-unfiltered" name, or None when it has no adapters
@@ -869,4 +871,9 @@ class Hub:
             s.busy = True
             s.suggestion = None
             self._report(s, "running")
+        elif t == "tool" and f.get("name") == "start_session" and self.on_launch and not s.seeding:
+            try:
+                self.on_launch(s, f)
+            except Exception:  # noqa: BLE001  (following a launch must never stop the session's frames)
+                pass
         s.add(f)
