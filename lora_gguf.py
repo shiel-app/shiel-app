@@ -19,8 +19,12 @@ The fused experts hold one rank-r pair per expert: lora_A is stored as [experts*
 change, while lora_B is stored as [out, r*experts] (column k*experts+e) and is rewritten as
 [experts, out, r]. The output for OpenUncensored's Qwen4 35B-A3B adapter was checked byte for byte against
 a GGUF adapter that llama-server already loads.
+
+The oMLX engine reads neither format. gguf_to_omlx() turns a llama.cpp GGUF adapter into an "omlx-lora" v1 folder
+(see "oMLX adapters" at the end of this file); omlx_adapter_dir() does it once per GGUF and caches the result.
 """
 import array
+import hashlib
 import json
 import mmap
 import os
@@ -28,6 +32,7 @@ import re
 import shutil
 import struct
 import sys
+import tempfile
 
 try:
     import gguf_header
@@ -608,3 +613,346 @@ def prepare_adapter_for_engine(src_path, dst_dir, engine_family, *, config_path=
         return info
 
     raise ConvertError(f"unsupported engine family for LoRA preparation: {engine_family!r}")
+
+
+# ------------------------------------------------------------------ oMLX adapters
+#
+# The oMLX engine (the Shiel fork, docs/superpowers/specs/2026-12-19-omlx-engine-design.md) loads one folder per
+# adapter, format "omlx-lora" v1:
+#
+#   adapter_config.json   {"format": "omlx-lora", "version": 1, "rank": R, "base_model": "...", "source": "..."}
+#                         plus provenance (source_sha256, architecture, scale, ssm_heads, converter)
+#   adapters.safetensors  F32 tensors "layers.{N}.{module path}.lora_a" / ".lora_b" (paths relative to the decoder
+#                         stack, so no "language_model.model." prefix) and "embed_tokens.lora_a" / ".lora_b"
+#
+#   linear     lora_a [r, in]       lora_b [r, out]
+#   experts    lora_a [E, r, in]    lora_b [E, r, out]      (SwitchLinear: one rank-r pair per routed expert)
+#   embedding  lora_a [vocab, r]    lora_b [r, dims]
+#
+# y = base(x) + (x @ lora_a.T) @ lora_b, so lora_b is the transpose of PEFT's / llama.cpp's [out, r] matrix, and the
+# factor the source runtime applied is already folded into it. llama.cpp's factor (llama_adapter_lora_weight::
+# get_scale) is alpha/rank when the GGUF key "adapter.lora.alpha" is present and non-zero, else 1, times the
+# per-request scale (which stays a runtime setting in oMLX too). rank is lora_b's first GGUF dimension. No other
+# spelling counts: Atomic Chat's abliteration adapter carries "adapter.lora_alpha" = 1.0, which llama.cpp ignores,
+# so its factor is 1.
+#
+# GGUF lists dimensions in the opposite order to numpy shapes, so a GGUF tensor with dims (a, b, c) is numpy
+# [c, b, a], row-major. That is how the stored flat arrays are read here: Qwen4 ffn_down_exps lora_a dims
+# (512, 2, 256) is [E=256, r=2, in=512], and lora_b dims (2, 2048, 256) is [E, out, r] before the transpose.
+#
+# MLX module names come from the model classes the oMLX venv loads (mlx_vlm/models/qwen4_exp/language.py,
+# mlx_lm/models/gemma4*.py, mlx_vlm/models/gemma4/language.py) and were checked against the weight names in
+# ~/models/mlx/Qwen4-35B-A3B-oQ5e-mtp/model.safetensors.index.json. MLX keeps the Hugging Face layout, which for
+# the Gated DeltaNet output projection is the "grouped" value-head order, so ssm_out un-tiles exactly like
+# gguf_to_peft does. Tensors that llama.cpp stores permuted in ways this file does not undo (ssm_in, the PLE key
+# projection, fused gate_up experts) are refused instead of converted wrongly.
+
+OMLX_FORMAT = "omlx-lora"
+OMLX_VERSION = 1
+OMLX_CONVERTER = 1   # bump when the mapping or layout changes: cached folders from an older converter are redone
+OMLX_CONFIG = "adapter_config.json"
+OMLX_WEIGHTS = "adapters.safetensors"
+
+# GGUF tensor -> (MLX module path inside layers.N, kind). kinds: linear, experts, ssm_out
+_OMLX_QWEN4 = {
+    "ssm_out": ("linear_attn.out_proj", "ssm_out"),
+    "attn_output": ("self_attn.o_proj", "linear"),
+    "attn_q": ("self_attn.q_proj", "linear"),
+    "attn_k": ("self_attn.k_proj", "linear"),
+    "attn_v": ("self_attn.v_proj", "linear"),
+    "ffn_gate_shexp": ("mlp.shared_expert.gate_proj", "linear"),
+    "ffn_up_shexp": ("mlp.shared_expert.up_proj", "linear"),
+    "ffn_down_shexp": ("mlp.shared_expert.down_proj", "linear"),
+    "ffn_gate_exps": ("mlp.switch_mlp.gate_proj", "experts"),
+    "ffn_up_exps": ("mlp.switch_mlp.up_proj", "experts"),
+    "ffn_down_exps": ("mlp.switch_mlp.down_proj", "experts"),
+    # Qwen4ExpPLELayer.value_proj: Linear(ple_embed_dim, hidden). llama.cpp's blk.N.ple_value is the same matrix
+    # (the adapter's A is [r, 2048] and B [2048, r]; key_proj would have 8192 outputs).
+    "ple_value": ("ple.value_proj", "linear"),
+}
+_OMLX_GEMMA4 = {
+    "attn_output": ("self_attn.o_proj", "linear"),
+    "attn_q": ("self_attn.q_proj", "linear"),
+    "attn_k": ("self_attn.k_proj", "linear"),
+    "attn_v": ("self_attn.v_proj", "linear"),
+    "ffn_gate": ("mlp.gate_proj", "linear"),
+    "ffn_up": ("mlp.up_proj", "linear"),
+    "ffn_down": ("mlp.down_proj", "linear"),
+    "ffn_gate_exps": ("experts.switch_glu.gate_proj", "experts"),
+    "ffn_up_exps": ("experts.switch_glu.up_proj", "experts"),
+    "ffn_down_exps": ("experts.switch_glu.down_proj", "experts"),
+}
+_OMLX_ARCHS = {"qwen4exp": _OMLX_QWEN4, "gemma4": _OMLX_GEMMA4}
+_OMLX_EMBED = "embed_tokens"
+_GGUF_BLK = re.compile(r"^blk\.(\d+)\.([a-z0-9_]+)\.weight\.lora_([ab])$")
+_GGUF_EMBD = re.compile(r"^token_embd\.weight\.lora_([ab])$")
+
+
+def _transpose_last2(arr, batch, rows, cols):
+    """[batch, rows, cols] -> [batch, cols, rows] as one flat array('f') (loops over the small rank axis)."""
+    res = array.array("f", bytes(4 * len(arr)))
+    block = rows * cols
+    for b in range(batch):
+        base = b * block
+        for c in range(cols):
+            res[base + c * rows:base + (c + 1) * rows] = arr[base + c:base + block:cols]
+    return res
+
+
+def _scaled(arr, factor):
+    if factor == 1.0:
+        return arr
+    return array.array("f", [x * factor for x in arr])
+
+
+def lora_factor(kv, rank):
+    """The factor llama.cpp multiplies a GGUF LoRA by (before the per-request scale): alpha/rank when
+    "adapter.lora.alpha" is present and non-zero, else 1."""
+    alpha = kv.get("adapter.lora.alpha")
+    try:
+        alpha = float(alpha) if alpha is not None else 0.0
+    except (TypeError, ValueError):
+        alpha = 0.0
+    return alpha / rank if alpha else 1.0
+
+
+def ssm_heads_from_mlx_config(model_dir):
+    """{"k_heads", "v_heads", "head_dim"} for the Gated DeltaNet value heads, read from an MLX model folder's
+    config.json (text_config.linear_num_key_heads / linear_num_value_heads / linear_value_head_dim), or None."""
+    try:
+        with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return None
+    text = cfg.get("text_config") or cfg
+    k, v, d = (text.get(x) for x in ("linear_num_key_heads", "linear_num_value_heads", "linear_value_head_dim"))
+    if not (k and v and d):
+        return None
+    return {"k_heads": int(k), "v_heads": int(v), "head_dim": int(d)}
+
+
+def write_safetensors(path, tensors, metadata=None):
+    """Write {name: (shape, array('f'))} as an F32 safetensors file: u64 LE header length, a JSON header padded
+    with spaces to a multiple of 8, then the raw little-endian bytes in sorted-name order."""
+    header = {"__metadata__": {str(k): str(v) for k, v in (metadata or {}).items()}}
+    blobs, off = [], 0
+    for name in sorted(tensors):
+        shape, data = tensors[name]
+        n = 1
+        for d in shape:
+            n *= d
+        if n != len(data):
+            raise ConvertError(f"{name}: {len(data)} values do not fill shape {list(shape)}")
+        if sys.byteorder == "big":
+            data = array.array("f", data)
+            data.byteswap()
+        raw = data.tobytes()
+        header[name] = {"dtype": "F32", "shape": list(shape), "data_offsets": [off, off + len(raw)]}
+        blobs.append(raw)
+        off += len(raw)
+    h = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    h += b" " * ((-len(h)) % 8)
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(h)) + h)
+        for raw in blobs:
+            f.write(raw)
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def gguf_to_omlx(gguf_path, out_dir, base_meta=None):
+    """Convert the llama.cpp GGUF LoRA adapter `gguf_path` into the "omlx-lora" v1 folder `out_dir`.
+
+    base_meta (all optional): "architecture" (default: the GGUF's general.architecture; qwen4exp and gemma4 are
+    known), "base_model" (a label written to the config), "ssm_heads" {"k_heads", "v_heads", "head_dim"} (needed
+    only when the adapter touches ssm_out; or "model_dir", an MLX model folder whose config.json gives them).
+    Returns (tensor_count, config dict). Raises ConvertError for anything it cannot map exactly."""
+    meta = dict(base_meta or {})
+    kv, tensors = _read_gguf_adapter(gguf_path)
+    if not tensors:
+        raise ConvertError("GGUF adapter contains no tensors")
+    arch = meta.get("architecture") or kv.get("general.architecture")
+    table = _OMLX_ARCHS.get(arch)
+    if table is None:
+        raise ConvertError(f"no oMLX adapter mapping for architecture {arch!r} (known: {', '.join(sorted(_OMLX_ARCHS))})")
+    heads = meta.get("ssm_heads") or (ssm_heads_from_mlx_config(meta["model_dir"]) if meta.get("model_dir") else None)
+
+    pairs = {}  # output module key -> {"a": (dims, arr), "b": (dims, arr), "kind": kind, "gguf": tensor name}
+    for name, dims, arr in tensors:
+        m = _GGUF_BLK.match(name)
+        if m:
+            entry = table.get(m.group(2))
+            if entry is None:
+                raise ConvertError(f"unsupported GGUF adapter tensor {name!r} for architecture {arch}")
+            module, kind = f"layers.{int(m.group(1))}.{entry[0]}", entry[1]
+            side = m.group(3)
+        else:
+            m = _GGUF_EMBD.match(name)
+            if not m:
+                raise ConvertError(f"unsupported GGUF adapter tensor {name!r}")
+            module, kind, side = _OMLX_EMBED, "embed", m.group(1)
+        slot = pairs.setdefault(module, {"kind": kind, "gguf": name})
+        if side in slot:
+            raise ConvertError(f"{name}: duplicate tensor")
+        slot[side] = (tuple(dims), arr)
+
+    out, ranks, factors = {}, [], set()
+    for module in sorted(pairs):
+        slot = pairs[module]
+        kind = slot["kind"]
+        if "a" not in slot or "b" not in slot:
+            raise ConvertError(f"{module}: the adapter has only one of lora_a and lora_b ({slot['gguf']})")
+        (da, a), (db, b) = slot["a"], slot["b"]
+        want = 3 if kind == "experts" else 2
+        if len(da) != want or len(db) != want:
+            raise ConvertError(f"{module}: unexpected GGUF dims {list(da)} / {list(db)}")
+        rank = db[0]
+        factor = lora_factor(kv, rank)
+        factors.add(factor)
+        ranks.append(rank)
+        if kind == "experts":
+            in_dim, r_a, experts = da
+            r_b, out_dim, experts_b = db
+            if r_a != rank or experts_b != experts:
+                raise ConvertError(f"{module}: lora_a dims {list(da)} do not match lora_b dims {list(db)}")
+            # a [E, r, in] as stored; b numpy [E, out, r] -> [E, r, out]
+            out[f"{module}.lora_a"] = ([experts, rank, in_dim], a)
+            out[f"{module}.lora_b"] = ([experts, rank, out_dim],
+                                       _scaled(_transpose_last2(b, experts, out_dim, rank), factor))
+            continue
+        if kind == "embed":
+            r_a, vocab = da
+            r_b, dims_out = db
+            if r_a != rank:
+                raise ConvertError(f"{module}: lora_a dims {list(da)} do not match lora_b dims {list(db)}")
+            out[f"{module}.lora_a"] = ([vocab, rank], a)  # numpy [vocab, r], as stored
+            out[f"{module}.lora_b"] = ([rank, dims_out], _scaled(_transpose_last2(b, 1, dims_out, rank), factor))
+            continue
+        in_dim, r_a = da
+        r_b, out_dim = db
+        if r_a != rank:
+            raise ConvertError(f"{module}: lora_a dims {list(da)} do not match lora_b dims {list(db)}")
+        if kind == "ssm_out":
+            if not heads:
+                raise ConvertError("the adapter has a Gated DeltaNet projection (ssm_out) but no ssm_heads were given")
+            a = _untile_heads(a, rank, in_dim, heads["k_heads"], heads["v_heads"], heads["head_dim"])
+        out[f"{module}.lora_a"] = ([rank, in_dim], a)
+        out[f"{module}.lora_b"] = ([rank, out_dim], _scaled(_transpose_last2(b, 1, out_dim, rank), factor))
+
+    os.makedirs(out_dir, exist_ok=True)
+    st_path = os.path.join(out_dir, OMLX_WEIGHTS)
+    cfg_path = os.path.join(out_dir, OMLX_CONFIG)
+    cfg = {
+        "format": OMLX_FORMAT,
+        "version": OMLX_VERSION,
+        "rank": max(ranks),
+        "base_model": str(meta.get("base_model") or meta.get("name") or ""),
+        "source": os.path.basename(str(gguf_path)),
+        "source_sha256": file_sha256(gguf_path),
+        "architecture": arch,
+        "scale": factors.pop() if len(factors) == 1 else sorted(factors),
+        "ssm_heads": heads,
+        "converter": OMLX_CONVERTER,
+    }
+    # weights first, config last: a folder with a config is a complete one
+    tmp = st_path + ".part"
+    try:
+        write_safetensors(tmp, out, {"format": "mlx"})
+        os.replace(tmp, st_path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    tmp = cfg_path + ".part"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, cfg_path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return len(out), cfg
+
+
+def _omlx_dir_ok(path, sha, heads):
+    """True when `path` holds a finished conversion of the GGUF with this sha256 by this converter."""
+    try:
+        with open(os.path.join(path, OMLX_CONFIG), encoding="utf-8") as f:
+            cfg = json.load(f)
+        size = os.path.getsize(os.path.join(path, OMLX_WEIGHTS))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(cfg, dict) and cfg.get("format") == OMLX_FORMAT and cfg.get("version") == OMLX_VERSION
+            and cfg.get("converter") == OMLX_CONVERTER and cfg.get("source_sha256") == sha
+            and cfg.get("ssm_heads") == heads and size > 0)
+
+
+def _omlx_is_ours(path):
+    try:
+        with open(os.path.join(path, OMLX_CONFIG), encoding="utf-8") as f:
+            return json.load(f).get("format") == OMLX_FORMAT
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def omlx_adapter_dir(gguf_path, base_meta=None, *, cache_dir=None):
+    """The "omlx-lora" folder for the GGUF adapter `gguf_path`, converting it first if needed.
+
+    The folder is `<stem>.omlx-<first 16 hex of the GGUF's sha256>` next to the GGUF, or under `cache_dir` when
+    one is given. When that place cannot be written (a read-only models folder), Shiel's per-user cache is used.
+    Converting is skipped when the folder is already there for this exact file, converter and head layout, so
+    calling this on every model start is cheap (it hashes the GGUF, nothing else). A folder for an older
+    version of the same GGUF is removed. Concurrent callers are safe: each converts into its own scratch folder
+    and the first to finish wins. Returns the folder's path. base_meta is gguf_to_omlx's."""
+    gguf_path = os.path.abspath(os.path.expanduser(str(gguf_path)))
+    if not os.path.isfile(gguf_path):
+        raise ConvertError(f"adapter file not found: {gguf_path}")
+    meta = dict(base_meta or {})
+    heads = meta.get("ssm_heads") or (ssm_heads_from_mlx_config(meta["model_dir"]) if meta.get("model_dir") else None)
+    meta["ssm_heads"] = heads
+    sha = file_sha256(gguf_path)
+    stem = os.path.splitext(os.path.basename(gguf_path))[0]
+    leaf = f"{stem}.omlx-{sha[:16]}"
+    roots = [os.path.abspath(os.path.expanduser(cache_dir)) if cache_dir else os.path.dirname(gguf_path)]
+    if not cache_dir:
+        try:
+            import hostos
+            roots.append(os.path.join(hostos.cache_dir("Shiel"), "omlx-lora"))
+        except ImportError:
+            roots.append(os.path.join(tempfile.gettempdir(), "shiel-omlx-lora"))
+    last = None
+    for root in roots:
+        dest = os.path.join(root, leaf)
+        if _omlx_dir_ok(dest, sha, heads):
+            return dest
+        scratch = f"{dest}.part-{os.getpid()}"
+        try:
+            os.makedirs(root, exist_ok=True)
+            shutil.rmtree(scratch, ignore_errors=True)
+            gguf_to_omlx(gguf_path, scratch, meta)
+            try:
+                if os.path.isdir(dest):
+                    shutil.rmtree(dest)  # unfinished, or from another converter/head layout
+                os.rename(scratch, dest)
+            except OSError:
+                if not _omlx_dir_ok(dest, sha, heads):
+                    raise
+            # a concurrent caller finished first: keep its folder
+        except OSError as e:
+            last = e
+            continue
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        prefix = f"{stem}.omlx-"
+        for name in os.listdir(root):
+            old = os.path.join(root, name)
+            if name.startswith(prefix) and name != leaf and ".part-" not in name and _omlx_is_ours(old):
+                shutil.rmtree(old, ignore_errors=True)
+        return dest
+    raise ConvertError(f"cannot write the converted adapter: {last}")

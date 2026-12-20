@@ -5,7 +5,7 @@ Provides a unified `EngineWorker` abstraction across:
     (`--models-preset` + `--no-models-autoload`), serializing explicit model
     loads/unloads and slot save/restore operations.
   - `StandaloneProcessWorker`: manages per-model subprocesses for `llama`,
-    `strata`, `basalt`, and `radiance` engines, with optional `cuda-checkpoint`
+    `strata`, `basalt`, `radiance` and `omlx` engines, with optional `cuda-checkpoint`
     sleep/wake via an injectable `memctl` helper.
   - `ExternalEndpointWorker`: routes requests to an externally managed endpoint
     (e.g., Ollama, LM Studio, or an external llama-server).
@@ -14,7 +14,58 @@ llama-server's host prompt cache (`--cache-ram`) defaults to 8 GiB, which pushes
 model about 8 GB past its memory budget. Both llama workers therefore cap it to the host's RAM
 class (`default_cache_ram_mib`: 512 MiB under 12 GB, 2048 under 28 GB, 4096 under 56 GB, none
 above), unless the model's `extra_args` name `--cache-ram` / `-cram` or the `models.json` policy
-sets `cache_ram_mib` (-1 = no limit, 0 = off). Strata, Basalt and Radiance never get the flag.
+sets `cache_ram_mib` (-1 = no limit, 0 = off). Strata, Basalt, Radiance and oMLX never get the flag.
+
+The `omlx` engine (the Shiel fork of oMLX, Apple Silicon): `path` is an MLX model folder and each model gets its
+own `omlx serve` process. Nothing is read from or written to `~/.omlx`: the worker builds a base folder per model
+under `omlx_dir` (policy key `omlx_dir`, default `<user cache>/Shiel/omlx`), `<omlx_dir>/<model id>/`:
+
+    settings.json         host 127.0.0.1, the picked port, auth.api_key (the policy key file's key, when there
+                          is one; the file is mode 0600), model_dirs [models/], single_model_mode and
+                          model_fallback (any model name reaches the one model), hf_cache_enabled false (the
+                          Hugging Face cache is not scanned), memory (the fork's memory guard, see below),
+                          scheduler.max_concurrent_requests = parallel,
+                          cache.ssd_cache_dir = cache/ (the model's own prefix cache, kept across restarts)
+    models/<model id>     a symlink to the model folder (the name oMLX serves it under)
+    model_settings.json   for that model: is_pinned (oMLX loads it at startup, and GET /health answers 503
+                          "loading" until it has: that is the only health probe, /v1/models answers earlier),
+                          is_default, max_context_window = ctx, mtp_enabled (always written, see below), and
+                          `lora_adapters`
+                          [{"name": adapter id, "path": omlx-lora folder, "scale": 0}] in the order of the
+                          model's `lora` block (adapter ids 0, 1, ...; the default scale is 0, or the legacy
+                          block's own `scale`)
+    cache/                the paged SSD prefix cache
+    logs/                 oMLX's own log
+
+and starts `<omlx_bin> serve --base-path <dir> --model-dir <dir>/models --host H --port P --headless`
+(`omlx_bin` in the policy, default `omlx`) plus the entry's `extra_args`. The API key is never put on the command
+line. A `lora` adapter that is a llama.cpp GGUF is converted by `lora_gguf.omlx_adapter_dir` first (cached next to
+the GGUF, keyed by its checksum); one that is already a folder is used as it is. If a conversion fails the model
+doesn't start: dropping an adapter would shift the ids of the others. Per-request adapters are the same
+`"lora": [{"id", "scale"}]` array llama-server takes (registry.route_lora_request), including on /v1/messages.
+Slot save and restore stay llama-only; oMLX keeps its own prefix cache.
+
+Memory guard: the fork rejects a prompt that would take its process past a ceiling that depends on the tier
+(`memory.memory_guard_tier` in settings.json; the fork's CLI flag is `--memory-guard`). Its default, `balanced`,
+keeps about 8% of RAM free and counts only a quarter of the other apps' active memory as reclaimable, so a 39 GB
+model on a 64 GB Mac rejected an 83-token prompt (HTTP 400 "prefill memory guard") while desktop apps used RAM.
+Shiel's broker already decides whether a model fits (`memctl.can_fit`, `metal_headroom_fraction`), so the worker
+writes `aggressive` (keeps 2% of RAM, 1.5 to 4 GB; may count half of the other apps' active memory as reclaimable;
+the ceiling stays under the Metal cap) unless the model's `pack_meta` `omlx_memory_guard` or the policy key
+`omlx_memory_guard` says `safe`, `balanced`, `aggressive`, `off` (the guard is switched off) or a number of GB (a
+fixed ceiling). The model's entry wins over the policy; an `extra_args` `--memory-guard` wins over both. A value
+that is none of these stops the launch.
+
+The registry's memory estimate reserves only part of the model's shared KV pool (`registry.omlx_kv_tokens`: a quarter
+of `ctx` by default, `omlx_kv_reserve` in the policy or `pack_meta` changes it), so this guard is what protects the rest:
+every guarded tier is capped by the Metal cap, and a prompt that would take the process past 97% of the ceiling is
+refused with HTTP 400 instead of crashing or swapping the Mac. `off` removes the guard; a number of GB replaces its
+live free-memory term with a fixed ceiling (still capped by the Metal cap; see docs/reference.md).
+
+MTP: oMLX turns Lightning MTP on by itself only for a model with no saved settings, and `model_settings.json` is
+that saved record, so the worker writes `mtp_enabled` explicitly: false unless the entry has `pack_meta` `"mtp":
+true`. (On an M1 Max MTP gave no decode speedup on Qwen4-35B-A3B and costs about 1.5 GB; llama.cpp entries have no
+equivalent key: they only name `--spec-type ngram-mod` in `extra_args`.)
 
 Standard library + repo imports only.
 """
@@ -55,7 +106,14 @@ _ENGINE_DEFAULT_BINS = {
     "strata": "strata-server",
     "basalt": "basalt",
     "radiance": "radiance",
+    "omlx": "omlx",
 }
+
+OMLX_SSD_CACHE_MAX = "20GB"          # cap of one oMLX model's SSD prefix cache (pack_meta "ssd_cache_max_size" overrides)
+OMLX_MODEL_SETTINGS_VERSION = 4      # model_settings.json "version" of the oMLX the fork is based on
+OMLX_SETTINGS_VERSION = "1.0"
+OMLX_MEMORY_GUARD = "aggressive"     # the fork's memory guard tier unless the policy or pack_meta "omlx_memory_guard" says otherwise
+OMLX_MEMORY_GUARD_TIERS = ("safe", "balanced", "aggressive")
 
 
 # (upper bound of total host RAM in GB, --cache-ram MiB), first match wins; at or above the last
@@ -261,6 +319,33 @@ def _auth_headers(api_key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
 
+def _omlx_health_failed(body: Any) -> bool:
+    """True when an oMLX /health body says the pinned model is not loaded: status "healthy" (the server
+    ended its startup preload) but engine_pool.loaded_count is 0. A body without engine_pool (another
+    build, or a proxy) cannot tell, so it is not a failure."""
+    if not isinstance(body, dict):
+        return False
+    pool = body.get("engine_pool")
+    if not isinstance(pool, dict):
+        return False
+    loaded = pool.get("loaded_count")
+    return isinstance(loaded, int) and not isinstance(loaded, bool) and loaded < 1
+
+
+def _log_tail_note(log_path: str | None, limit: int = 1200) -> str:
+    """" Log tail: ..." for an error message, or "" when there is no readable log."""
+    if not log_path:
+        return ""
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - limit))
+            tail = f.read().decode("utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    return f" Log tail ({log_path}): {tail}" if tail else ""
+
+
 def _terminate_proc(
     proc: Any,
     *,
@@ -284,6 +369,63 @@ def _terminate_proc(
             run_cmd_fn(cleanup_cmd, capture_output=True, check=False, timeout=10)
         except Exception:
             pass
+
+
+def _write_private_json(path: str, doc: Any) -> None:
+    """Write `doc` as JSON to `path` through a temp file (mode 0600: it may hold the API key)."""
+    tmp = f"{path}.tmp-{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(doc, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def omlx_served_name(model_id: str) -> str:
+    """The folder name oMLX serves a model under: the model id with anything but letters, digits, `.`, `_`
+    and `-` replaced, and no leading dot (oMLX skips those)."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(model_id or "")).lstrip(".") or "model"
+
+
+def _omlx_default_dir() -> str:
+    try:
+        import hostos
+        return os.path.join(hostos.cache_dir("Shiel"), "omlx")
+    except ImportError:  # pragma: no cover - engines imported without the repo on sys.path
+        return os.path.join(tempfile.gettempdir(), "shiel-omlx")
+
+
+def omlx_memory_settings(value: Any, default: str = OMLX_MEMORY_GUARD) -> dict[str, Any]:
+    """The `memory` section of the fork's settings.json for a memory guard choice: a tier (`safe`, `balanced`,
+    `aggressive`), `off` (no guard), or a number of GB (a fixed ceiling, the fork's `custom` tier). Empty or None
+    means `default`. Anything else is a ValueError, so a typo stops the launch instead of silently guarding
+    differently."""
+    raw = default if value is None or (isinstance(value, str) and not value.strip()) else value
+    if isinstance(raw, bool):
+        raise ValueError(f"oMLX memory guard must be a tier, \"off\" or a number of GB, got {raw!r}")
+    if isinstance(raw, (int, float)) or (isinstance(raw, str) and re.fullmatch(r"\s*\d+(\.\d+)?\s*(gb)?\s*", raw, re.I)):
+        gb = float(raw if isinstance(raw, (int, float)) else re.sub(r"[^0-9.]", "", raw))
+        if gb <= 0:
+            raise ValueError(f"oMLX memory guard ceiling must be above 0 GB, got {raw!r}")
+        return {"prefill_memory_guard": True, "memory_guard_tier": "custom", "memory_guard_custom_ceiling_gb": gb}
+    tier = str(raw).strip().lower()
+    if tier == "off":
+        return {"prefill_memory_guard": False, "memory_guard_tier": default if default in OMLX_MEMORY_GUARD_TIERS else OMLX_MEMORY_GUARD}
+    if tier not in OMLX_MEMORY_GUARD_TIERS:
+        raise ValueError(f"oMLX memory guard must be one of {', '.join(OMLX_MEMORY_GUARD_TIERS)}, off or a number of GB, got {raw!r}")
+    return {"prefill_memory_guard": True, "memory_guard_tier": tier}
+
+
+def _omlx_convert_adapter(path: str, base_meta: dict[str, Any]) -> str:
+    import lora_gguf
+    return lora_gguf.omlx_adapter_dir(path, base_meta)
 
 
 def _extract_lora_scaled(spec: Any) -> str:
@@ -757,7 +899,7 @@ class LlamaRouterWorker(EngineWorker):
 
 
 class StandaloneProcessWorker(EngineWorker):
-    """Manages per-model subprocesses across `llama`, `strata`, `basalt`, and `radiance`.
+    """Manages per-model subprocesses across `llama`, `strata`, `basalt`, `radiance` and `omlx`.
 
     llama launches also get `--cache-ram` sized to the host's total RAM (`default_cache_ram_mib`,
     read once from `memctl.snapshot()`; `cache_ram_mib` overrides, -1 = no limit, 0 = off). Other
@@ -771,6 +913,10 @@ class StandaloneProcessWorker(EngineWorker):
         strata_bin: str = "strata-server",
         basalt_bin: str = "basalt",
         radiance_bin: str = "radiance",
+        omlx_bin: str = "omlx",
+        omlx_dir: str = "",
+        omlx_memory_guard: str = "",
+        adapter_fn=None,
         paths: dict[str, str] | None = None,
         api_key_file: str | None = None,
         api_key: str = "",
@@ -792,6 +938,10 @@ class StandaloneProcessWorker(EngineWorker):
         self.strata_bin = strata_bin
         self.basalt_bin = basalt_bin
         self.radiance_bin = radiance_bin
+        self.omlx_bin = omlx_bin
+        self.omlx_dir = os.path.expanduser(str(omlx_dir or "")) or _omlx_default_dir()
+        self.omlx_memory_guard = str(omlx_memory_guard or "").strip()
+        self._adapter_fn = adapter_fn or _omlx_convert_adapter
         self._explicit_paths = dict(paths) if paths else None
         self._temp_root: str | None = None
         self.api_key_file = api_key_file
@@ -832,6 +982,7 @@ class StandaloneProcessWorker(EngineWorker):
             "strata": self.strata_bin,
             "basalt": self.basalt_bin,
             "radiance": self.radiance_bin,
+            "omlx": self.omlx_bin,
         }.get(engine, _ENGINE_DEFAULT_BINS.get(engine, engine))
 
     def _host_ram_gb(self) -> float:
@@ -907,6 +1058,9 @@ class StandaloneProcessWorker(EngineWorker):
                 "cleanup_cmd": None,
             }
 
+        if engine == "omlx":
+            return self._build_omlx_launch(spec, port)
+
         if engine in ("strata", "basalt", "radiance"):
             paths = self._resolve_paths()
             default_backend = "rocm" if engine == "radiance" else "cuda"
@@ -979,6 +1133,102 @@ class StandaloneProcessWorker(EngineWorker):
 
         raise ValueError(f"Unsupported standalone engine: {engine!r}")
 
+    def _omlx_adapters(self, spec: Any, model_path: str, model_id: str) -> list[dict[str, Any]]:
+        """`lora_adapters` for the oMLX model's settings: each adapter of the `lora` block converted to an
+        omlx-lora folder (a folder path is used as it is), in load order, at scale 0 (a legacy single
+        adapter keeps its configured scale)."""
+        lora = _spec_get(spec, "lora")
+        if not isinstance(lora, dict):
+            return []
+        from shiel.runtime.registry import lora_adapters  # lazy: registry pulls in setup/hw probes
+        named = isinstance(lora.get("adapters"), list)
+        out: list[dict[str, Any]] = []
+        for a in lora_adapters(lora):
+            path = a["path"]
+            if not os.path.isdir(path):
+                try:
+                    path = self._adapter_fn(path, {"model_dir": model_path, "base_model": model_id})
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Could not convert the LoRA adapter {a['id']!r} for {model_id!r}: {exc}"
+                    ) from exc
+            try:
+                scale = 0.0 if named else float(lora.get("scale", 0) or 0)
+            except (TypeError, ValueError):
+                scale = 0.0
+            out.append({"name": a["id"], "path": path, "scale": scale})
+        return out
+
+    def _build_omlx_launch(self, spec: Any, port: int) -> dict[str, Any]:
+        """Write the oMLX base folder for one model and return its launch spec (see the module docstring)."""
+        model_id = str(_spec_get(spec, "id") or _spec_get(spec, "name") or "default")
+        model_path = str(_spec_get(spec, "path", "") or "")
+        ctx = max(1, int(_spec_get(spec, "ctx", 65536) or 65536))
+        parallel = max(1, int(_spec_get(spec, "parallel", 1) or 1))
+        extra_args = [str(a) for a in (_spec_get(spec, "extra_args") or [])]
+        pack_meta = dict(_spec_get(spec, "pack_meta") or {})
+        if not model_path or not os.path.isdir(model_path):
+            raise ValueError(f"oMLX model {model_id!r}: path must be an MLX model folder, got {model_path!r}")
+        guard = pack_meta.get("omlx_memory_guard")
+        memory = omlx_memory_settings(guard if guard not in (None, "") else (self.omlx_memory_guard or None))
+        name = omlx_served_name(model_id)
+        key = str(_spec_get(spec, "api_key", "") or self.api_key or "")
+        url = f"http://{self.host}:{int(port)}"
+
+        base = os.path.join(self.omlx_dir, name)
+        models_dir = os.path.join(base, "models")
+        cache_dir = os.path.join(base, "cache")
+        for d in (base, models_dir, cache_dir):
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        target = os.path.realpath(model_path)
+        for entry in os.listdir(models_dir):    # only this model is ever served from here
+            p = os.path.join(models_dir, entry)
+            if os.path.islink(p) and (entry != name or os.path.realpath(p) != target):
+                os.unlink(p)
+        link = os.path.join(models_dir, name)
+        if not os.path.lexists(link):
+            os.symlink(target, link)
+
+        from shiel.runtime.registry import omlx_flag  # lazy: registry pulls in setup/hw probes
+        adapters = self._omlx_adapters(spec, target, model_id)
+        _write_private_json(os.path.join(base, "settings.json"), {
+            "version": OMLX_SETTINGS_VERSION,
+            "server": {"host": self.host, "port": int(port), "log_level": "info"},
+            "model": {"model_dirs": [models_dir], "model_dir": models_dir, "model_fallback": True,
+                      "single_model_mode": True},
+            "memory": memory,
+            "scheduler": {"max_concurrent_requests": parallel},
+            "cache": {"enabled": True, "ssd_cache_dir": cache_dir,
+                      "ssd_cache_max_size": str(pack_meta.get("ssd_cache_max_size") or OMLX_SSD_CACHE_MAX)},
+            "auth": {"api_key": key or None},
+            "huggingface": {"hf_cache_enabled": False},
+        })
+        # mtp_enabled is always written: oMLX turns MTP on by itself only for a model that has no saved settings
+        # yet, and this file is the saved settings. Off unless the entry asks (pack_meta "mtp": true).
+        model_settings: dict[str, Any] = {"max_context_window": ctx, "is_pinned": True, "is_default": True,
+                                          "mtp_enabled": omlx_flag(pack_meta.get("mtp"))}
+        if adapters:
+            model_settings["lora_adapters"] = adapters
+        _write_private_json(os.path.join(base, "model_settings.json"), {
+            "version": OMLX_MODEL_SETTINGS_VERSION, "models": {name: model_settings},
+        })
+
+        exe = str(_spec_get(spec, "bin") or self._bin_for_engine("omlx", pack_meta))
+        argv = [exe, "serve", "--base-path", base, "--model-dir", models_dir,
+                "--host", self.host, "--port", str(int(port)), "--headless"]
+        argv.extend(extra_args)
+        env = {"OMLX_BASE_PATH": base, "HF_HUB_OFFLINE": "1"}
+        env.update(pack_meta.get("env") or {})
+        return {
+            "argv": argv,
+            "env": env,
+            "working_dir": pack_meta.get("working_dir") or pack_meta.get("dir"),
+            "health_url": f"{url}/health",
+            "health_only": True,   # /v1/models answers before the pinned model has loaded; /health doesn't
+            "api_base": url,
+            "cleanup_cmd": None,
+        }
+
     def _headers_for(self, spec: Any = None) -> dict[str, str]:
         key = str(_spec_get(spec, "api_key", "") or self.api_key or "")
         return _auth_headers(key)
@@ -991,11 +1241,17 @@ class StandaloneProcessWorker(EngineWorker):
         headers: dict[str, str],
         timeout_s: float,
         model_id: str,
+        health_only: bool = False,
+        log_path: str | None = None,
     ) -> None:
+        """Wait until `health_url` (else GET /v1/models, unless `health_only`) answers, the process exits, or
+        the timeout passes. oMLX is health_only: its /v1/models answers before the model has loaded, and its
+        /health answers 200 even when the pinned preload failed (a bad adapter, a load error), with
+        engine_pool.loaded_count 0: that is a failed start, quoted from the log tail, not a ready model."""
         deadline = time.monotonic() + float(timeout_s)
         probe_urls = [health_url]
         fallback_models = f"{api_base}/v1/models"
-        if fallback_models not in probe_urls:
+        if not health_only and fallback_models not in probe_urls:
             probe_urls.append(fallback_models)
 
         while True:
@@ -1004,7 +1260,12 @@ class StandaloneProcessWorker(EngineWorker):
                     f"Engine process for {model_id!r} exited early with code {proc.returncode}"
                 )
             for u in probe_urls:
-                status, _ = self._http("GET", u, None, headers, 2.0)
+                status, body = self._http("GET", u, None, headers, 2.0)
+                if health_only and 200 <= status < 400 and _omlx_health_failed(body):
+                    raise RuntimeError(
+                        f"The engine for {model_id!r} is up but did not load the model."
+                        + _log_tail_note(log_path)
+                    )
                 if 200 <= status < 400 or status in (401, 403):
                     return
             if time.monotonic() >= deadline:
@@ -1046,9 +1307,19 @@ class StandaloneProcessWorker(EngineWorker):
             if self.log_dir:
                 safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", model_id) or "model"
                 popen_kw["log_path"] = os.path.join(self.log_dir, f"{safe_id}.log")
-            proc = self._popen(launch["argv"], **popen_kw)
+            health_only = bool(launch.get("health_only"))
             try:
-                self._wait_healthy(proc, health_url, api_base, headers, timeout_s, model_id)
+                proc = self._popen(launch["argv"], **popen_kw)
+            except FileNotFoundError as exc:
+                if str(_spec_get(spec, "engine", "") or "").strip().lower() != "omlx":
+                    raise
+                raise RuntimeError(
+                    f"oMLX is not installed here ({launch['argv'][0]!r} not found). Install it, or set "
+                    f"\"omlx_bin\" in the models.json policy to its path."
+                ) from exc
+            try:
+                self._wait_healthy(proc, health_url, api_base, headers, timeout_s, model_id, health_only,
+                                   popen_kw.get("log_path"))
             except Exception:
                 _terminate_proc(proc, cleanup_cmd=cleanup_cmd, run_cmd_fn=self._run_cmd)
                 raise
@@ -1060,6 +1331,7 @@ class StandaloneProcessWorker(EngineWorker):
                 "spec": spec,
                 "checkpointed": False,
                 "health_url": health_url,
+                "health_only": health_only,
                 "cleanup_cmd": cleanup_cmd,
             }
             return api_base
@@ -1153,6 +1425,7 @@ class StandaloneProcessWorker(EngineWorker):
                                 self._headers_for(entry.get("spec")),
                                 timeout_s,
                                 model_id,
+                                bool(entry.get("health_only")),
                             )
                             return entry["url"]
                         except Exception:
@@ -1358,6 +1631,10 @@ _STANDALONE_KWARGS = {
     "strata_bin",
     "basalt_bin",
     "radiance_bin",
+    "omlx_bin",
+    "omlx_dir",
+    "omlx_memory_guard",
+    "adapter_fn",
     "paths",
     "api_key_file",
     "api_key",
@@ -1388,7 +1665,7 @@ def create_worker_for_spec(
     upstream_url = str(_spec_get(spec, "upstream_url", "") or "").strip()
 
     if engine == "external" or (
-        upstream_url and engine not in ("llama", "strata", "basalt", "radiance")
+        upstream_url and engine not in ("llama", "strata", "basalt", "radiance", "omlx")
     ):
         ext_kw = {k: v for k, v in kwargs.items() if k in _EXTERNAL_KWARGS}
         return ExternalEndpointWorker(**ext_kw)
@@ -1418,7 +1695,7 @@ class WorkerFactory:
         upstream_url = str(_spec_get(spec, "upstream_url", "") or "").strip()
         with self._lock:
             if engine == "external" or (
-                upstream_url and engine not in ("llama", "strata", "basalt", "radiance")
+                upstream_url and engine not in ("llama", "strata", "basalt", "radiance", "omlx")
             ):
                 if self._external is None:
                     ext_kw = {k: v for k, v in self.kwargs.items() if k in _EXTERNAL_KWARGS}

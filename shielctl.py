@@ -136,7 +136,7 @@ def _log_tail(path, n=LOG_TAIL_LINES):
 
 def _service_names(stack):
     names = []
-    if stack and stack.get("backend") == "managed":
+    if stack and stack.get("backend") == "managed" and not setup_apply.broker_runs_model(stack):
         names.append(("local.shiel.server", "shiel-server"))
     names.append(("local.shiel.app", "shiel-app"))
     if stack and stack.get("api"):
@@ -197,7 +197,7 @@ def cmd_start(paths, stack):
                 kw["start_new_session"] = True
             procs[name] = (subprocess.Popen(argv, **kw), logf)
 
-    if stack and stack.get("backend") == "managed" and stack.get("model_path"):
+    if setup_apply.runs_model_service(stack):   # an oMLX model is started by the API proxy's Model Broker instead
         srv_spec = setup_apply.engine_server_spec(stack, paths)
         spawn("server", srv_spec["argv"], "llama-server.log", srv_spec.get("working_dir") or paths["app_dir"],
               {**env, **(srv_spec.get("env") or {})})
@@ -389,6 +389,9 @@ def cmd_bench(paths, stack, args, catalog=None, probe_fn=None, install_fn=None, 
     """Benchmark eligible inference engines on this computer, keep the fastest and delete the rest."""
     if not stack or stack.get("backend") != "managed" or not stack.get("model_path"):
         out("Shiel isn't configured with a managed local model yet. Run `shiel setup` first.")
+        return 1
+    if setup_apply.broker_runs_model(stack):
+        out("Shiel runs this model on oMLX, which is the only engine for it on this computer, so there is nothing to benchmark.")
         return 1
     cat = catalog or hwprobe.load_catalog()
     probe = (probe_fn or (lambda: hwprobe.probe_machine(cat)))()

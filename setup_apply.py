@@ -390,8 +390,25 @@ def _loopback_port(url, default):
 
 
 def model_port(stack):
-    """The port Shiel's own model server listens on: the port in stack.json's upstream URL, else 8080."""
+    """The port Shiel's own model server listens on: the port in stack.json's upstream URL, else 8080.
+    An oMLX install has no such server (its upstream is the model proxy, which starts the model), so a
+    later llama.cpp install starts from 8080 again."""
+    if broker_runs_model(stack):
+        return DEFAULT_MODEL_PORT
     return _loopback_port((stack or {}).get("upstream"), DEFAULT_MODEL_PORT)
+
+
+def broker_runs_model(stack):
+    """True when the Model Broker (in the API proxy) starts the chat model, as with the oMLX engine, so setup
+    installs no model-server service of its own: stack.json's engine family is "omlx"."""
+    eng = (stack or {}).get("engine")
+    return isinstance(eng, dict) and eng.get("family") == "omlx"
+
+
+def runs_model_service(stack):
+    """True when setup installs a service (or starts a process) for the model: a managed model that the
+    Broker does not start."""
+    return bool(stack and stack.get("backend") == "managed" and stack.get("model_path") and not broker_runs_model(stack))
 
 
 def resolve_ports(config_dir, managed, *, can_bind=None, web_is_ours=None, model_is_ours=None,
@@ -2185,6 +2202,121 @@ class InstallJob:
         self.state_ctx["mmproj_path"] = dest
         self.state_ctx.setdefault("downloaded_gguf_paths", []).append(dest)
 
+    def _do_omlx_install(self, idx, p):
+        """Make an oMLX available: the one found on this computer (checked again now), else the catalog's
+        `omlx.source` downloaded into <app dir>/engines/omlx (a release archive holding an `omlx` executable).
+        Without a working one and without a source the step fails and says so; the plan only asks for it when
+        one of the two exists (setup_plan.omlx_decision)."""
+        found = p.get("found")
+        if found and engine_scan:
+            rec = engine_scan.probe_omlx(found["path"], found.get("source") or "found", self.catalog, run_cmd=self.run_cmd)
+            if rec["ok"]:
+                self._adopt_omlx(rec)
+                return
+            self._log(f"  the oMLX at {found['path']} can't be used now: {rec['reason']}")
+        src = setup_plan.omlx_source(self.catalog)
+        if not src or not engine_scan:
+            raise SetupError("oMLX is not on this computer and Shiel has no download for it yet. "
+                             "Run setup again and choose llama.cpp, or install oMLX first.", kind="engine")
+        folder = os.path.join(self.paths["engines_dir"], "omlx")
+        if src.get("url"):
+            name = os.path.basename(urllib.parse.urlsplit(src["url"]).path) or "omlx.tar.gz"
+            rel = {"tag": str(src.get("tag") or ""), "name": name, "url": src["url"], "sha256": str(src["sha256"]).lower()}
+        else:
+            try:
+                rel = engine_bench.resolve_github_release(src["repo"], src["patterns"], self.catalog, self.fetch_json,
+                                                          fallback_tag=src.get("tag") or None, fetch_text=self.fetch_text)
+            except Exception as e:
+                raise RuntimeError(f"Could not find an oMLX release in {src['repo']}: {e}") from e
+        self._log(f"  release {rel.get('tag') or '(untagged)'} ({rel['name']})")
+        stage = folder + ".new"
+        archive = os.path.join(self.paths["engines_dir"], rel["name"])
+        os.makedirs(self.paths["engines_dir"], exist_ok=True)
+        if os.path.isdir(stage):
+            shutil.rmtree(stage)
+        self.downloader(rel["url"], archive, expected_sha256=rel.get("sha256"),
+                        on_progress=lambda frac: self._update_item(idx, p=round(frac * 0.8, 3)), catalog=self.catalog)
+        try:
+            extracted = extract_archive(archive, stage)
+        finally:
+            try:
+                os.remove(archive)
+            except OSError:
+                pass
+        exes = sorted((f for f in extracted if os.path.basename(f) == "omlx"),
+                      key=lambda f: (f.count(os.sep), len(f)))
+        if not exes:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise RuntimeError("The oMLX download has no `omlx` program inside")
+        rel_bin = os.path.relpath(os.path.realpath(exes[0]), os.path.realpath(stage))   # extract_archive returns real paths
+        if sys.platform != "win32":
+            os.chmod(exes[0], 0o755)
+        with open(os.path.join(stage, engine_scan.OMLX_MARKER), "w", encoding="utf-8") as f:
+            json.dump({"tag": rel.get("tag") or "", "bin": rel_bin}, f)
+        _mark_installed_by_shiel(stage)
+        prev = folder + ".prev"
+        if os.path.isdir(prev):
+            shutil.rmtree(prev)
+        if os.path.isdir(folder):
+            os.replace(folder, prev)
+        os.replace(stage, folder)
+        rec = engine_scan.probe_omlx(os.path.join(folder, rel_bin), "shiel", self.catalog, run_cmd=self.run_cmd)
+        if not rec["ok"]:
+            shutil.rmtree(folder, ignore_errors=True)
+            if os.path.isdir(prev):
+                os.replace(prev, folder)
+            raise SetupError(f"The oMLX that was downloaded can't be used: {rec['reason']}", kind="engine")
+        shutil.rmtree(prev, ignore_errors=True)
+        self._adopt_omlx(rec)
+
+    def _adopt_omlx(self, rec):
+        self._log("  using oMLX" + (f" {rec['version']}" if rec.get("version") else "") + f" at {rec['path']}")
+        self.state_ctx["omlx_engine"] = {"id": "omlx", "family": "omlx", "name": "oMLX", "backend": "metal",
+                                         "bin": rec["path"], "version": rec.get("version") or "",
+                                         "source": "found" if rec.get("source") in ("policy", "path", "found") else "shiel"}
+
+    def _do_mlx_model_download(self, idx, p):
+        """Download one Hugging Face repository (an MLX model folder: config.json, tokenizer files and
+        *.safetensors) into <models>/<model id>/mlx/, resuming files already there."""
+        repo = str(p["repo"])
+        rev = str(p.get("revision") or "main")
+        token = p.get("hf_token", "")
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        url = f"https://huggingface.co/api/models/{repo}/tree/{urllib.parse.quote(rev, safe='')}?recursive=true"
+        try:
+            entries = self.fetch_json(url, headers=headers, catalog=self.catalog)
+        except Exception as e:
+            raise RuntimeError(f"Could not list {repo} on Hugging Face: {e}") from e
+        files = []
+        for e in entries or []:
+            path = str(e.get("path") or "")
+            parts = path.split("/")
+            if e.get("type") != "file" or not path or path.startswith(("/", ".")) or ".." in parts \
+                    or any(x.startswith(".") for x in parts) or path.lower() == "readme.md":
+                continue
+            lfs = e.get("lfs") or {}
+            oid = str(lfs.get("oid") or "")
+            files.append({"path": path, "size": int(lfs.get("size") or e.get("size") or 0),
+                          "sha256": oid if re.fullmatch(r"[0-9a-fA-F]{64}", oid) else None})
+        names = {f["path"] for f in files}
+        if "config.json" not in names or not any(n.endswith(".safetensors") for n in names):
+            raise RuntimeError(f"{repo} does not look like an MLX model folder (it needs config.json and .safetensors files)")
+        dest_dir = os.path.join(self.paths["models_dir"], p["model_id"], "mlx")
+        total = sum(f["size"] for f in files) or 1
+        done = 0
+        for f in files:
+            dest = os.path.join(dest_dir, *f["path"].split("/"))
+            self._log(f"  fetching {f['path']} from {repo}")
+
+            def prog(frac, base=done, sz=f["size"] or 1):
+                self._update_item(idx, p=round(min(0.99, (base + frac * sz) / total), 3))
+
+            self.downloader(f"https://huggingface.co/{repo}/resolve/{urllib.parse.quote(rev, safe='')}/{urllib.parse.quote(f['path'])}",
+                            dest, expected_sha256=f["sha256"], token=token, on_progress=prog, catalog=self.catalog)
+            done += f["size"]
+        self.state_ctx["model_path"] = dest_dir
+        self.state_ctx["mlx_dir"] = dest_dir
+
     def _do_lora_download(self, idx, p):
         """Download the catalog's Unfiltered LoRA and prepare it for every target engine family.
 
@@ -2684,11 +2816,16 @@ class InstallJob:
         needs_native = harness == "native"
         needs_claude = harness in ("claude", "both")
         needs_qwen = harness in ("qwen", "both")
-        wants_api = bool(c.get("api")) or needs_native or (needs_claude and c.get("claudeProvider", "proxy") == "proxy")
+        api_asked = bool(c.get("api")) or needs_native or (needs_claude and c.get("claudeProvider", "proxy") == "proxy")
+        omlx_run = p.get("omlx") if isinstance(p.get("omlx"), dict) else None
+        wants_api = api_asked or bool(omlx_run)   # an oMLX model is started by the Broker inside the API proxy
 
-        if wants_api:
+        if api_asked:
             webui["api_users"] = webui.get("api_users") or "*"
+        if wants_api:
             webui["api_models_from"] = "http://127.0.0.1:8081"
+        if omlx_run:
+            webui["use_broker_for_chat"] = True
 
         if c.get("code"):
             if harness == "native":
@@ -2780,11 +2917,12 @@ class InstallJob:
                 _write_json(proxy_path, {
                     "listen": "127.0.0.1",
                     "port": 8081,
-                    "upstream": p["upstream"],
-                    "models": proxy_models,
+                    # an oMLX model is reached through the Broker (models.json), never through this address
+                    "upstream": "http://127.0.0.1:8080" if omlx_run else p["upstream"],
+                    "models": {} if omlx_run else proxy_models,
                 })
 
-        active_engine = self.state_ctx.get("active_engine")
+        active_engine = self.state_ctx.get("omlx_engine") if omlx_run else self.state_ctx.get("active_engine")
         llama_bin = self.state_ctx.get("llama_bin", "")
         if not llama_bin and active_engine and active_engine.get("family") == "llama":
             llama_bin = active_engine.get("bin", "")
@@ -2825,8 +2963,9 @@ class InstallJob:
                 stack["spec_type"] = spec_type
         _write_json(os.path.join(cfg_dir, "stack.json"), stack)
         self.state_ctx["stack"] = stack
+        self._write_omlx_models(cfg_dir, p, omlx_run, stack, webui_path, webui)
 
-        if stack["backend"] == "managed" and stack["model_path"]:
+        if runs_model_service(stack):
             run = stack.get("llama_run") or {}
             extra = []
             if stack.get("mmproj_path"):
@@ -2852,6 +2991,61 @@ class InstallJob:
                     f"EXTRA_ARGS={' '.join(extra)}\n"
                 )
 
+    def _write_omlx_models(self, cfg_dir, p, omlx_run, stack, webui_path, webui):
+        """models.json for an oMLX install: the chat model as an `omlx` entry (pinned, so it stays loaded like the
+        llama-server service it replaces) and the policy keys that name the oMLX executable and the key file. Other
+        models and aliases already in the file stay. When this run does NOT use oMLX, an `omlx` entry for the same
+        model id (from an earlier run) is taken out so llama.cpp's service answers again."""
+        path = os.path.join(cfg_dir, "models.json")
+        data = _read_json(path, None)
+        mid = p["model_id"]
+        if not omlx_run:
+            if not isinstance(data, dict):
+                return
+            models = self._models_by_id(data)
+            if (models.get(mid) or {}).get("engine") != "omlx":
+                return
+            del models[mid]
+            data["models"] = models
+            aliases = data.get("aliases") if isinstance(data.get("aliases"), dict) else {}
+            data["aliases"] = {k: v for k, v in aliases.items() if not (isinstance(v, dict) and v.get("model") == mid and k == f"{mid}-unfiltered")}
+            if models:
+                _write_json(path, data)
+            else:   # nothing else to serve: the file would hide stack.json's llama.cpp model, so set it aside
+                os.replace(path, path + ".omlx-backup")
+            if webui.get("use_broker_for_chat") is True:
+                webui["use_broker_for_chat"] = False
+                _write_json(webui_path, webui)
+            return
+        data = data if isinstance(data, dict) else {}
+        models = self._models_by_id(data)
+        entry = {"id": mid, "name": omlx_run.get("model_name") or mid, "engine": "omlx",
+                 "path": self.state_ctx.get("mlx_dir") or stack.get("model_path") or "",
+                 "ctx": int(omlx_run["ctx"]), "parallel": int(omlx_run["parallel"]),
+                 "vision": bool(omlx_run.get("vision")), "pinned": True}
+        lora_path = stack.get("lora_path") or ""
+        aliases = data.get("aliases") if isinstance(data.get("aliases"), dict) else {}
+        if lora_path and omlx_run.get("lora"):
+            entry["lora"] = {"path": lora_path, "scale": 0.0, "default_lora": [{"id": 0, "scale": 0.0}]}
+            aliases[f"{mid}-unfiltered"] = {"model": mid, "lora": [{"id": 0, "scale": 1.0}]}
+        models[mid] = entry
+        policy = data.get("policy") if isinstance(data.get("policy"), dict) else {}
+        omlx_bin = (self.state_ctx.get("omlx_engine") or {}).get("bin") or ""
+        if omlx_bin:
+            policy["omlx_bin"] = omlx_bin
+        policy.setdefault("api_key_file", os.path.join(cfg_dir, "api-key"))
+        data.update({"models": models, "aliases": aliases, "policy": policy})
+        _write_json(path, data)
+
+    @staticmethod
+    def _models_by_id(data):
+        raw = data.get("models")
+        if isinstance(raw, dict):
+            return {str(k): dict(v) if isinstance(v, dict) else {} for k, v in raw.items()}
+        if isinstance(raw, list):
+            return {str(m["id"]): dict(m) for m in raw if isinstance(m, dict) and m.get("id")}
+        return {}
+
     def _do_install_services(self, idx, p):
         stack = self.state_ctx.get("stack") or _read_json(os.path.join(self.paths["config_dir"], "stack.json"), {})
         os_kind = p.get("os_kind", self.probe.get("osKind", "linux"))
@@ -2862,7 +3056,7 @@ class InstallJob:
         os.makedirs(self.paths["logs_dir"], exist_ok=True)
 
         services = []
-        if stack.get("backend") == "managed" and stack.get("model_path"):
+        if runs_model_service(stack):
             srv_spec = engine_server_spec(stack, self.paths)
             eng_name = (stack.get("engine") or {}).get("name") or "llama-server"
             services.append(("server", "local.shiel.server", "shiel-server", f"{eng_name} (Shiel's model)",
@@ -2992,7 +3186,7 @@ class InstallJob:
         health = next((it["params"] for it in self.items if it["kind"] == "health_check"), {})
         web_url = (health.get("webui_url") or "http://127.0.0.1:8090").rstrip("/")
         checks = [("Shiel", web_url, "/api/config", self._port_of(web_url, 8090))]
-        if stack.get("backend") == "managed" and stack.get("model_path"):
+        if runs_model_service(stack):
             up = (stack.get("upstream") or health.get("upstream") or "http://127.0.0.1:8080").rstrip("/")
             checks.append(("model", up, "/v1/models", self._port_of(up, 8080)))
         for label, base, probe_path, port in checks:
@@ -3026,6 +3220,31 @@ class InstallJob:
                                  "Check the logs and retry.")
             time.sleep(1.0)
         self._update_item(idx, p=0.4)
+
+        broker = (p.get("broker") or "").rstrip("/")
+        if broker:
+            # The model proxy starts the oMLX model on the first request (it can take a minute), so only the
+            # proxy itself is awaited here. Any answer under 500 counts: it asks for the key.
+            deadline = time.time() + self.HEALTH_WEB_SECONDS
+            last_err = "no response"
+            while True:
+                try:
+                    with opener.open(broker + "/v1/models", timeout=2) as r:
+                        if r.status < 500:
+                            break
+                except urllib.error.HTTPError as e:
+                    if e.code < 500:
+                        break
+                    last_err = f"HTTP {e.code}"
+                except Exception as e:
+                    last_err = str(e)
+                if time.time() >= deadline:
+                    tail = self._log_tail(os.path.join(self.paths["logs_dir"], "apiproxy.log"), 20)
+                    raise SetupError(f"The model proxy did not answer at {broker} within {self.HEALTH_WEB_SECONDS} s ({last_err})."
+                                     + (f"\nLast lines of its log:\n{tail}" if tail else ""), kind="engine")
+                time.sleep(1.0)
+            self._update_item(idx, note="The model loads when you send your first message, which can take a minute")
+            return
 
         upstream = (p.get("upstream") or "").rstrip("/")
         if not (p.get("managed_llama") and upstream):

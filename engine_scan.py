@@ -28,6 +28,7 @@ Standard library only.
 """
 import glob
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -502,6 +503,142 @@ def scan_engines(catalog=None, *, app_dir=None, home=None, run_cmd=subprocess.ru
         return recs
     except Exception:  # noqa: BLE001
         return []
+
+
+# ------------------------------------------------------------------ oMLX (macOS, Apple Silicon)
+
+# The flags the broker passes `omlx serve` (shiel/runtime/engines.py `_build_omlx_launch`); --help must list each.
+OMLX_REQUIRED_FLAGS = ("--base-path", "--model-dir", "--headless")
+_OMLX_VERSION_RE = re.compile(r"(\d+(?:\.\d+){1,3})")
+OMLX_MARKER = ".shiel-omlx.json"   # written by setup into engines/omlx/: {"tag": ..., "bin": <path inside that folder>}
+
+
+def omlx_catalog(catalog=None):
+    c = (catalog or {}).get("omlx")
+    return c if isinstance(c, dict) else {}
+
+
+def parse_omlx_version(text):
+    """The first version number in `omlx --version` output ("omlx 0.8.7", "oMLX v0.8.7-shiel1"), or ""."""
+    m = _OMLX_VERSION_RE.search(str(text or ""))
+    return m.group(1) if m else ""
+
+
+def _version_tuple(v):
+    out = []
+    for part in str(v or "").split("."):
+        digits = re.match(r"\d+", part)
+        out.append(int(digits.group()) if digits else 0)
+    return tuple(out)
+
+
+def omlx_policy_bin(config_path=None):
+    """The `omlx_bin` in models.json's policy (the Model Broker starts that executable), or ""."""
+    path = config_path or hostos.env("MODELS_CONFIG") or hostos.config_path("models.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return ""
+    pol = data.get("policy") if isinstance(data, dict) else None
+    val = str((pol or {}).get("omlx_bin") or "").strip() if isinstance(pol, dict) else ""
+    return os.path.expanduser(val)
+
+
+def own_omlx_bin(app_dir):
+    """The oMLX setup installed itself (engines/omlx/, see setup_apply._do_omlx_install), or ""."""
+    folder = os.path.join(app_dir, "engines", "omlx")
+    try:
+        with open(os.path.join(folder, OMLX_MARKER), encoding="utf-8") as f:
+            rel = str((json.load(f) or {}).get("bin") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    path = os.path.join(folder, rel) if rel else ""
+    return path if _is_exe(path) and _inside(path, folder) else ""
+
+
+def discover_omlx(home, app_dir, policy_bin="", environ=None, which=shutil.which):
+    """[(path, source)] of the `omlx` executables on this computer, best first: the one models.json names, the one
+    setup installed, then the PATH and the usual bin folders. Each real file once."""
+    environ = environ if environ is not None else os.environ
+    cands = []
+    if policy_bin:
+        cands.append((policy_bin, "policy"))
+    own = own_omlx_bin(app_dir)
+    if own:
+        cands.append((own, "shiel"))
+    w = which("omlx")
+    if w:
+        cands.append((w, "path"))
+    for d in _bin_dirs(home, environ):
+        p = os.path.join(d, "omlx")
+        if _is_exe(p):
+            cands.append((p, "found"))
+    seen, out = set(), []
+    for p, src in cands:
+        r = _real(p)
+        if r in seen or not _is_exe(p):
+            continue
+        seen.add(r)
+        out.append((p, src))
+    return out
+
+
+def probe_omlx(path, source, catalog=None, run_cmd=subprocess.run):
+    """Check one `omlx` executable: it runs, prints a version (the catalog's version_marker / min_version when set),
+    and `serve --help` lists the flags the broker passes. Nothing is loaded or served.
+    Returns {found, ok, path, version, source, reason}; `reason` is a plain sentence when `ok` is false."""
+    cat = omlx_catalog(catalog)
+    rec = {"found": True, "ok": False, "path": path, "version": "", "source": source, "reason": ""}
+    env = {**os.environ, "HF_HUB_OFFLINE": "1"}
+    rc, out = _run(run_cmd, [path, "--version"], env=env)
+    if rc is None:
+        rec["reason"] = f"It can't be run: {_short_err(out)}"
+        return rec
+    rec["version"] = parse_omlx_version(out)
+    if rc != 0 or not rec["version"]:
+        rec["reason"] = "It did not print a version number, so it may not be oMLX."
+        return rec
+    marker = str(cat.get("version_marker") or "").strip().lower()
+    if marker and marker not in out.lower():
+        rec["reason"] = "This is the stock oMLX, not the Shiel build, which adds per-request LoRA adapters."
+        return rec
+    min_v = str(cat.get("min_version") or "").strip()
+    if min_v and _version_tuple(rec["version"]) < _version_tuple(min_v):
+        rec["reason"] = f"Version {rec['version']} is older than the {min_v} Shiel needs."
+        return rec
+    rc, out = _run(run_cmd, [path, "serve", "--help"], env=env)
+    if rc is None or rc != 0:
+        rec["reason"] = "Its `serve --help` did not answer."
+        return rec
+    required = list(cat.get("required_flags") or OMLX_REQUIRED_FLAGS)
+    missing = [f for f in required if f not in out]
+    if missing:
+        rec["reason"] = f"It does not accept {', '.join(missing)}, which Shiel passes."
+        return rec
+    rec["ok"] = True
+    return rec
+
+
+def find_omlx(catalog=None, *, app_dir=None, home=None, run_cmd=subprocess.run, which=shutil.which, environ=None,
+              policy_bin=None):
+    """The oMLX Shiel would use on this computer: the first working one, else the best one that doesn't work (with
+    its reason), else {"found": False}. Never raises. `policy_bin` is models.json's omlx_bin (read from disk when None)."""
+    empty = {"found": False, "ok": False, "path": "", "version": "", "source": "", "reason": ""}
+    try:
+        home = os.path.expanduser(home or "~")
+        app_dir = os.path.abspath(app_dir) if app_dir else os.path.dirname(os.path.abspath(__file__))
+        if policy_bin is None:
+            policy_bin = omlx_policy_bin()
+        first_bad = None
+        for path, source in discover_omlx(home, app_dir, policy_bin, environ, which)[:6]:
+            rec = probe_omlx(path, source, catalog, run_cmd)
+            if rec["ok"]:
+                return rec
+            first_bad = first_bad or rec
+        return first_bad or empty
+    except Exception:  # noqa: BLE001
+        return empty
 
 
 # ------------------------------------------------------------------ does it fit this computer

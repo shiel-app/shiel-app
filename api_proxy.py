@@ -7,7 +7,8 @@ Coding agents let you pick a model by name but can't add llama-server's per-requ
   qwen4-35b-a3b-unfiltered   -> the same model with the unfiltered adapter on
 and lists the extra names on GET /v1/models. A request that sets "lora" itself keeps it.
 This works on the OpenAI API (/v1/chat/completions, /v1/completions). llama-server's Anthropic
-API (/v1/messages) ignores per-request adapters, so names that need one are refused there.
+API (/v1/messages) ignores per-request adapters, so names that need one are refused there; a model on
+the broker's "omlx" engine applies them on /v1/messages too, so there they are sent.
 Everything else (paths, headers, streaming) passes through untouched, except that the context guard
 (shiel/guard) rewrites chat and Messages requests before they reach the model: special tokens in text
 can't break out of their message, harness noise is cleaned up, long agent runs get task anchors, and an
@@ -33,7 +34,9 @@ are translated with compat.adapt_chat after the guard (thinking "off" becomes en
 fields are dropped, a stream asks for usage). A request that turns a LoRA adapter on is refused there with 400
 (such a server can't apply one per request). A 404/405 from such a server on /v1/messages becomes an Anthropic
 not_found_error saying the server has no Messages API (Claude Code needs it). llama-server and Shiel's own
-engines (Strata, Basalt, Radiance) get every request as before.
+engines (Strata, Basalt, Radiance) get every request as before. A broker model on the "omlx" engine (the Shiel
+fork of oMLX) gets chat requests through compat.adapt_chat(doc, "omlx"): the same translation, but its "lora"
+field is kept and sent.
 
 Tool calls written as text (shiel/runtime/call_salvage.py): for a model the broker started with Shiel's
 Phi-4-mini chat template, a chat completion with tools whose reply ends in a bare
@@ -62,6 +65,8 @@ With the Model Broker, a model in models.json may declare several named LoRA ada
 (registry.lora_adapters). Adapter id 0 in a request then means "the Unfiltered adapter": the
 proxy rewrites it to whichever adapter is active, at its configured strength. Admin picks the
 active one with POST /api/runtime/models/lora {"model": id, "adapter": adapter id}; no reload.
+GET /lora-adapters goes to a loaded worker; while none is loaded, an oMLX model's `lora` block answers it
+(llama-server's shape, scale 0), since that engine only starts on its first request.
 POST /api/runtime/models/default {"model": id} points the shiel:default alias at a configured model
 (persisted to models.json; loads nothing) and returns {"default": id, "ok": true}. The default also
 rides on GET /api/runtime/models and on the status payload as "default".
@@ -100,6 +105,7 @@ from shiel.runtime import (  # noqa: E402  (multi-model broker & registry)
     RegistryStore,
     discover_local_models,
 )
+from shiel.runtime import registry as registry_mod  # noqa: E402  (lora_adapters)
 
 CONFIG_PATH = hostos.env("API_PROXY_CONFIG") or hostos.config_path("api-proxy.json")
 MAX_BODY = 64 * 1024 * 1024  # images arrive inline as base64
@@ -128,13 +134,14 @@ def load_config(path=CONFIG_PATH):
     return cfg
 
 
-def lora_mode(path):
+def lora_mode(path, engine=""):
     """How a request on this path can carry a LoRA setting.
     llama-server's Anthropic endpoint ignores a per-request "lora" (checked against build 12977:
     scales 0, 1 and 2 give identical replies), so a name that needs an adapter is refused there
-    rather than quietly answered by the base model."""
+    rather than quietly answered by the base model. A model on the "omlx" engine applies it on
+    /v1/messages too (compat.messages_lora), so it is sent."""
     if path == "/v1/messages":
-        return "refuse"
+        return "send" if compat.messages_lora(engine) else "refuse"
     if path.startswith("/v1/messages/"):  # count_tokens: no reply, adapters don't matter
         return "drop"
     return "send"
@@ -388,6 +395,30 @@ def account_is_admin(email):
                 raw = None
             _ADMINS.update(stamp=stamp, emails=frozenset(a.strip().lower() for a in raw or [] if isinstance(a, str)))
         return str(email or "").strip().lower() in _ADMINS["emails"]
+
+
+def _omlx_lora_listing(reg):
+    """GET /lora-adapters in llama-server's shape for an oMLX model that is not running: the adapters of its
+    `lora` block in the order the engine will load them (the default model's if it is an oMLX model with
+    adapters, else the first such model's), or [] when there is none."""
+    try:
+        specs = [m for m in reg.list_models()
+                 if str(getattr(m, "engine", "") or "").lower() == "omlx" and getattr(m, "lora", None)]
+        default = reg.default_model_id()
+    except Exception:
+        return []
+    specs.sort(key=lambda m: m.id != default)
+    for spec in specs:
+        adapters = registry_mod.lora_adapters(spec.lora)
+        if not adapters:
+            continue
+        named = isinstance(spec.lora.get("adapters"), list)
+        try:
+            legacy = float(spec.lora.get("scale", 0) or 0)
+        except (TypeError, ValueError):
+            legacy = 0.0
+        return [{"id": i, "path": a["path"], "scale": 0.0 if named else legacy} for i, a in enumerate(adapters)]
+    return []
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -717,6 +748,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # Other endpoints (e.g. /slots, /props, /metrics) route to a loaded worker or fallback upstream.
         endpoint = cfg["upstream"]
+        loaded_ep = None
         try:
             st = broker.status()
             loaded_ep = next(
@@ -728,6 +760,15 @@ class Handler(BaseHTTPRequestHandler):
                 endpoint = loaded_ep
         except Exception:
             pass
+
+        if self.command == "GET" and path == "/lora-adapters" and not loaded_ep:
+            # An oMLX model starts on its first request, so nothing answers this until then: say what its
+            # `lora` block will load, so the web app sees the adapter (Unfiltered profile) on a fresh start.
+            listing = _omlx_lora_listing(broker.registry)
+            if listing:
+                if master is not None and not self._account and not _constant_time_eq(key, master):
+                    return self._error(401, "Invalid API Key.", anthropic=anthropic, kind="authentication_error")
+                return self._json_response(200, listing)
 
         headers = {k: v for k, v in self.headers.items() if k.lower() not in SKIP_REQUEST}
         if self._account and master:
@@ -811,6 +852,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_broker_model_post(self, path, doc, cfg, master, broker, anthropic):
         mode = lora_mode(path)
+        if mode == "refuse":   # only the engine can say whether this path takes a per-request adapter
+            probe_doc, _ = rewrite_request(doc, cfg.get("models") or {}, "send")
+            probe_model = probe_doc.get("model") if isinstance(probe_doc, dict) else None
+            probe_spec = broker.registry.resolve(probe_model if isinstance(probe_model, str) else "")[0]
+            mode = lora_mode(path, getattr(probe_spec, "engine", ""))
         new_doc, err = rewrite_request(doc, cfg.get("models") or {}, mode)
         if err:
             return self._error(400, err, anthropic=anthropic)
@@ -1032,6 +1078,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json_response(*compat.anthropic_error(compat.MESSAGES_UNSUPPORTED))
                 if path in CHAT_PATHS:
                     fwd_doc = compat.adapt_remote(fwd_doc, remote)
+            elif engine == "omlx" and path in CHAT_PATHS:
+                fwd_doc = compat.adapt_chat(fwd_doc, "omlx")   # keeps "lora", drops llama-server's other fields
             elif engine == "external":
                 fwd_doc, err = self._engine_adapt(path, fwd_doc, endpoint, lease.api_key or master)
                 if err:

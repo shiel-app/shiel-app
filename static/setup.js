@@ -171,6 +171,7 @@
       desc: "Photoreal people and scenes. Prompted in plain sentences.",
       variants: { mac: { engine: "drawthings", label: "Draw Things, 4-bit", dl: 12.4, peak: 2 } }, none: "Runs on Apple Silicon only, for now." },
   ];
+  let OMLX = null; // catalog "omlx" (source null until the Shiel fork of oMLX is published)
   let INFERENCE_ENGINES = {
     "llama-cuda": { support: "supported", name: "llama.cpp (CUDA 12)", family: "llama", backend: "cuda", accel: "cuda", mb: 612, desc: "Universal GGUF engine with bundled CUDA 12 runtime." },
     "llama-cuda13": { support: "supported", name: "llama.cpp (CUDA 13)", family: "llama", backend: "cuda", accel: "cuda", mb: 640, desc: "Universal GGUF engine with bundled CUDA 13 runtime." },
@@ -331,6 +332,24 @@
       return { family, format: ef.format || fmt, strategy: "native_download", repo: ef.repo, label: pack.label || `${family} native pack`, includes_vision: !!(ef.includes_vision || ef.vision_file), gb };
     }
     return { family, format: ef.format || fmt, strategy: "convert_gguf", includes_vision: !!ef.includes_vision, gb: 0, label: `Convert GGUF to .${ef.format || fmt}` };
+  }
+  // oMLX (macOS, Apple Silicon) runs a model that has an MLX build, when an oMLX works here or setup can get one.
+  // This mirrors setup_plan.omlx_decision for the preview; the server decides again when it builds the plan
+  // (it also checks that the build fits in memory).
+  function omlxState() {
+    const mc = M(), m = chatModel(), none = { use: false, offer: false };
+    if (!LIVE || mc.osKind !== "mac" || mc.arch !== "arm64" || S.backend !== "managed" || S.model === "custom") return none;
+    const mlx = m.mlx && /^[\w.-]+\/[\w.-]+$/.test(m.mlx.repo || "") && Number(m.mlx.gb) > 0 ? m.mlx : null;
+    if (!mlx) return none;
+    const found = mc.omlx && mc.omlx.found && mc.omlx.ok ? mc.omlx : null;
+    const src = OMLX && OMLX.source && (OMLX.source.url || OMLX.source.repo) ? OMLX.source : null;
+    if (!found && !src) return none;
+    const offer = true;
+    if (String(S.engine || "auto").toLowerCase().startsWith("llama")) return { use: false, offer, mlx };
+    if (S.vision && m.vision && !mlx.vision) return { use: false, offer, mlx };
+    const ad = m.lora_adapter;
+    if (S.lora && m.lora && ad && !(String(ad.file || "").toLowerCase().endsWith(".gguf") || ad.gguf?.architecture)) return { use: false, offer, mlx };
+    return { use: true, offer, mlx, found, src };
   }
   function eligibleEngines() {
     const mc = M();
@@ -635,8 +654,16 @@
 
   // ------------------------------------------------------------------ what Install will do
   function actions() {
-    const mc = M(), a = [];
-    if (S.backend === "managed") {
+    const mc = M(), a = [], om = omlxState();
+    if (om.use) {
+      const m = chatModel();
+      a.push(om.found
+        ? { id: "omlx", what: "Use the oMLX already on this computer", detail: `${om.found.path}${om.found.version ? `, version ${om.found.version}` : ""}, nothing to download`, gb: 0 }
+        : { id: "omlx", what: "Install oMLX", detail: "The Apple Silicon model engine, into Shiel's own engines folder (no admin needed)", gb: (om.src.mb || 0) / 1024 });
+      a.push({ id: "model", what: `Download ${m.name} (MLX)`, detail: `From ${om.mlx.repo} on Hugging Face${om.mlx.quant ? `, ${om.mlx.quant}` : ""}`, gb: Number(om.mlx.gb) });
+      if (S.lora && m.lora) a.push({ id: "lora", what: "Download & prepare the Unfiltered adapter", detail: "Prepared for your selected engine(s); profiles turn it on per chat", gb: m.lora_adapter?.gb || 0.35 });
+      a.push({ id: "key", what: "Create a local model key", detail: "Generated on this computer and kept in ~/.config/shiel/api-key" });
+    } else if (S.backend === "managed") {
       const m = chatModel(), p = llmParts(S.quant), engPlan = selectedEngines();
       const famPlans = new Map();
       if (engPlan.list.length) {
@@ -1071,13 +1098,21 @@
             })}
           ${engCands.map((e) => choice("engine", e.id, esc(e.name), `${esc(e.desc)} (${e.mb} MB)`, { checked: S.engine === e.id, tag: e.support === "experimental" ? "Experimental" : "", tagCls: "warn" })).join("")}
         </div></fieldset>` : "";
+      const om = omlxState();
+      const omlxSection = om.offer ? `<fieldset class="group"><legend class="group-title">Inference engine</legend>
+        <p class="group-hint">${esc(m.name)} has an MLX build, the format Apple Silicon runs fastest.${om.use ? " The quantization below applies to llama.cpp; the MLX build is one fixed size." : ""}</p>
+        <div class="choices">
+          ${choice("engine", "auto", "oMLX", `Downloads the MLX build (${fmt(Number(om.mlx.gb))}). ${om.found ? "Uses the oMLX already on this computer." : "Setup installs oMLX for you."}`,
+            { checked: !String(S.engine || "auto").toLowerCase().startsWith("llama"), tag: "Recommended", tagCls: "accent" })}
+          ${choice("engine", "llama", "llama.cpp", "Runs the GGUF file chosen below.", { checked: String(S.engine || "").toLowerCase().startsWith("llama") })}
+        </div></fieldset>` : "";
       return head("Chat model", lead + " The memory plan shows what fits.") + backends + `
         <fieldset class="group"><legend class="group-title">Model</legend><div class="choices">
           ${listedModels().map((x) => { const rec = x.id === recommendedModel(), alt = !rec && (x.alt_for || []).includes(recommendedModel()) ? x.alt_tag : "";
             return choice("model", x.id, esc(x.name), esc(x.desc) + licenseLine(x), { checked: S.model === x.id, tag: rec ? "Recommended" : esc(alt || ""), tagCls: rec ? "accent" : "" }); }).join("")}
           ${choice("model", "custom", "Another model from Hugging Face", "Paste any GGUF repository. Setup reads its files and sizes before anything downloads.", { checked: S.model === "custom", disabled: !LIVE, why: LIVE ? "" : "Available in live setup.", more: customMore })}
         </div></fieldset>
-        ${foundSection}${engineSection}
+        ${foundSection}${engineSection}${omlxSection}
         <section class="group"><h3 class="group-title">Quantization</h3>
           <p class="group-hint">Smaller files fit in less memory and answer faster, and lose a little quality. Sizes are for ${esc(m.name)}.</p>
           <div class="quants" role="radiogroup" aria-label="Quantization">
@@ -1231,11 +1266,12 @@
       const acts = actions(), dl = downloadGb(), m = chatModel();
       const accessText = { local: "Only this computer", cloudflare: `Cloudflare Access, ${esc(S.cfDomain)}`, tailscale: "My Tailscale network" }[S.access] || "Only this computer";
       const engPlan = selectedEngines();
-      const engLabel = engPlan.autoBench ? `auto-benchmark (${engPlan.list.map((e) => e.name).join(" vs ")})`
+      const om = omlxState();
+      const engLabel = om.use ? "oMLX" : engPlan.autoBench ? `auto-benchmark (${engPlan.list.map((e) => e.name).join(" vs ")})`
         : engPlan.list[0] ? engPlan.list[0].name : "llama.cpp";
       const foundUsed = S.backend === "managed" ? (engPlan.list.find((e) => e.source === "found") || (engPlan.list.length ? null : foundLlamaPick())) : null;
       const foundSmall = foundUsed ? `<small class="found-engine-line">${esc(foundLine(foundUsed, engPlan.autoBench))}</small>` : "";
-      const chatText = S.backend === "managed" ? `${esc(m.name)}, ${esc(S.quant)}<small>${esc(engLabel)}, ${S.ctx}K context, ${S.parallel} at once${S.vision && m.vision ? ", reads images" : ""}${S.lora && m.lora ? ", Unfiltered adapter" : ""}</small>${foundSmall}`
+      const chatText = S.backend === "managed" ? `${esc(m.name)}, ${esc(om.use ? (om.mlx.quant || "MLX") : S.quant)}<small>${esc(engLabel)}, ${S.ctx}K context, ${S.parallel} at once${S.vision && m.vision ? ", reads images" : ""}${S.lora && m.lora ? ", Unfiltered adapter" : ""}</small>${foundSmall}`
         : S.backend === "ollama" ? `${esc(S.ollamaTag)}<small>Ollama</small>` : `Your server<small>${esc(S.serverUrl)}</small>`;
       const comfyText = { existing: "your ComfyUI", folder: "your ComfyUI folder", install: "a new ComfyUI", url: "ComfyUI at " + esc(S.comfyUrl) }[S.comfy];
       const imgText = selectedImages().length ? selectedImages().map((im) => esc(im.name)).join(", ") + `<small>${[usesDt() && "Draw Things", usesComfy() && comfyText].filter(Boolean).join(" and ")}</small>` : "None";
@@ -1989,6 +2025,7 @@
             if (data.catalog?.context_sizes) CTX = Array.from(new Set([MIN_CTX_K, ...data.catalog.context_sizes.map(Number).filter((k) => k >= MIN_CTX_K)])).sort((a, b) => a - b);
             if (data.catalog?.image_models) IMAGE_MODELS = data.catalog.image_models;
             if (data.catalog?.inference_engines) INFERENCE_ENGINES = data.catalog.inference_engines;
+            OMLX = data.catalog?.omlx || null;
             LIVE_EXPRESS = data.express || null;
             LIVE_EXPRESS_OLLAMA = data.expressOllama || null;
             LIVE_TIERS = data.expressTiers || null;

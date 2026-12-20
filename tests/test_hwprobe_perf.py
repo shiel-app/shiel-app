@@ -113,6 +113,9 @@ class _FakeToolsCase(_HomeCase):
             ("_disk_free", lambda path=None: (512.0, "Macintosh HD")),
             ("_lan_ip", lambda: "192.168.1.20"),
             ("_docker_socket_version", lambda timeout=2.0: None),  # undecided -> use the CLI
+            # the real one runs `omlx --version` on a Mac that has oMLX: slow and machine-dependent
+            ("scan_omlx", lambda catalog=None, os_kind="", arch="": {
+                "found": False, "ok": False, "path": "", "version": "", "source": "", "reason": ""}),
         ]:
             p = mock.patch.object(hwprobe, name, fn)
             p.start()

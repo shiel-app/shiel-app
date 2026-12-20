@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 MODELS_CONFIG_PATH = hostos.env("MODELS_CONFIG") or hostos.config_path("models.json")
 
-VALID_ENGINES = ("llama", "strata", "basalt", "radiance", "external")
+VALID_ENGINES = ("llama", "strata", "basalt", "radiance", "omlx", "external")
 
 DEFAULT_POLICY = {
     "min_residency_s": 20,
@@ -56,7 +56,12 @@ _SPLIT_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.I)
 
 @dataclass
 class ModelSpec:
-    """Declarative specification for a model managed or proxied by Shiel's runtime."""
+    """Declarative specification for a model managed or proxied by Shiel's runtime.
+
+    `engine` is one of VALID_ENGINES. `path` is a GGUF file for "llama", a pack for Strata / Basalt / Radiance,
+    and an MLX model folder for "omlx" (served by oMLX, see engines.StandaloneProcessWorker). On "omlx" the
+    `lora` block keeps its schema and its adapters may be llama.cpp GGUF files: they are converted when the
+    model starts (lora_gguf.omlx_adapter_dir)."""
 
     id: str
     name: str = ""
@@ -363,12 +368,204 @@ def _quant_bpw(text, catalog):
     return 4.85
 
 
-def estimate_model_memory(spec_or_dict, catalog=None):
+_NO_KV_LAYER_MARKS = ("linear", "mamba", "ssm", "recurrent", "rwkv", "delta")
+
+
+def _omlx_weight_bytes(path):
+    """Bytes of the *.safetensors weights in an MLX model folder (top level, else anywhere below it)."""
+    if not path or not os.path.isdir(path):
+        return _path_size_bytes(path)
+    total = 0
+    try:
+        for fn in os.listdir(path):
+            if fn.endswith(".safetensors"):
+                try:
+                    total += os.path.getsize(os.path.join(path, fn))
+                except OSError:
+                    pass
+        if total == 0:
+            for root, _dirs, files in os.walk(path):
+                for fn in files:
+                    if fn.endswith(".safetensors"):
+                        try:
+                            total += os.path.getsize(os.path.join(root, fn))
+                        except OSError:
+                            pass
+    except OSError:
+        return 0
+    return total
+
+
+# oMLX's KV cache is one paged pool shared by every request and allocated lazily as tokens arrive, so the estimate
+# budgets ONE pool of `ctx` tokens (not llama.cpp's `ctx` x `parallel`) and reserves only a fraction of it up front
+# (`setup_plan.OMLX_KV_RESERVE`, a floor of `OMLX_KV_RESERVE_FLOOR_TOKENS`; `pack_meta` or policy `omlx_kv_reserve`
+# overrides). The rest is not free: the fork's memory guard (shiel.runtime.engines, tier `aggressive`) rejects a prompt
+# whose KV would take the process past the Metal limit with an HTTP 400, so a context longer than the reserve is
+# served while memory allows and refused when it does not, instead of being refused at load.
+OMLX_KV_RESERVE = setup_plan.OMLX_KV_RESERVE
+OMLX_KV_RESERVE_FLOOR_TOKENS = setup_plan.OMLX_KV_RESERVE_FLOOR_TOKENS
+OMLX_OVERHEAD_GB = setup_plan.OMLX_OVERHEAD_GB
+# What a Lightning MTP head costs on top of the weights when it is on: measured +0.57 GB at load and about +0.5 GB
+# of footprint while running on Qwen4-35B-A3B (the MTP head's weights, its cache and the verify batches), budgeted
+# generously at 1.5 GB.
+OMLX_MTP_EXTRA_GB = setup_plan.OMLX_MTP_EXTRA_GB
+# Fixed state of one recurrent (linear attention / Mamba) layer when config.json doesn't give its dimensions.
+_OMLX_STATE_FALLBACK_BYTES = 8 * 1024 * 1024
+
+
+def omlx_flag(value):
+    """A `pack_meta` switch (`"mtp"`): true, 1, or a string such as "true", "yes", "on"."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def _omlx_text_config(path):
+    cfg = _read_json(os.path.join(path, "config.json")) if path else {}
+    return cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+
+
+def _omlx_layer_types(text, layers):
+    """One lower-case type per layer: `layer_types` when it lists every layer, else `full_attention_interval` N
+    makes every Nth layer full attention and the rest linear attention, else every layer is full attention."""
+    types = text.get("layer_types")
+    if not (isinstance(types, list) and len(types) == layers):
+        interval = text.get("full_attention_interval")
+        types = (["full_attention" if (i + 1) % int(interval) == 0 else "linear_attention" for i in range(layers)]
+                 if isinstance(interval, int) and interval > 1 else ["full_attention"] * layers)
+    return [str(t).lower() for t in types]
+
+
+def omlx_index_bytes_per_token(text):
+    """Bytes per token the fork's QSA indexer cache adds to one full-attention layer of a model whose config has
+    `indexer_head_dim` (Qwen4); 0 for a model without one. The fork's `QSAKVCache` (mlx_vlm qwen4_exp) keeps next to
+    the K and V tensors the raw index keys (`indexer_head_dim` x 2 bytes), the multimodal position ids (3 x int64 =
+    24 bytes) and the pooled block keys (one `indexer_head_dim` row per `indexer_compress_ratio` tokens, default 4
+    as in the fork's config): 256 + 24 + 64 = 344 bytes on Qwen4-35B-A3B. The fork's own memory monitor counts the
+    first two (`_Qwen4ExpPrefillMemoryProfile.estimate_resident_kv_bytes`)."""
+    dim = text.get("indexer_head_dim")
+    if not (isinstance(dim, int) and not isinstance(dim, bool) and dim > 0):
+        return 0.0
+    ratio = text.get("indexer_compress_ratio")
+    ratio = ratio if isinstance(ratio, int) and not isinstance(ratio, bool) and ratio > 0 else 4
+    return dim * 2.0 + 3 * 8.0 + dim * 2.0 / ratio
+
+
+def omlx_kv_facts(path):
+    """What an MLX model folder's config.json says about its KV cache: `(per_token, swa_per_token, window,
+    has_linear)`, bytes per token at f16 summed over the layers that hold keys, or None when it can't be read.
+    A full-attention layer of a model with an `indexer_head_dim` (Qwen4's QSA) also counts the indexer's per-token
+    cache (`omlx_index_bytes_per_token`): 20480 + 10 x 344 = 23920 bytes per token on Qwen4-35B-A3B.
+
+    Only full-attention layers hold a KV cache that grows with the context. Gated DeltaNet / Mamba layers
+    (`layer_types` "linear_attention", ...) keep a fixed-size state and count for nothing (`omlx_state_bytes`
+    prices it); sliding-window layers hold at most `sliding_window` tokens (returned apart). Without
+    `layer_types`, `full_attention_interval` N makes every Nth layer a full-attention one; otherwise all layers are."""
+    text = _omlx_text_config(path)
+    layers = text.get("num_hidden_layers") or text.get("n_layer") or text.get("num_layers")
+    heads = text.get("num_attention_heads") or text.get("n_head")
+    kv_heads = text.get("num_key_value_heads") or heads
+    if not (isinstance(layers, int) and layers > 0 and isinstance(heads, int) and heads > 0
+            and isinstance(kv_heads, int) and kv_heads > 0):
+        return None
+    head_dim = text.get("head_dim") or (int(text["hidden_size"]) // heads if text.get("hidden_size") else 0)
+    if not head_dim:
+        return None
+    g_kv = text.get("num_global_key_value_heads") or kv_heads
+    g_dim = text.get("global_head_dim") or head_dim
+    full = swa = 0.0
+    has_linear = False
+    index = omlx_index_bytes_per_token(text)
+    for t in _omlx_layer_types(text, layers):
+        if any(m in t for m in _NO_KV_LAYER_MARKS):
+            has_linear = True
+        elif "slid" in t or "local" in t:
+            swa += 2.0 * kv_heads * head_dim * 2.0
+        else:
+            full += 2.0 * (g_kv * g_dim if "full" in t or "global" in t else kv_heads * head_dim) * 2.0 + index
+    window = text.get("sliding_window") if isinstance(text.get("sliding_window"), int) else 0
+    return full, swa, int(window or 0), has_linear
+
+
+def omlx_state_bytes(path):
+    """Bytes of fixed recurrent state one chat slot holds, summed over the linear-attention (Gated DeltaNet / Mamba)
+    layers of an MLX model folder, from config.json; 0 for a model with none. It does not grow with the context.
+
+    Gated DeltaNet keeps a `[value heads, value dim, key dim]` state in float32 (`mamba_ssm_dtype`) plus a short
+    convolution window `[kernel - 1, 2 x key heads x key dim + value heads x value dim]` in f16. A linear layer whose
+    dimensions are not in the config is priced at 8 MiB."""
+    text = _omlx_text_config(path)
+    layers = text.get("num_hidden_layers") or text.get("n_layer") or text.get("num_layers")
+    if not (isinstance(layers, int) and layers > 0):
+        return 0.0
+    linear = sum(1 for t in _omlx_layer_types(text, layers) if any(m in t for m in _NO_KV_LAYER_MARKS))
+    if not linear:
+        return 0.0
+    vh, kd, vd = (text.get(k) for k in ("linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim"))
+    if all(isinstance(x, int) and x > 0 for x in (vh, kd, vd)):
+        kh = text.get("linear_num_key_heads") if isinstance(text.get("linear_num_key_heads"), int) else vh
+        kernel = text.get("linear_conv_kernel_dim") if isinstance(text.get("linear_conv_kernel_dim"), int) else 4
+        per_layer = vh * vd * kd * 4.0 + max(0, kernel - 1) * (2 * kh * kd + vh * vd) * 2.0
+        return linear * per_layer
+    return linear * float(_OMLX_STATE_FALLBACK_BYTES)
+
+
+def omlx_kv_tokens(ctx, parallel=1, reserve=None):
+    """Tokens of KV an oMLX model reserves in the estimate: the shared pool of `ctx` tokens times the reserve
+    fraction (`reserve`, else `OMLX_KV_RESERVE`), at least `OMLX_KV_RESERVE_FLOOR_TOKENS` and at most `ctx`.
+    `parallel` does not multiply it (see `OMLX_KV_RESERVE`); it only sets how many recurrent states are priced."""
+    return setup_plan.omlx_kv_tokens(ctx, parallel, reserve)
+
+
+def omlx_kv_reserve_for(pack_meta, policy):
+    """The KV reserve fraction that applies to a model: its `pack_meta` `omlx_kv_reserve`, else the policy key of
+    the same name, else None (the default, `OMLX_KV_RESERVE`). A value that is not a fraction in (0, 1] is skipped."""
+    for source in (pack_meta, policy):
+        frac = setup_plan.omlx_kv_reserve_fraction((source or {}).get("omlx_kv_reserve"))
+        if frac is not None:
+            return frac
+    return None
+
+
+def _omlx_memory_parts(path, ctx, parallel, kv_type, lora, mtp=False, reserve=None):
+    """`(weights_gb, kv_gb, has_linear)` for an oMLX model: the *.safetensors files plus the adapters' files (and
+    `OMLX_MTP_EXTRA_GB` when `mtp` is on), and the cache memory: KV for the `omlx_kv_tokens` reserve of the shared
+    pool, for the full-attention layers (`omlx_kv_facts`), the fixed recurrent state of every slot
+    (`omlx_state_bytes`), and `OMLX_OVERHEAD_GB` of runtime overhead. The cache is always f16: the broker does not
+    turn on the fork's TurboQuant KV compression, so an entry's `kv_type` (a llama.cpp `-ctk/-ctv` choice) does not
+    shrink this estimate."""
+    weights_gb = _omlx_weight_bytes(path) / (1024.0 ** 3)
+    for adapter in lora_adapters(lora):
+        weights_gb += _path_size_bytes(adapter["path"]) / (1024.0 ** 3)
+    if mtp:
+        weights_gb += OMLX_MTP_EXTRA_GB
+    slots = max(1, int(parallel))
+    tokens = omlx_kv_tokens(ctx, slots, reserve)
+    facts = omlx_kv_facts(path)
+    if facts is None:
+        kv_gb, linear = tokens * 64 * 1024.0 / (1024.0 ** 3), False   # unknown config: 64 KiB/token, as the default
+    else:
+        full, swa, window, linear = facts
+        swa_tokens = min(tokens, window * slots + 512) if window else tokens
+        kv_gb = (tokens * full + swa_tokens * swa + slots * omlx_state_bytes(path)) / (1024.0 ** 3)
+    return weights_gb, kv_gb + OMLX_OVERHEAD_GB, linear
+
+
+def estimate_model_memory(spec_or_dict, catalog=None, policy=None):
     """Populate `est_vram_gb`, `est_ram_gb`, `est_total_gb`, `hybrid_ssm`, and `vision`.
 
     When `est_vram_gb` and `est_total_gb` are not explicitly set (> 0), inspects GGUF
     file size + `gguf_header.py` + `setup_plan.kv_cache_gb()` (and `catalog.json` match).
     Accepts either a `ModelSpec` (mutated & returned) or a `dict` (updated copy returned).
+
+    An "omlx" model's `path` is an MLX model folder: the estimate is the folder's *.safetensors plus its adapters'
+    files (plus `OMLX_MTP_EXTRA_GB` when `pack_meta["mtp"]` is on) plus the cache from config.json: KV only for the
+    full-attention layers (`omlx_kv_facts`, plus the QSA indexer cache where the config has `indexer_head_dim`),
+    always f16, for the reserved part of ONE shared pool of `ctx` tokens (`omlx_kv_tokens`: oMLX allocates KV lazily
+    and shares it between chats; `pack_meta["omlx_kv_reserve"]`, else `policy["omlx_kv_reserve"]`, else
+    `OMLX_KV_RESERVE` of `ctx`), the fixed recurrent state of each slot (`omlx_state_bytes`) and `OMLX_OVERHEAD_GB`.
+    Its `vision` is what the entry says (the catalog's GGUF-based guess does not apply). An "external" model only
+    has the estimates it is given.
     """
     is_spec = isinstance(spec_or_dict, ModelSpec)
     d = spec_or_dict.to_dict() if is_spec else dict(spec_or_dict or {})
@@ -393,10 +590,11 @@ def estimate_model_memory(spec_or_dict, catalog=None):
     vision = bool(d.get("vision")) or bool(mmproj) or bool(pack_meta.get("includes_vision")) or bool(
         pack_meta.get("vision_file")
     )
-    if not vision and kv:
-        vision = any(str(k).startswith(("clip.", "vision.")) for k in kv)
-    if not vision and cat_entry and cat_entry.get("vision"):
-        vision = True
+    if engine != "omlx":   # an MLX entry says for itself: the GGUF header and catalog guesses are about llama.cpp builds
+        if not vision and kv:
+            vision = any(str(k).startswith(("clip.", "vision.")) for k in kv)
+        if not vision and cat_entry and cat_entry.get("vision"):
+            vision = True
 
     est_vram = float(d.get("est_vram_gb") or 0.0)
     est_ram = float(d.get("est_ram_gb") or 0.0)
@@ -406,6 +604,17 @@ def estimate_model_memory(spec_or_dict, catalog=None):
         # Someone else's server holds the weights: Shiel neither loads nor frees them, so only
         # explicit estimates count (a guess here made admission refuse every turn).
         est_total = est_total or round(est_vram + est_ram, 2)
+    elif engine == "omlx" and (est_vram <= 0.0 or est_total <= 0.0):
+        # An MLX model folder: the *.safetensors sizes, the adapters, and a KV estimate from config.json.
+        weights_gb, kv_gb, linear = _omlx_memory_parts(path, ctx, parallel, d.get("kv_type"), lora,
+                                                       mtp=omlx_flag(pack_meta.get("mtp")),
+                                                       reserve=omlx_kv_reserve_for(pack_meta, policy))
+        hybrid = hybrid or linear
+        computed_total = round(weights_gb + kv_gb, 2)
+        if est_total <= 0.0:
+            est_total = computed_total if est_vram <= 0.0 else round(est_vram + est_ram, 2)
+        if est_vram <= 0.0:
+            est_vram = round(max(0.0, est_total - est_ram), 2)
     elif est_vram <= 0.0 or est_total <= 0.0:
         file_bytes = _path_size_bytes(path)
         if file_bytes > 0:
@@ -760,12 +969,16 @@ class RegistryStore:
         else:
             items = []
 
+        policy = dict(DEFAULT_POLICY)
+        if isinstance(data.get("policy"), dict):
+            policy.update(data["policy"])
+
         warnings = []
         for row in items:
             spec = ModelSpec.from_dict(row)
             if not spec.id:
                 continue
-            estimate_model_memory(spec, catalog=cat)
+            estimate_model_memory(spec, catalog=cat, policy=policy)
             models[spec.id] = spec
             warnings.extend(spec.warnings)
 
@@ -781,9 +994,6 @@ class RegistryStore:
                         entry["lora"] = _normalize_lora_override(v["lora"])
                     aliases[str(k)] = entry
 
-        policy = dict(DEFAULT_POLICY)
-        if isinstance(data.get("policy"), dict):
-            policy.update(data["policy"])
         return models, aliases, policy, warnings
 
     def _synthesize_fallback(self, cat):

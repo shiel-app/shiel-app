@@ -9,6 +9,9 @@ Kinds (Caps["kind"]):
             a model owned_by "llamacpp". Requests go as they are.
   "native"  Shiel's own engine families (Strata, Basalt, Radiance): told by the broker (note()), or a
             server answering GET /v1/loras (Radiance). Requests go as they are.
+  "omlx"    the Shiel fork of oMLX, run by the broker (engine "omlx"): told by the broker (note()), never
+            probed. It applies a per-request "lora" (on chat completions and on /v1/messages), and refuses
+            llama-server's other private fields, so chat requests go through adapt_chat(doc, "omlx").
   "openai"  any other server that answers GET /v1/models. Chat requests are translated (adapt_chat).
   ""        unknown: not reachable yet, or /props wanted a key it wasn't given. Requests go as they are.
 
@@ -17,13 +20,16 @@ else the first of max_model_len (vLLM, SGLang), loaded_context_length / context_
 max_context_length on the matching (else first) entry of GET /v1/models, then GET /api/v0/models
 (LM Studio). Ollama reports none; set the guard's "window" setting for it.
 
-adapt_chat(doc) for an "openai" server (a new dict; the input is never changed):
+adapt_chat(doc, kind="openai") for an "openai" or "omlx" server (a new dict; the input is never changed):
   - reasoning_effort "off" / "none" (top level or in chat_template_kwargs) becomes
     chat_template_kwargs.enable_thinking = false, which Qwen-style templates read; other levels stay.
   - llama-server-only fields are dropped: reasoning_budget_tokens, cache_prompt, id_slot, slot_id,
-    n_probs, timings_per_token, return_progress, and "lora" (see wants_lora).
+    n_probs, timings_per_token, return_progress, and "lora" (see wants_lora); for "omlx" the "lora" field
+    stays, since that server applies it.
   - a streaming request asks for usage in its last chunk (stream_options.include_usage), so token
     counts work without llama-server's "timings".
+  - for "omlx", a positive reasoning_budget_tokens becomes the fork's `thinking_budget` (the thinking cap
+    of Balanced mode and the answer check) unless the request already has a thinking_budget.
 
 adapt_remote(doc, provider) for a model at a provider (shiel/runtime/providers.py), which refuses unknown
 fields: only OpenAI chat-completions parameters stay (REMOTE_FIELDS, plus a few OpenRouter ones); the rest
@@ -58,6 +64,9 @@ _HTTP = http.client.HTTPConnection
 _HTTPS = http.client.HTTPSConnection
 
 NATIVE_ENGINES = ("strata", "basalt", "radiance")
+OMLX_ENGINES = ("omlx",)
+ADAPTED_KINDS = ("openai", "omlx")       # kinds whose chat requests go through adapt_chat
+MESSAGES_LORA_ENGINES = ("omlx",)        # engines that apply a per-request "lora" on /v1/messages too
 LLAMA_ONLY_FIELDS = ("reasoning_budget_tokens", "cache_prompt", "id_slot", "slot_id", "n_probs",
                      "timings_per_token", "return_progress", "lora")
 OFF_LEVELS = ("off", "none")
@@ -133,8 +142,14 @@ def wants_lora(doc):
     return False
 
 
-def adapt_chat(doc):
-    """doc translated for an "openai" server (see the module docstring). Not a dict: returned as is."""
+def messages_lora(engine):
+    """True when the broker engine `engine` applies a per-request "lora" on /v1/messages (llama-server
+    ignores it there, so a name that needs an adapter is refused on that path)."""
+    return str(engine or "").strip().lower() in MESSAGES_LORA_ENGINES
+
+
+def adapt_chat(doc, kind="openai"):
+    """doc translated for an "openai" or "omlx" server (see the module docstring). Not a dict: returned as is."""
     if not isinstance(doc, dict):
         return doc
     out = copy.copy(doc)
@@ -155,7 +170,14 @@ def adapt_chat(doc):
     else:
         out.pop("chat_template_kwargs", None)
     for k in LLAMA_ONLY_FIELDS:
+        if k == "lora" and kind == "omlx":
+            continue
         out.pop(k, None)
+    if kind == "omlx":
+        # llama-server's thinking cap is the fork's `thinking_budget` (a request's own value wins)
+        cap = _positive_int(doc.get("reasoning_budget_tokens"))
+        if cap and out.get("thinking_budget") is None:
+            out["thinking_budget"] = cap
     if out.get("stream") is True:
         so = out.get("stream_options")
         so = dict(so) if isinstance(so, dict) else {}
@@ -254,7 +276,8 @@ class Cache:
         """Record the engine family the broker runs at endpoint. "external" (or anything else) is left
         to probing."""
         engine = str(engine or "").strip().lower()
-        kind = "llama" if engine == "llama" else "native" if engine in NATIVE_ENGINES else None
+        kind = ("llama" if engine == "llama" else "native" if engine in NATIVE_ENGINES
+                else "omlx" if engine in OMLX_ENGINES else None)
         if kind is None or not endpoint:
             return
         with self._lock:

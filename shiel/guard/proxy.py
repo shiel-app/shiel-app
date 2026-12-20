@@ -23,10 +23,12 @@ session render the same way.
 Model facts (per endpoint, probed once in the background; defaults until then):
   n_ctx     GET /props default_generation_settings.n_ctx (per slot); on another kind of server, the size
             its model listing reports (shiel/runtime/compat.py: vLLM/SGLang max_model_len, LM Studio)
-  special   tokens.Special.probe over POST /tokenize, plus the server's media marker from /props
+  special   tokens.Special.probe over POST /tokenize ({"content"}; {"prompt", "add_special_tokens": false}
+            on the broker's "omlx" engine, whose /tokenize is vLLM-style), plus the media marker from /props
 
 Other model servers: a summary request goes through compat.adapt_chat when compat.CACHE knows the endpoint
-as an "openai" server (vLLM, Ollama, ...), so it carries no llama-server-only fields.
+as an "openai" server (vLLM, Ollama, ...) or the broker's "omlx" engine, so it carries no llama-server-only fields
+(an "omlx" summary keeps its "lora", so it reuses the request's adapter and cached prefix).
 
 Freehand sessions: Code mode sends X-Shiel-Context-Dir (its per-session temp folder, writable inside the
 agent's sandbox). session_for() accepts it only from a local caller (no Cloudflare headers) and only when the
@@ -213,10 +215,14 @@ class GuardHost:
             except Exception as e:  # noqa: BLE001
                 log.info("guard: no context size from %s (%s)", endpoint, e)
 
+        omlx = compat.CACHE.peek(endpoint)["kind"] == "omlx"
+
         def tokenize(text):
+            # llama-server takes {"content"}; the oMLX fork's vLLM-style /tokenize takes {"prompt"} (422 else)
+            body = {"prompt": text, "add_special_tokens": False} if omlx else {"content": text}
             try:
                 return [t if isinstance(t, int) else t.get("id")
-                        for t in _post(endpoint, "/tokenize", {"content": text}, api_key, 10).get("tokens") or []]
+                        for t in _post(endpoint, "/tokenize", body, api_key, 10).get("tokens") or []]
             except Exception:  # noqa: BLE001
                 return None
         try:
@@ -318,8 +324,9 @@ class GuardHost:
     def _run_job_now(self, job, fmt, endpoint, api_key, keepalive):
         def summarize(req, req_fmt):
             p = "/v1/messages" if req_fmt == guard.ANTHROPIC else "/v1/chat/completions"
-            if req_fmt != guard.ANTHROPIC and compat.CACHE.peek(endpoint)["kind"] == "openai":
-                req = compat.adapt_chat(req)
+            kind = compat.CACHE.peek(endpoint)["kind"]
+            if req_fmt != guard.ANTHROPIC and kind in compat.ADAPTED_KINDS:
+                req = compat.adapt_chat(req, kind)
             return reply_text(_post(endpoint, p, req, api_key, SUMMARY_TIMEOUT), req_fmt)
 
         box = {"ok": False, "msg": "Shiel is compacting the conversation"}

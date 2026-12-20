@@ -1,7 +1,7 @@
 """Central Shiel Multi-Model Broker & Cross-Workload GPU Scheduler.
 
 Coordinates concurrent inference requests across heterogeneous model engines
-(`llama`, `strata`, `basalt`, `radiance`, `external`) and cross-workload GPU
+(`llama`, `strata`, `basalt`, `radiance`, `omlx`, `external`) and cross-workload GPU
 consumers (image generation, video, audio) with:
   - Strict non-preemption: never evicts or sleeps a model with `active_turns > 0`.
   - Co-residency packing: packs multiple models simultaneously when `memctl.can_fit()`
@@ -9,7 +9,8 @@ consumers (image generation, video, audio) with:
   - Anti-thrashing hysteresis: batches requests during `min_residency_s` while
     preventing starvation past `max_wait_s` / `max_batch_window_s`.
   - KV slot persistence cache (`SlotCacheManager`) gated strictly off for
-    `hybrid_ssm=True` and `slot_save=False` models.
+    `hybrid_ssm=True` and `slot_save=False` models, and for every engine but `llama` (oMLX keeps its own
+    SSD prefix cache).
   - Cross-workload `acquire_gpu` / `release_gpu` yielding and idle-warm reclaim.
   - Job holds: a multi-request job (one chat reply: model -> tools -> model) passes `job_id`.
     Between its requests the model stays loaded for `job_gap_s` (default 20) and the job's next
@@ -389,13 +390,24 @@ def _is_worker_checkpointed(worker: Any, model_id: str) -> bool:
 
 def _engine_kwargs_from_policy(pol: dict[str, Any]) -> dict[str, Any]:
     """Worker settings a host sets in `models.json` policy: `llama_bin` (a service's PATH rarely
-    has llama-server), `api_key_file` (spawned servers require the master key), and
+    has llama-server), `omlx_bin` (the `omlx` executable for engine "omlx", default `omlx`), `omlx_dir`
+    (where the broker keeps each oMLX model's settings and SSD cache, default `<user cache>/Shiel/omlx`;
+    never `~/.omlx`), `omlx_memory_guard` (the fork's memory guard tier for every oMLX model: `safe`,
+    `balanced`, `aggressive` (default), `off` or a ceiling in GB; a model's `pack_meta` `omlx_memory_guard` wins),
+    `api_key_file` (spawned servers require the master key), and
     `engine_log_dir` (each spawned engine logs to `<dir>/<model id>.log`), and `cache_ram_mib`
     (int llama-server `--cache-ram` override in MiB; -1 = no limit, 0 = off; missing or non-int
     keeps the cap sized to the host's RAM)."""
     out: dict[str, Any] = {}
-    for key, kw in (("llama_bin", "llama_bin"), ("api_key_file", "api_key_file"), ("engine_log_dir", "log_dir")):
-        val = str(pol.get(key) or "").strip()
+    for key, kw in (("llama_bin", "llama_bin"), ("omlx_bin", "omlx_bin"), ("omlx_dir", "omlx_dir"),
+                    ("omlx_memory_guard", "omlx_memory_guard"), ("api_key_file", "api_key_file"), ("engine_log_dir", "log_dir")):
+        raw = pol.get(key)
+        if key == "omlx_memory_guard" and raw is not None:
+            # Keep a falsy value (0, 0.0, false) as its text: dropped here it would silently mean the default tier
+            # instead of the ValueError `omlx_memory_settings` raises when the model starts.
+            val = str(raw).strip()
+        else:
+            val = str(raw or "").strip()
         if val:
             out[kw] = os.path.expanduser(val)
     raw = pol.get("cache_ram_mib")

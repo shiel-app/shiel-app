@@ -1529,6 +1529,19 @@ def scan_found_engines(catalog=None):
         return []
 
 
+def scan_omlx(catalog=None, os_kind="", arch=""):
+    """The oMLX on this computer (engine_scan.find_omlx), only on macOS Apple Silicon where Shiel can use it.
+    {"found": False, ...} elsewhere, when it is not installed, or when SHIEL_NO_ENGINE_SCAN is set. Never raises."""
+    empty = {"found": False, "ok": False, "path": "", "version": "", "source": "", "reason": ""}
+    if os_kind != "mac" or arch != "arm64" or os.environ.get("SHIEL_NO_ENGINE_SCAN"):
+        return empty
+    try:
+        import engine_scan
+        return engine_scan.find_omlx(catalog, app_dir=os.path.dirname(os.path.abspath(__file__)))
+    except Exception:  # noqa: BLE001
+        return empty
+
+
 def assess_found_engines(found, probe, catalog=None):
     """`found` with ok/reason settled for this machine: the backend it runs on must be one the plan needs."""
     try:
@@ -1745,6 +1758,7 @@ def _probe_machine(catalog=None, _sequential=False):
             "mac" if (os_kind == "mac" and arch == "arm64") else "", os_kind))
         f_gguf = pool.submit(scan_local_gguf)
         f_engines = pool.submit(scan_found_engines, cat)
+        f_omlx = pool.submit(scan_omlx, cat, os_kind, arch)
         disk_gb, disk_label = _disk_free()
         lan_ip = _lan_ip()
         sysinfo = f_sys.result()
@@ -1760,6 +1774,7 @@ def _probe_machine(catalog=None, _sequential=False):
         )
         local_gguf = f_gguf.result()
         found_engines = f_engines.result()
+        omlx = f_omlx.result()
     finally:
         pool.shutdown(wait=True)
     svc, svc_path, paths = _paths_and_service(sysinfo["os_kind"])
@@ -1818,6 +1833,7 @@ def _probe_machine(catalog=None, _sequential=False):
         if bw:
             probe["memBandwidthGBs"] = bw
     probe["foundEngines"] = assess_found_engines(found_engines, probe, cat)
+    probe["omlx"] = omlx
     probe["defaults"] = recommend_defaults(probe, cat)
     return probe
 

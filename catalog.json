@@ -147,6 +147,22 @@
       }
     }
   },
+  "omlx": {
+    "name": "oMLX",
+    "note": "The oMLX engine for macOS on Apple Silicon (the Shiel fork of oMLX, see docs/superpowers/specs/2026-12-19-omlx-engine-design.md). Setup uses it for a model whose catalog entry has an \"mlx\" build, and only when an oMLX is on the computer or `source` says where to get one; otherwise it keeps llama.cpp. `source` is null because the fork is not published: do not fill it in with a guess. Once it is published, set it to {\"repo\": \"owner/name\", \"patterns\": [\"<regex of the release asset>\"], \"tag\": \"<optional pinned tag>\", \"mb\": <download size in MB>} (a GitHub release archive, .zip or .tar.gz, holding an `omlx` executable) or to {\"url\": \"https://...\", \"sha256\": \"<hex>\", \"mb\": <size>} for one direct download; the host must be in allowed_hosts. `version_marker` (null: not checked) is text the fork's `omlx --version` prints and the stock oMLX does not, so a stock oMLX that lacks per-request LoRA is never taken for the fork. `min_version` (null: not checked) is the oldest version number accepted.",
+    "source": null,
+    "binary": "omlx",
+    "platforms": [
+      "mac-arm64"
+    ],
+    "version_marker": null,
+    "min_version": null,
+    "required_flags": [
+      "--base-path",
+      "--model-dir",
+      "--headless"
+    ]
+  },
   "node": {
     "version": "22.14.0",
     "base_url": "https://nodejs.org/dist/v22.14.0",
@@ -542,7 +558,7 @@
         }
       },
       "kvKB": 20,
-      "kv": {"kvBytesPerToken": 20480, "swaBytesPerToken": 0, "swaWindow": 0, "moe": {"experts": 256, "used": 8, "expertFrac": 0.555, "moeLayers": 41, "leadingDense": 0}, "from": "GGUF header, Qwen4-35B-A3B-UD-Q5_K_M (10 of 41 layers use attention)"},
+      "kv": {"kvBytesPerToken": 20480, "swaBytesPerToken": 0, "swaWindow": 0, "moe": {"experts": 256, "used": 8, "expertFrac": 0.555, "moeLayers": 41, "leadingDense": 0}, "from": "GGUF header, Qwen4-35B-A3B-UD-Q5_K_M (10 of 41 layers use attention)", "omlxExtraBytesPerToken": 3440},
       "desc": "A mixture of experts, so it's quick for its size. Reads images."
     },
     {

@@ -8,6 +8,7 @@ Turns `(probe, choices, catalog)` into:
 Standard library only; no network calls or filesystem writes.
 """
 import copy
+import math
 import os
 import re
 import urllib.parse
@@ -376,7 +377,7 @@ def kv_type_factor(kv_type):
     return (bk + bv) / 2.0 / 2.0
 
 
-def kv_cache_gb(model, ctx, parallel, kv_type=None):
+def kv_cache_gb(model, ctx, parallel, kv_type=None, tokens=None, overhead_gb=None):
     """KV cache + compute buffer estimate in GB.
 
     With exact facts (`model["kv"]`, from catalog.json or a custom repo's GGUF header): f16
@@ -385,20 +386,21 @@ def kv_cache_gb(model, ctx, parallel, kv_type=None):
     min(all tokens, window * chats + ubatch). Otherwise ctx * parallel * kvKB (KiB per
     token, f16) is used. The cache term is scaled by `kv_type` (None = the model's catalog
     `kv_type`, else DEFAULT_KV_TYPE; a name or a (k, v) pair, see kv_type_factor); the compute
-    buffer is not.
+    buffer is not. `tokens` replaces llama-server's `ctx` x `parallel` token count (oMLX budgets fewer, see
+    `omlx_kv_tokens`), and `overhead_gb` replaces `runtime_overhead_gb(tokens)` (oMLX uses `OMLX_OVERHEAD_GB`).
     """
     f = kv_type_factor((catalog_kv_type(model) or DEFAULT_KV_TYPE) if kv_type is None else kv_type)
     kv = model.get("kv")
+    tokens = llama_ctx_tokens(ctx, parallel) if tokens is None else int(tokens)
+    overhead = runtime_overhead_gb(tokens) if overhead_gb is None else float(overhead_gb)
     if kv and kv.get("kvBytesPerToken") is not None:
-        tokens = llama_ctx_tokens(ctx, parallel)
         b = tokens * float(kv.get("kvBytesPerToken") or 0)
         win = int(kv.get("swaWindow") or 0)
         if kv.get("swaBytesPerToken"):
             swa_tokens = min(tokens, win * int(parallel) + 512) if win else tokens
             b += swa_tokens * float(kv["swaBytesPerToken"])
-        return b * f / (1024.0 ** 3) + runtime_overhead_gb(tokens)
-    return (float(ctx) * float(parallel) * float(model.get("kvKB", 64)) / 1024.0 * f
-            + runtime_overhead_gb(llama_ctx_tokens(ctx, parallel)))
+        return b * f / (1024.0 ** 3) + overhead
+    return tokens * float(model.get("kvKB", 64)) / (1024.0 * 1024.0) * f + overhead
 
 
 # Smallest context (K tokens per chat) a plan may ever use. Shiel's own system prompt plus the
@@ -1070,6 +1072,203 @@ def validate_choices(probe, choices, catalog):
     return ""
 
 
+# ------------------------------------------------------------------ oMLX engine (macOS, Apple Silicon)
+#
+# On a Mac with Apple Silicon, a model whose catalog entry has an "mlx" build runs on oMLX (the Shiel fork,
+# docs/superpowers/specs/2026-12-19-omlx-engine-design.md) instead of llama.cpp. Everything else keeps llama.cpp:
+# Linux, Windows, Intel Macs, models with no MLX build (no catalog entry has one until a repository is verified),
+# a model that needs images or an adapter the MLX path can't give, and a Mac with no oMLX that setup can't fetch
+# (catalog "omlx.source" is null until the fork is published). The decision is `omlx_decision`; build_plan acts on it.
+
+_OWNER_REPO = re.compile(r"[\w.-]+/[\w.-]+")
+
+
+def omlx_source(catalog):
+    """The catalog's `omlx.source` when setup can download from it, else None.
+
+    `{"repo": "owner/name", "patterns": [regex...], "tag": optional, "mb": N}` is a GitHub release archive;
+    `{"url": "https://...", "sha256": "<64 hex>", "mb": N}` is one direct download (https, a host in allowed_hosts,
+    and a checksum: nothing unverified is ever unpacked). Anything else, including null, means "no source yet"."""
+    omlx = (catalog or {}).get("omlx")
+    src = omlx.get("source") if isinstance(omlx, dict) else None
+    if not isinstance(src, dict):
+        return None
+    if src.get("url"):
+        ok = check_allowed_url(src["url"], catalog) and re.fullmatch(r"[0-9a-fA-F]{64}", str(src.get("sha256") or ""))
+        return src if ok else None
+    pats = src.get("patterns")
+    if _OWNER_REPO.fullmatch(str(src.get("repo") or "")) and isinstance(pats, list) and pats \
+            and all(isinstance(x, str) and x for x in pats):
+        return src
+    return None
+
+
+def mlx_variant(model):
+    """A model's MLX build, or None. A catalog chat model may carry
+    "mlx": {"repo": "<hf repo, one MLX model folder>", "gb": <download size>, "vision": <bool, reads images>,
+    "quant": "<label, e.g. 4-bit>", "revision": "<optional branch or commit, default main>"}.
+    The field is left out where no build has been checked: setup never guesses a repository."""
+    v = (model or {}).get("mlx")
+    if not isinstance(v, dict):
+        return None
+    try:
+        gb = float(v.get("gb") or 0)
+    except (TypeError, ValueError):
+        gb = 0.0
+    if not _OWNER_REPO.fullmatch(str(v.get("repo") or "")) or gb <= 0:
+        return None
+    return v
+
+
+# oMLX's KV cache is one paged pool shared by every request, allocated lazily as tokens arrive (a slot that is idle
+# holds none), so its memory is budgeted as ONE pool of `ctx` tokens (like llama-server's `--kv-unified`), not
+# llama.cpp's `ctx` x `parallel`, and only a fraction of that pool is reserved up front: the estimate is what the
+# model needs to be loaded and used, and the fork's memory guard (registry docstring, docs/reference.md) rejects a
+# prompt that would take the process past the Metal limit. The Model Broker's estimate (registry.omlx_kv_tokens) uses
+# the same numbers.
+#
+# Default reserve: 0.25 of the pool, so Qwen4-35B-A3B at ctx 262144 x 2 chats (65536 tokens, 1.46 GiB) is admitted on a
+# 64 GB Mac whose Metal cap is 51.84 GiB while other apps hold up to about 6.5 GB wired. A model's `pack_meta`
+# "omlx_kv_reserve" and the `models.json` policy key of the same name (a fraction of ctx, 0 < x <= 1; 1 reserves the
+# whole window) override it. It is never less than OMLX_KV_RESERVE_FLOOR_TOKENS, or the whole `ctx` when that is smaller.
+OMLX_KV_RESERVE = 0.25
+OMLX_KV_RESERVE_FLOOR_TOKENS = 32768
+# What an oMLX process holds on top of weights, recurrent state and KV: the fixed half of llama.cpp's compute-buffer
+# allowance (`runtime_overhead_gb(0)`). Measured on Qwen4-35B-A3B (oQ5e, 4 slots, MTP off, KV not yet allocated): 39.2
+# to 39.7 GiB of process footprint after load for 38.98 GiB of weights and 0.24 GiB of state, i.e. at most 0.5 GiB.
+# llama.cpp's 1.2 GB (it grows with the context) does not apply: the fork's guard accounts for prefill scratch itself.
+OMLX_OVERHEAD_GB = 0.6
+# Added to an oMLX model's weights when its Lightning MTP head is on (`pack_meta` `"mtp": true`): measured about
+# +0.6 GB at load and +0.5 GB of footprint on Qwen4-35B-A3B, budgeted at 1.5 GB.
+OMLX_MTP_EXTRA_GB = 1.5
+
+
+def omlx_kv_reserve_fraction(value):
+    """A `pack_meta` / policy `omlx_kv_reserve` as a fraction of the context in (0, 1]: a number or a string such
+    as "0.3" or "30%". None for anything else (unset, zero, negative, above 1, not a number, a bool), which means
+    the caller's default."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, str):
+            text = value.strip()
+            frac = float(text[:-1]) / 100.0 if text.endswith("%") else float(text)
+        else:
+            frac = float(value)
+    except (TypeError, ValueError):
+        return None
+    return frac if 0.0 < frac <= 1.0 and frac == frac else None
+
+
+def omlx_kv_tokens(ctx, parallel=1, reserve=None):
+    """Tokens of KV an oMLX model reserves in the estimate: one pool shared by all chats (`parallel` does not
+    multiply it; each slot's fixed recurrent state is priced apart), of which `reserve` (a fraction of `ctx`, default
+    `OMLX_KV_RESERVE`) is counted, never fewer than `OMLX_KV_RESERVE_FLOOR_TOKENS` and never more than `ctx`.
+    What this guarantees: that many tokens of context in flight, across all chats together, fit the estimate; a
+    longer one is up to the fork's memory guard, which admits it while the process stays under the Metal limit."""
+    ctx = max(1, int(ctx))
+    frac = omlx_kv_reserve_fraction(reserve) or OMLX_KV_RESERVE
+    return min(ctx, max(OMLX_KV_RESERVE_FLOOR_TOKENS, int(math.ceil(ctx * frac))))
+
+
+def _omlx_kv_model(model):
+    """`model` with the cache oMLX adds on top of the GGUF header's KV facts: a catalog `kv` may carry
+    `omlxExtraBytesPerToken`, the fork's QSA indexer cache of the full-attention layers (Qwen4-35B-A3B: 10 layers x
+    (256 index key + 24 position + 64 block key) bytes = 3440; llama.cpp has no such cache, so the GGUF header and
+    llama.cpp's estimate leave it out). Without it the model is returned unchanged."""
+    kv = (model or {}).get("kv")
+    extra = float(kv.get("omlxExtraBytesPerToken") or 0) if isinstance(kv, dict) else 0.0
+    if not (extra > 0 and kv.get("kvBytesPerToken") is not None):
+        return model
+    return dict(model, kv=dict(kv, kvBytesPerToken=float(kv["kvBytesPerToken"]) + extra))
+
+
+def omlx_fit(probe, choices, model, mlx, catalog, lora=False, kv_reserve=None):
+    """"ok", "tight" or "no": whether the MLX build, its KV cache (always f16: oMLX has no KV cache type setting,
+    so the choice's kvType, a llama.cpp option, does not shrink it; budgeted for `omlx_kv_tokens`, the reserved part
+    of one shared pool, not `ctx` x `parallel`; `kv_reserve` overrides `OMLX_KV_RESERVE`) and the adapter fit the
+    Mac's unified memory next to the system's own share. oMLX has no GPU and RAM split to offload to."""
+    main = next((p for p in probe.get("pools") or [] if p.get("id") == "main"), None)
+    if not main:
+        return "no"
+    adapter = lora_adapter(model) if lora else None
+    w = float(mlx["gb"]) + (float(adapter.get("gb") or 0.35) if adapter else 0.0)
+    ctx_k, parallel = int(choices.get("ctx", 64)), int(choices.get("parallel", 2))
+    kv = kv_cache_gb(_omlx_kv_model(model), ctx_k, parallel, "f16", tokens=omlx_kv_tokens(ctx_k * 1024, parallel, kv_reserve),
+                     overhead_gb=OMLX_OVERHEAD_GB)
+    free = float(main["gb"]) - float(main.get("sys", 4.0)) - w - kv
+    if free < 0:
+        return "no"
+    return "tight" if free < max(1.5, float(main["gb"]) * 0.1) else "ok"
+
+
+def omlx_decision(probe, choices, model, catalog):
+    """Whether this install runs the chat model on oMLX, and why not when it doesn't.
+
+    Returns {"use": bool, "install": bool, "mlx": the model's MLX build or None, "found": the working oMLX already
+    on this computer (probe["omlx"]) or None, "why": a plain sentence when `use` is false and a person would
+    wonder, else ""}. `install` means setup downloads oMLX itself (catalog omlx.source) because none works here.
+    `choices["engine"]` starting with "llama" opts out; "auto" (the default) and "omlx" both mean "use oMLX
+    when it can run this model"."""
+    out = {"use": False, "install": False, "mlx": None, "found": None, "why": ""}
+    if probe.get("osKind") != "mac" or probe.get("arch") != "arm64":
+        return out
+    if choices.get("backend", "managed") != "managed" or model.get("id") == "custom":
+        return out
+    if str(choices.get("engine") or "auto").strip().lower().startswith("llama"):
+        out["why"] = "You chose llama.cpp."
+        return out
+    name = model.get("display_name") or model.get("name") or "This model"
+    mlx = mlx_variant(model)
+    if not mlx:
+        out["why"] = f"There is no MLX build of {name} in Shiel's list, so llama.cpp runs it."
+        return out
+    out["mlx"] = mlx
+    if bool(choices.get("vision", True)) and model.get("vision") and not mlx.get("vision"):
+        out["why"] = f"The MLX build of {name} can't read images, so llama.cpp runs it."
+        return out
+    adapter = lora_adapter(model) if choices.get("lora") else None
+    if adapter and not (str(adapter["file"]).lower().endswith(".gguf") or (adapter.get("gguf") or {}).get("architecture")):
+        out["why"] = "The Unfiltered adapter can't be prepared for oMLX yet, so llama.cpp runs this model."
+        return out
+    have = probe.get("omlx") if isinstance(probe.get("omlx"), dict) else {}
+    if have.get("found") and have.get("ok"):
+        out["found"] = have
+    elif omlx_source(catalog):
+        out["install"] = True
+    else:
+        bad = f" The one at {have['path']} can't be used: {have['reason']}" if have.get("found") and have.get("reason") else ""
+        out["why"] = "oMLX isn't installed and Shiel has no download for it yet, so llama.cpp runs this model." + bad
+        return out
+    if omlx_fit(probe, choices, model, mlx, catalog, lora=bool(adapter)) == "no":
+        out["why"] = f"The MLX build of {name} doesn't fit in this Mac's memory, so llama.cpp runs it."
+        out["found"] = None
+        out["install"] = False
+        return out
+    out["use"] = True
+    return out
+
+
+OMLX_PROXY_URL = "http://127.0.0.1:8081"   # an oMLX model is started by the Model Broker in api_proxy.py: the web app talks to it
+
+
+def _omlx_engine_action(omlx, catalog, choices):
+    """The plan step that makes oMLX available: use the working one on this computer, or install the catalog's."""
+    found = omlx.get("found")
+    if found:
+        ver = f"version {found['version']}, " if found.get("version") else ""
+        return {"id": "omlx", "kind": "omlx_install", "what": "Use the oMLX already on this computer",
+                "detail": f"{found['path']}, {ver}nothing to download", "gb": 0.0, "params": {"found": found}}
+    src = omlx_source(catalog) or {}
+    try:
+        mb = float(src.get("mb") or 0)
+    except (TypeError, ValueError):
+        mb = 0.0
+    return {"id": "omlx", "kind": "omlx_install", "what": "Install oMLX",
+            "detail": "The Apple Silicon model engine, into Shiel's own engines folder (no admin needed)",
+            "gb": round(mb / 1024.0, 3), "params": {"source": src}}
+
+
 def build_plan(probe, choices, catalog):
     """Turn `(probe, choices, catalog)` into an ordered list of install actions + summary."""
     c = copy.deepcopy(choices)
@@ -1087,6 +1286,7 @@ def build_plan(probe, choices, catalog):
     rocm_runtime_planned = False
 
     backend = c.get("backend", "managed")
+    omlx = {"use": False, "install": False, "mlx": None, "found": None, "why": ""}
     if backend == "managed":
         model = _find_model(c.get("model", "qwen4-35b-a3b"), c, catalog)
         quant = c.get("quant") or recommend_quant(probe, c, catalog)
@@ -1099,6 +1299,8 @@ def build_plan(probe, choices, catalog):
         local = match_local_gguf(probe, model, quant) if c.get("useLocal", True) else None
         kv_type = normalize_kv_type(c.get("kvType")) or catalog_kv_type(model) or DEFAULT_KV_TYPE
         parts = llm_parts(model, quant, ctx, parallel, vision, lora, catalog, local=local, kv_type=kv_type)
+        omlx = omlx_decision(probe, c, model, catalog)
+        omlx_use = omlx["use"]
         llama_info = probe.get("llama") or {"build": probe.get("llamaTarget", "cpu"), "mb": 35}
         lay = fit_layout(probe, c, catalog, quant=quant, with_images=False)
         n_cpu_moe = (int(lay.get("nCpuMoe", 12)) if lay["mode"] == "offload" else 0)
@@ -1175,6 +1377,8 @@ def build_plan(probe, choices, catalog):
                     "gb": round(float(eng.get("mb") or 0) / 1024.0, 3),
                     "params": {"engine_id": eng["id"], "engine": eng},
                 })
+        elif omlx_use:
+            actions.append(_omlx_engine_action(omlx, catalog, c))
         else:
             found_llama = engine_scan.pick_llama_to_use(probe, c, catalog) if engine_scan else None
             if found_llama:
@@ -1208,7 +1412,7 @@ def build_plan(probe, choices, catalog):
         else:
             family_plans["llama"] = {"family": "llama", "format": "gguf", "strategy": "gguf", "includes_vision": False, "gb": 0.0}
 
-        needs_gguf = any(fp.get("strategy") in ("gguf", "convert_gguf") for fp in family_plans.values())
+        needs_gguf = not omlx_use and any(fp.get("strategy") in ("gguf", "convert_gguf") for fp in family_plans.values())
         needs_gguf_mmproj = needs_gguf and vision and (model["repo"] or (local or {}).get("mmproj"))
 
         if needs_gguf:
@@ -1240,6 +1444,24 @@ def build_plan(probe, choices, catalog):
                     "gb": parts["file"],
                     "params": model_params,
                 })
+
+        if omlx_use:
+            mlx = omlx["mlx"]
+            actions.append({
+                "id": "model",
+                "kind": "mlx_model_download",
+                "what": f"Download {model['name']} (MLX)",
+                "detail": f"From {mlx['repo']} on Hugging Face" + (f", {mlx['quant']}" if mlx.get("quant") else ""),
+                "gb": round(float(mlx["gb"]), 2),
+                "params": {
+                    "model_id": model["id"],
+                    "repo": mlx["repo"],
+                    "revision": str(mlx.get("revision") or "main"),
+                    "bytes": int(mlx.get("bytes") or 0),
+                    "hf_token": c.get("hfToken", ""),
+                    **license_info(model),
+                },
+            })
 
         # Emit per-engine native model download / GGUF conversion steps for non-llama engines.
         for fam, fp in family_plans.items():
@@ -1297,7 +1519,7 @@ def build_plan(probe, choices, catalog):
             lora_params = {"model_id": model["id"], "repo": adapter["repo"], "file": adapter["file"],
                            "sha256": adapter.get("sha256") or "", "hf_token": c.get("hfToken", ""),
                            **{k: adapter[k] for k in ("config", "gguf") if adapter.get(k)}}
-            if target_fams != ["llama"]:
+            if target_fams != ["llama"] or omlx_use:   # oMLX takes the llama.cpp GGUF adapter and converts it itself
                 lora_params["engine_families"] = target_fams
             actions.append({
                 "id": "lora",
@@ -1317,7 +1539,7 @@ def build_plan(probe, choices, catalog):
         })
         model_id = model["id"]
         model_name = model.get("display_name") or model["name"]
-        upstream = "http://127.0.0.1:8080"
+        upstream = OMLX_PROXY_URL if omlx_use else "http://127.0.0.1:8080"
         llama_run = {"ctx": llama_ctx_tokens(ctx, parallel), "parallel": parallel, "ngl": ngl, "n_cpu_moe": n_cpu_moe, "vision": vision, "lora": lora,
                      "kv_type": kv_type}
         if auto_bench and len(selected_engines) >= 2:
@@ -1509,7 +1731,8 @@ def build_plan(probe, choices, catalog):
     needs_claude = bool(c.get("code")) and code_harness in ("claude", "both")
     needs_qwen = bool(c.get("code")) and code_harness in ("qwen", "both")
     needs_custom = bool(c.get("code")) and code_harness == "custom"
-    wants_api = bool(c.get("api")) or needs_native or (needs_claude and c.get("claudeProvider", "proxy") == "proxy")
+    api_asked = bool(c.get("api")) or needs_native or (needs_claude and c.get("claudeProvider", "proxy") == "proxy")
+    wants_api = api_asked or omlx["use"]   # the Model Broker (inside the API proxy) is what starts an oMLX model
 
     if needs_native:
         actions.append({
@@ -1595,7 +1818,8 @@ def build_plan(probe, choices, catalog):
             "id": "api",
             "kind": "noop",
             "what": "Turn on the model API proxy",
-            "detail": "Port 8081, with per-account keys from Settings",
+            "detail": ("Port 8081, with per-account keys from Settings" if api_asked
+                       else "Port 8081, starts and stops the oMLX model for the web app"),
             "gb": 0.0,
             "params": {"port": 8081},
         })
@@ -1641,6 +1865,10 @@ def build_plan(probe, choices, catalog):
             "has_images": bool(imgs),
             "uses_dt": bool(dt_imgs),
             "uses_comfy": bool(comfy_imgs),
+            "omlx": ({"model_id": model_id, "model_name": model_name, "ctx": int(ctx) * 1024, "parallel": parallel,
+                      "vision": bool(vision and omlx["mlx"].get("vision")),
+                      "lora": bool(lora), "api_asked": api_asked}
+                     if omlx["use"] else None),
         },
     })
 
@@ -1671,7 +1899,9 @@ def build_plan(probe, choices, catalog):
         "what": "Start everything and verify it answers",
         "detail": "Checks Shiel on http://127.0.0.1:8090",
         "gb": 0.0,
-        "params": {"webui_url": "http://127.0.0.1:8090", "upstream": upstream, "managed_llama": backend == "managed"},
+        "params": {"webui_url": "http://127.0.0.1:8090", "upstream": upstream,
+                   "managed_llama": backend == "managed" and not omlx["use"],
+                   "broker": OMLX_PROXY_URL if omlx["use"] else ""},
     })
 
     total_gb = round(sum(float(a.get("gb") or 0.0) for a in actions), 2)
@@ -1698,6 +1928,7 @@ def build_plan(probe, choices, catalog):
         "upstream": upstream,
         "access_url": access_url,
         "engines": [e["id"] for e in selected_engines],
+        "omlx": {k: omlx[k] for k in ("use", "install", "why", "found", "mlx")},
         "auto_bench": auto_bench,
         "bench_profile": bench_profile,
         "notes": plan_notes(probe, c),
