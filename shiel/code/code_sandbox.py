@@ -65,6 +65,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import unicodedata
 import urllib.parse
 
 MODES = ("off", "on", "required")
@@ -193,7 +194,24 @@ def _clean(paths):
     return out
 
 
+def _fold(p):
+    """The spelling the file system compares by: case-folded (and NFC on macOS) on macOS and Windows,
+    whose volumes are case-insensitive; unchanged on Linux and everywhere else."""
+    if sys.platform == "darwin":
+        return unicodedata.normalize("NFC", p).casefold()
+    if os.name == "nt":
+        return p.casefold()
+    return p
+
+
 def _inside(path, root):
+    """Use where True ADDS protection (deny, flag, drop a write folder): folds case on macOS/Windows."""
+    a, b = _fold(path), _fold(root)
+    return a == b or a.startswith(b.rstrip("/") + "/")
+
+
+def _inside_exact(path, root):
+    """Use where True GRANTS access or REMOVES a protection (keep open, drop a deny): never folds."""
     return path == root or path.startswith(root.rstrip("/") + "/")
 
 
@@ -263,7 +281,7 @@ def plan(project, tmp, agent_dir, s, *, home=None, exe=None, path_dirs=(), prote
         r = _real(exe)
         reads.append(r.split("/node_modules/")[0] if "/node_modules/" in r else os.path.dirname(os.path.dirname(r)))
     for d in path_dirs or ():
-        if d and _inside(_real(d), home):
+        if d and _inside_exact(_real(d), home):
             r = _real(d)
             parent = os.path.dirname(r)
             if os.path.basename(r) == "bin" and parent not in (home, os.path.join(home, ".local")):
@@ -273,7 +291,7 @@ def plan(project, tmp, agent_dir, s, *, home=None, exe=None, path_dirs=(), prote
     reads += [p for p in _clean(s.get("read")) if os.path.exists(p)]
     writes = [p for p in _clean(s.get("write")) if os.path.exists(p)]
     deny = [os.path.join(home, x) for x in SENSITIVE] + list(SENSITIVE_ABS) + _clean(protect)
-    deny += [p for p in _clean(others) if p != project and not _inside(project, p)]
+    deny += [p for p in _clean(others) if p != project and not _inside_exact(project, p)]
     if agents_root:
         root = _real(agents_root)
         deny.append(root)          # agent_dir is opened again after the denials
@@ -619,7 +637,7 @@ def _mentions_outside_plan(text, command, p):
             cand = os.path.normpath(os.path.join(p.home, raw[2:])) if raw.startswith("~/") else os.path.normpath(raw)
             if any(_inside(cand, d) for d in p.deny):
                 return True
-            if _inside(cand, p.home) and not any(_inside(cand, a) for a in allowed):
+            if _inside(cand, p.home) and not any(_inside_exact(cand, a) for a in allowed):
                 return True
     return False
 
@@ -756,7 +774,7 @@ def daemon_argv(projects, qwen_home, port, home=None):
              protect=_data_dirs())
     p.write = [x for x in _clean(projects) if x not in p.write]
     p.stat_all = True    # node stats its stdout/stderr at start: launchd's log files live in hidden folders
-    p.deny = [d for d in p.deny if not any(_inside(x, d) for x in [_real(qwen_home)] + p.write)]
+    p.deny = [d for d in p.deny if not any(_inside_exact(x, d) for x in [_real(qwen_home)] + p.write)]
     return wrap([], p)
 
 

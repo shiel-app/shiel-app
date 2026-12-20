@@ -47,7 +47,8 @@ class Intent:
 
     kind     one of KINDS ("other" when unknown)
     paths    every path the call names; for file kinds, all of them (any entry that isn't an
-             absolute path makes the request ask); for fetch/search/think, its path arguments
+             absolute path makes the request ask); for fetch/search/think, its path arguments and
+             glob patterns (each must stay in the working folder)
     command  the shell command (execute only)        url      the address (fetch)
     install  the package or plugin the command installs (install_target), or None
     trust    the command adds an MCP server whose tools would run without asking (grants_trust)
@@ -537,8 +538,7 @@ def decide(intent, project, mode):
             paths = _file_paths(intent)
             return bool(paths) and all(_in_scope(p, project) for p in paths)
         if intent.kind in ("search", "think"):
-            return not any(isinstance(p, str) and p.startswith("/") and not _in_scope(p, project)
-                           for p in intent.paths or [])
+            return all(_search_in_scope(p, project) for p in intent.paths or [])
         return False
     if intent.subagent:
         # starting a subagent is safe when it is one of Shiel's roles: its own requests come back here
@@ -558,8 +558,7 @@ def decide(intent, project, mode):
     if kind == "execute":
         return mode == "full" or safe_command(intent.command, project)
     if kind in ("fetch", "think", "search"):
-        return mode == "full" or not any(isinstance(p, str) and p.startswith("/") and not _in_scope(p, project)
-                                         for p in intent.paths or [])
+        return mode == "full" or all(_search_in_scope(p, project) for p in intent.paths or [])
     return mode == "full"
 
 
@@ -684,6 +683,41 @@ def session_allows(intent, project, mode, allowed):
         return False
     p = session_pattern(intent, project)
     return p is not None and p in allowed
+
+
+def _search_in_scope(p, project):
+    """True when a search/think/fetch path (a plain path or a glob pattern) stays in the working folder.
+    Unlike _in_scope the folder itself counts (Grep with no path or "." is the normal search), and
+    relative paths resolve against it. Non-string entries name nothing and are ignored."""
+    if not isinstance(p, str):
+        return True
+    if "\0" in p or "\n" in p or "$" in p:
+        return False
+    variants = _brace_variants(p) if "{" in p else [p]
+    if variants is None or any(re.search(r"\{[^{}]*,", v) for v in variants):
+        return False                            # too many, or groups left unexpanded: they could name anywhere
+    root = os.path.realpath(project)
+    for v in variants:
+        # "~" and "~user": the agents run with HOME set to their own agent home (code_claude.py and
+        # code_acp.py set HOME), so Shiel cannot know which folder "~" means to the agent, and neither
+        # is ever inside the project. Always ask.
+        if v.startswith("~"):
+            return False
+        m = re.search(r"[*?\[]", v)
+        if m:
+            if ".." in v[m.start():].split("/"):
+                return False
+            v = v[:m.start()]
+            v = v[:v.rfind("/") + 1]            # the directory part of the literal prefix
+        if v == "":
+            continue                            # the working folder itself
+        real = os.path.realpath(v if os.path.isabs(v) else os.path.join(project, v))
+        try:
+            if os.path.commonpath([root, real]) != root:
+                return False
+        except ValueError:
+            return False
+    return True
 
 
 def _in_scope(path, project):

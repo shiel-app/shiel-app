@@ -215,10 +215,12 @@ _LOOK_KEYS = ("path", "dir_path", "file_path")              # where its search/f
 # (code_agents.json, "normalize") override any of these; an unknown agent gets ACP's own fields.
 QWEN_SPEC = {"tool_name": ["_meta.toolName"], "edit_tools": sorted(QWEN_EDIT_TOOLS), "file_keys": list(_FILE_KEYS),
              "look_keys": list(_LOOK_KEYS), "command_keys": ["command"], "url_keys": ["url"],
-             "description_keys": ["description"], "path_keys": ["file_path", "path"]}
+             "description_keys": ["description"], "path_keys": ["file_path", "path"],
+             "glob_tools": ["glob"]}
 ACP_SPEC = {"tool_name": ["name", "_meta.toolName"], "edit_tools": [], "file_keys": list(_FILE_KEYS),
             "look_keys": list(_LOOK_KEYS), "command_keys": ["command", "cmd"], "url_keys": ["url"],
-            "description_keys": ["description"], "path_keys": ["file_path", "path"]}
+            "description_keys": ["description"], "path_keys": ["file_path", "path"],
+            "glob_tools": ["glob", "Glob"]}
 
 
 def make_spec(overrides=None, base=ACP_SPEC):
@@ -313,6 +315,8 @@ def normalize_acp(tc, spec=QWEN_SPEC):
                 paths.append(c["path"])
     elif kind in ("fetch", "think", "search"):
         paths = [raw[k] for k in spec["look_keys"] if k in raw]
+        if tool in spec["glob_tools"] and isinstance(raw.get("pattern"), str) and raw["pattern"]:
+            paths.append(raw["pattern"])        # a glob pattern names places too (Grep's pattern is a regex: not here)
     command = _command(raw, spec) if kind == "execute" else None
     url = next((raw[k] for k in spec["url_keys"] if isinstance(raw.get(k), str)), None)
     return code_policy.Intent(kind=kind, paths=paths, command=command, url=url,
@@ -416,6 +420,8 @@ def normalize_claude(tc):
                 paths.append(raw[k])
     elif kind in ("fetch", "think", "search"):
         paths = [raw[k] for k in _LOOK_KEYS if isinstance(raw.get(k), str)]
+        if name == "Glob" and isinstance(raw.get("pattern"), str) and raw["pattern"]:
+            paths.append(raw["pattern"])
     command = raw.get("command") if kind == "execute" and isinstance(raw.get("command"), str) else None
     url = raw.get("url") if isinstance(raw.get("url"), str) else None
     if name == "Monitor" and kind == "fetch":

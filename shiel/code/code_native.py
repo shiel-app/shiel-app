@@ -1716,7 +1716,7 @@ class NativeAdapter:
         for m in messages:                       # images live in the parent's temp folder: copy them over
             for part in m.get("content") if isinstance(m.get("content"), list) else []:
                 src = part.get("path") if isinstance(part, dict) and part.get("type") == "shiel_image" else None
-                if isinstance(src, str) and code_sandbox._inside(os.path.realpath(src), os.path.realpath(old_tmp)):
+                if isinstance(src, str) and code_sandbox._inside_exact(os.path.realpath(src), os.path.realpath(old_tmp)):
                     dest = os.path.join(new_tmp, os.path.basename(src))
                     try:
                         shutil.copyfile(src, dest)
@@ -1804,7 +1804,7 @@ class NativeAdapter:
             return None
         real = code_policy._resolve(path)
         keep = [os.path.realpath(x) for x in (st.home_dir, st.tmp) if x]
-        if any(code_sandbox._inside(real, k) for k in keep):
+        if any(code_sandbox._inside_exact(real, k) for k in keep):
             return None
         p = code_sandbox.plan(st.project, st.tmp, st.home_dir, box.settings, protect=box.protect,
                               others=box.others(st.project), agents_root=self.homes_root, ports=box.ports)
