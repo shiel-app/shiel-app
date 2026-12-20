@@ -666,6 +666,10 @@
       await window.Api.req("POST", "/api/push/unsubscribe", { endpoint: sub.endpoint }).catch(() => {});
       await sub.unsubscribe();
     },
+    // Sign-out: drops this device's subscription so the account's pushes stop here. Never blocks or throws.
+    async release() {
+      try { await Promise.race([this.disable(), new Promise((r) => setTimeout(r, 3000))]); } catch {}
+    },
     allPrefs,
     // channel "inapp" or "system"; kind "waiting", "chat", "code", "image" or "reminder"
     async setPref(channel, kind, value) {

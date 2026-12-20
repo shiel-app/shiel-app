@@ -236,8 +236,20 @@ GALLERY = os.path.join(SHARED, "output", "shiel")
 if not os.path.isdir(GALLERY) and os.path.isdir(os.path.join(SHARED, "output", "qwen-webui")):
     GALLERY = os.path.join(SHARED, "output", "qwen-webui")   # the folder's name before the rename
 COMFY_TEMP = os.path.join(SHARED, "temp")
-os.makedirs(LORA_DIR, exist_ok=True)
-os.makedirs(GALLERY, mode=0o700, exist_ok=True)
+
+
+def _ensure_dirs():
+    """Creates the shared LoRA and gallery folders on first use (never at import, so a Chat-only install or an
+    unmounted/unwritable share can't stop the server). Returns False if they can't be created."""
+    try:
+        os.makedirs(LORA_DIR, exist_ok=True)
+        os.makedirs(GALLERY, mode=0o700, exist_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+PER_OWNER_QUEUE = 12   # queued images one account may hold; the shared queue holds 50
 
 
 class ImageError(Exception):
@@ -245,6 +257,8 @@ class ImageError(Exception):
 
 
 def free_gb(path=SHARED):
+    while not os.path.exists(path) and os.path.dirname(path) != path:   # the folder may not exist yet
+        path = os.path.dirname(path)
     return shutil.disk_usage(path).free / 1e9
 
 
@@ -254,6 +268,8 @@ def _owner_hash(owner):
 
 def _owner_dir(owner):
     d = os.path.join(GALLERY, _owner_hash(owner))
+    if not _ensure_dirs():
+        raise ImageError(f"Shiel can't create its image folder ({SHARED}). Check that the folder is writable.")
     os.makedirs(d, mode=0o700, exist_ok=True)
     return d
 
@@ -464,6 +480,10 @@ class BrokerGpuClient:
     endpoint is unreachable so standalone Image mode never breaks.
     """
 
+    HEARTBEAT_S = 60.0          # how often a held lease is renewed
+    RELEASE_TRIES = 3           # HTTP release attempts before giving up
+    RELEASE_BACKOFF_S = 0.5
+
     def __init__(self, broker=None, base_url=None, api_key_path=None):
         self.broker = broker
         self._explicit_base_url = base_url
@@ -515,6 +535,34 @@ class BrokerGpuClient:
     def _noop_lease():
         return {"lease_id": None, "exclusive": False, "noop": True}
 
+    def _start_heartbeat(self, lease_id, gpu_lease=None):
+        """Renew a held lease every HEARTBEAT_S until the returned Event is set, so the broker
+        can drop a lease whose holder died instead of blocking chat forever."""
+        stop = threading.Event()
+
+        def beat():
+            while not stop.wait(self.HEARTBEAT_S):
+                try:
+                    if gpu_lease is not None and self.broker is not None:
+                        if not self.broker.renew_gpu(lease_id):
+                            return
+                    else:
+                        self._request("POST", "/api/runtime/gpu/renew", {"lease_id": lease_id}, timeout=10.0)
+                except urllib.error.HTTPError as e:
+                    if e.code == 404:
+                        return   # the broker no longer knows the lease
+                except (urllib.error.URLError, OSError, ValueError):
+                    pass   # try again next beat
+
+        threading.Thread(target=beat, name="gpu-lease-heartbeat", daemon=True).start()
+        return stop
+
+    @staticmethod
+    def _stop_heartbeat(lease):
+        ev = lease.get("_hb_stop") if isinstance(lease, dict) else None
+        if ev is not None:
+            ev.set()
+
     def acquire(self, peak_gb, engine, requester="imagegen", timeout_s=300.0):
         """Acquire a GPU lease from the broker, or return a no-op lease if unconfigured/unreachable."""
         if self.broker is not None:
@@ -524,6 +572,7 @@ class BrokerGpuClient:
                 engine=engine,
                 timeout_s=timeout_s,
                 yield_policy=_yield_policy(),
+                heartbeat=True,
             )
             return {
                 "lease_id": lease.lease_id,
@@ -536,6 +585,7 @@ class BrokerGpuClient:
                 "yielded_models": list(lease.yielded_models),
                 "noop": False,
                 "_gpu_lease": lease,
+                "_hb_stop": self._start_heartbeat(lease.lease_id, lease),
             }
         if not self.base_url:
             return self._noop_lease()
@@ -544,6 +594,7 @@ class BrokerGpuClient:
             "peak_gb": float(peak_gb or 0.0),
             "engine": engine,
             "timeout_s": float(timeout_s),
+            "heartbeat": True,
         }
         pol = _yield_policy()
         if pol:
@@ -562,12 +613,14 @@ class BrokerGpuClient:
         out = dict(res)
         out.setdefault("exclusive", False)
         out["noop"] = False
+        out["_hb_stop"] = self._start_heartbeat(out["lease_id"])
         return out
 
     def release(self, lease, still_resident=False, reclaim_cb=None, reclaim_url=""):
         """Release a GPU lease back to the broker."""
         if not lease or (isinstance(lease, dict) and (lease.get("noop") or not lease.get("lease_id"))):
             return {"llm_waiting": False, "released": True}
+        self._stop_heartbeat(lease)
         if self.broker is not None:
             gpu_lease = lease.get("_gpu_lease") if isinstance(lease, dict) else lease
             if gpu_lease is None:
@@ -585,19 +638,30 @@ class BrokerGpuClient:
             return {"llm_waiting": False, "released": True}
         lease_id = lease.get("lease_id") if isinstance(lease, dict) else getattr(lease, "lease_id", None)
         engine = (lease.get("engine") if isinstance(lease, dict) else getattr(lease, "engine", "")) or ""
-        try:
-            res = self._request(
-                "POST",
-                "/api/runtime/gpu/release",
-                {
-                    "lease_id": lease_id,
-                    "engine": engine,
-                    "still_resident": bool(still_resident),
-                    "reclaim_url": reclaim_url or CFG.get("reclaim_url", "") or "",
-                },
-                timeout=10.0,
-            )
-        except (urllib.error.URLError, OSError, ValueError):
+        res = None
+        for attempt in range(self.RELEASE_TRIES):
+            try:
+                res = self._request(
+                    "POST",
+                    "/api/runtime/gpu/release",
+                    {
+                        "lease_id": lease_id,
+                        "engine": engine,
+                        "still_resident": bool(still_resident),
+                        "reclaim_url": reclaim_url or CFG.get("reclaim_url", "") or "",
+                    },
+                    timeout=10.0,
+                )
+                break
+            except urllib.error.HTTPError as e:
+                if e.code == 404:   # the broker already dropped it (expired): nothing left to release
+                    return {"llm_waiting": False, "released": True}
+                res = None
+            except (urllib.error.URLError, OSError, ValueError):
+                res = None
+            if attempt + 1 < self.RELEASE_TRIES:
+                time.sleep(self.RELEASE_BACKOFF_S * (attempt + 1))
+        if res is None:
             return {"llm_waiting": False, "released": False}
         return {
             "llm_waiting": bool((res or {}).get("llm_waiting", False)),
@@ -1243,8 +1307,11 @@ _owners_lock = threading.RLock()
 
 
 def _lora_files():
-    return sorted((fn for fn in os.listdir(LORA_DIR) if fn.endswith(".safetensors") and LORA_NAME.match(fn)),
-                  key=str.lower)
+    try:
+        names = os.listdir(LORA_DIR)
+    except OSError:    # not created yet, or the share is away
+        return []
+    return sorted((fn for fn in names if fn.endswith(".safetensors") and LORA_NAME.match(fn)), key=str.lower)
 
 
 def _load_owners():
@@ -1257,6 +1324,7 @@ def _load_owners():
 
 
 def _save_owners(d):
+    _ensure_dirs()
     tmp = LORA_OWNERS + ".tmp"
     with open(tmp, "w") as f:
         json.dump(d, f, indent=0, sort_keys=True)
@@ -1271,7 +1339,11 @@ def _owners():
         new = [fn for fn in files if fn not in d]
         gone = [k for k in d if k not in files and not os.path.exists(os.path.join(LORA_DIR, k + ".part"))]
         if new or gone:
-            everyone = sorted(n for n in os.listdir(GALLERY) if re.fullmatch(r"[0-9a-f]{16}", n)
+            try:
+                names = os.listdir(GALLERY)
+            except OSError:
+                names = []
+            everyone = sorted(n for n in names if re.fullmatch(r"[0-9a-f]{16}", n)
                               and os.path.isdir(os.path.join(GALLERY, n)))
             for fn in new:
                 d[fn] = everyone
@@ -2051,6 +2123,10 @@ class Service:
             queued = sum(1 for j in self.jobs if j.status == "queued")
             if queued + count > 50:
                 raise ImageError("The queue is full (50 images). Wait for some to finish.")
+            mine = sum(1 for j in self.jobs if j.status == "queued" and j.owner == owner)
+            if mine + count > PER_OWNER_QUEUE:
+                raise ImageError(f"You already have {mine} images queued (limit {PER_OWNER_QUEUE}). "
+                                 "Wait for some to finish or cancel some.")
             for i in range(count):
                 p = dict(params)
                 if i:
@@ -2426,6 +2502,8 @@ class Service:
                 os.close(slave)
             with _dt["lock"]:
                 _dt["proc"] = proc
+            if j.cancelled:    # Cancel landed before there was a process to stop
+                _dt_stop()
             lines = []   # its output lines, read on a thread so a silent CLI can't hang this one
 
             def read():
@@ -2451,6 +2529,8 @@ class Service:
             images, png = _DTImages(), None
             try:
                 while reader.is_alive() or seen < len(lines):
+                    if j.cancelled and proc.poll() is None:
+                        _dt_stop()
                     if seen >= len(lines):
                         reader.join(0.2)
                         if time.time() - last > 300:   # a cold load beside a busy chat model is slow, not this slow
@@ -2531,6 +2611,8 @@ class Service:
             r = urllib.request.urlopen(req, timeout=300)   # per read: a step can take 30 s while the chat model is busy
         except (urllib.error.URLError, OSError):
             raise ImageError("The MLX image engine isn't running. It restarts by itself; try again in a minute.")
+        if j.cancelled:    # Cancel landed while the engine was starting the job (its own flag resets then)
+            _drop_prompt(MLX_JOB)
         png, t_steps = None, []
         phases = {"loading": "loading", "encoding": "loading", "sampling": "sampling", "decoding": "decoding"}
         try:
@@ -2979,6 +3061,9 @@ def resolve_lora(ref):
             "url": f"https://civitai.com/models/{mid}?modelVersionId={v['id']}"}
 
 
+_lora_start_lock = threading.Lock()
+
+
 def start_lora_download(owner, ref, force=False, reuse=False, family=None):
     """Validate, then download in the background. Returns the download record.
     reuse: return this account's download of the same version if one is running (chat renders wait on it).
@@ -2999,41 +3084,42 @@ def start_lora_download(owner, ref, force=False, reuse=False, family=None):
     if size > CFG["max_lora_gb"] * 1e9:
         raise ImageError(f"That file is {size / 1e9:.1f} GB, larger than a LoRA should be.")
     svc = SERVICE
-    active = svc.downloads.active()
-    running = next((d for d in active if d.get("version_id") == info["version_id"]), None)
-    if reuse and running and running["owner"] == owner:
-        return running
-    if len(active) >= 2:
-        raise ImageError("Two LoRAs are already downloading. Wait for one to finish.")
-    pending = sum(max(0, d["size"] - d["done_bytes"]) for d in active)
-    if free_gb() - (size + pending) / 1e9 < CFG["min_free_gb_download"]:
-        raise ImageError(f"Not enough disk space: downloads must leave {CFG['min_free_gb_download']} GB free "
-                         f"(now {free_gb():.1f} GB).")
-    if any(d.get("version_id") == info["version_id"] for d in active):
-        raise ImageError("That LoRA is already downloading.")
-    sha = ((f.get("hashes") or {}).get("SHA256") or "").lower()
-    for l in list_loras():  # the same file may be on this Mac already, for this or another account
-        meta_p = _lora_meta_path(l["name"])
-        try:
-            with open(meta_p) as fh:
-                if json.load(fh).get("sha256") == sha and sha:
-                    mine = has_lora(owner, l["name"])
-                    claim_lora(owner, l["name"])
-                    return {"status": "done", "name": l["name"], "title": l["title"], "already": True, "had": mine}
-        except (OSError, ValueError):
-            pass
-    base = _safe_filename(f.get("name") or info["title"])[:-12]
-    taken = {d["name"] for d in active}
-    name, n = base + ".safetensors", 1
-    while name in taken or os.path.exists(os.path.join(LORA_DIR, name)) or os.path.exists(os.path.join(LORA_DIR, name + ".part")):
-        name = f"{base}-{info['version_id']}" + (f"-{n}" if n > 1 else "") + ".safetensors"
-        n += 1
-    dl = {"id": "d" + secrets.token_urlsafe(6), "owner": owner, "name": name, "title": info["title"],
-          "version": info["version"], "base_model": info["base_model"], "size": size, "done_bytes": 0,
-          "status": "downloading", "error": None, "started": time.time(), "url": info["url"],
-          "version_id": info["version_id"]}
-    with svc.cond:
-        svc.downloads.items[dl["id"]] = dl
+    with _lora_start_lock:  # check-then-register must be atomic, or twin requests share one .part file
+        active = svc.downloads.active()
+        running = next((d for d in active if d.get("version_id") == info["version_id"]), None)
+        if reuse and running and running["owner"] == owner:
+            return running
+        if len(active) >= 2:
+            raise ImageError("Two LoRAs are already downloading. Wait for one to finish.")
+        pending = sum(max(0, d["size"] - d["done_bytes"]) for d in active)
+        if free_gb() - (size + pending) / 1e9 < CFG["min_free_gb_download"]:
+            raise ImageError(f"Not enough disk space: downloads must leave {CFG['min_free_gb_download']} GB free "
+                             f"(now {free_gb():.1f} GB).")
+        if any(d.get("version_id") == info["version_id"] for d in active):
+            raise ImageError("That LoRA is already downloading.")
+        sha = ((f.get("hashes") or {}).get("SHA256") or "").lower()
+        for l in list_loras():  # the same file may be on this Mac already, for this or another account
+            meta_p = _lora_meta_path(l["name"])
+            try:
+                with open(meta_p) as fh:
+                    if json.load(fh).get("sha256") == sha and sha:
+                        mine = has_lora(owner, l["name"])
+                        claim_lora(owner, l["name"])
+                        return {"status": "done", "name": l["name"], "title": l["title"], "already": True, "had": mine}
+            except (OSError, ValueError):
+                pass
+        base = _safe_filename(f.get("name") or info["title"])[:-12]
+        taken = {d["name"] for d in active}
+        name, n = base + ".safetensors", 1
+        while name in taken or os.path.exists(os.path.join(LORA_DIR, name)) or os.path.exists(os.path.join(LORA_DIR, name + ".part")):
+            name = f"{base}-{info['version_id']}" + (f"-{n}" if n > 1 else "") + ".safetensors"
+            n += 1
+        dl = {"id": "d" + secrets.token_urlsafe(6), "owner": owner, "name": name, "title": info["title"],
+              "version": info["version"], "base_model": info["base_model"], "size": size, "done_bytes": 0,
+              "status": "downloading", "error": None, "started": time.time(), "url": info["url"],
+              "version_id": info["version_id"]}
+        with svc.cond:
+            svc.downloads.items[dl["id"]] = dl
     svc._changed()
     threading.Thread(target=_download, args=(dl, info, sha), daemon=True, name="lora-dl").start()
     return dl
@@ -3043,6 +3129,7 @@ def _download(dl, info, sha):
     svc = SERVICE
     dest = os.path.join(LORA_DIR, dl["name"])
     part = dest + ".part"
+    _ensure_dirs()
     url = info["file"]["downloadUrl"]
     headers = {"User-Agent": UA}
     key = _civitai_key()
@@ -3544,7 +3631,8 @@ def handle(h, method, path, query, owner, get_settings, read_json, is_admin=Fals
                 mime, data = civitai_thumb((query.get("u") or [""])[0])
                 h._send(200, data, mime, {"Cache-Control": "private, max-age=604800"})
             elif sub == "civitai-key":
-                h._json(200, civitai_key_status())
+                st = civitai_key_status()
+                h._json(200, st if is_admin else {"set": st["set"]})
             elif sub == "civitai/search":
                 nsfw = (query.get("nsfw") or ["0"])[0] == "1"
                 fam = (query.get("family") or [""])[0] or None
@@ -3585,6 +3673,8 @@ def handle(h, method, path, query, owner, get_settings, read_json, is_admin=Fals
                 t = _target(img)
                 h._json(200, {"warming": SERVICE.warm(mid or settings_model(img, t), *((t,) if t != "local" else ()))})
             elif sub == "civitai-key":
+                if not is_admin:
+                    return h._json(403, {"error": "Only an admin can change the Civitai key."}) or True
                 body = read_json()
                 if body is None:
                     return True
@@ -3623,6 +3713,8 @@ def handle(h, method, path, query, owner, get_settings, read_json, is_admin=Fals
                 delete_lora(owner, urllib.parse.unquote(m.group(1)))
                 h._json(200, {"ok": True})
             elif sub == "civitai-key":
+                if not is_admin:
+                    return h._json(403, {"error": "Only an admin can change the Civitai key."}) or True
                 delete_civitai_key()
                 h._json(200, civitai_key_status())
             elif m := re.fullmatch(r"downloads/([\w-]+)", sub):

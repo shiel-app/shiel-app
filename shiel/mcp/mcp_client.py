@@ -32,7 +32,7 @@ UA = "shiel-mcp/1.0"
 
 
 class McpError(Exception):
-    pass
+    never_sent = False      # True only when the request provably never reached the server (safe to send again)
 
 
 class AuthRequired(McpError):
@@ -77,10 +77,14 @@ def _target(url):
     return (p.path or "/") + (f"?{p.query}" if p.query else "")
 
 
-def _sse_events(resp):
-    """Yields (event, data) from a text/event-stream response."""
-    event, data = "message", []
+def _sse_events(resp, deadline=None):
+    """Yields (event, data) from a text/event-stream response.
+    One event's data may not exceed MAX_MESSAGE in total, and `deadline` (a time.monotonic() value)
+    ends the stream with McpError even if the server keeps sending comments or other messages."""
+    event, data, size = "message", [], 0
     while True:
+        if deadline is not None and time.monotonic() > deadline:
+            raise McpError("The server took too long to answer.")
         try:
             line = resp.readline(MAX_MESSAGE)
         except (socket.timeout, TimeoutError):
@@ -93,7 +97,7 @@ def _sse_events(resp):
         if not line:
             if data:
                 yield event, "\n".join(data)
-            event, data = "message", []
+            event, data, size = "message", [], 0
         elif line.startswith(":"):
             continue
         else:
@@ -102,6 +106,9 @@ def _sse_events(resp):
             if k == "event":
                 event = v or "message"
             elif k == "data":
+                size += len(v) + 1
+                if size > MAX_MESSAGE:
+                    raise McpError("The server's message is too large.")
                 data.append(v)
 
 
@@ -135,6 +142,12 @@ class HttpTransport:
             if self.protocol:
                 headers["MCP-Protocol-Version"] = self.protocol
             try:
+                try:
+                    conn.connect()
+                except (OSError, http.client.HTTPException) as e:
+                    err = McpError(f"Couldn't reach the server: {type(e).__name__}")
+                    err.never_sent = True
+                    raise err from e
                 conn.request("POST", _target(url), body=body, headers=headers)
                 if conn.sock:
                     conn.sock.settimeout(timeout)
@@ -142,6 +155,9 @@ class HttpTransport:
             except tools.ToolError as e:
                 conn.close()
                 raise McpError(str(e))
+            except McpError:
+                conn.close()
+                raise
             except (OSError, http.client.HTTPException) as e:
                 conn.close()
                 raise McpError(f"Couldn't reach the server: {type(e).__name__}")
@@ -156,6 +172,7 @@ class HttpTransport:
 
     def request(self, msg, on_request=None, timeout=READ_TIMEOUT):
         """Sends a request (msg has an id) and returns the response message."""
+        deadline = time.monotonic() + timeout
         conn, r = self._post(msg, timeout)
         try:
             if r.status in (401, 403):
@@ -163,7 +180,7 @@ class HttpTransport:
                 raise AuthRequired(r.status, r.getheader("WWW-Authenticate"))
             if r.status == 404 and self.session_id:
                 r.read()
-                raise SessionExpired()
+                raise SessionExpired(never_ran=True)
             if r.status >= 400:
                 text = r.read(2000).decode("utf-8", "replace").strip()
                 raise McpError(f"The server answered {r.status}" + (f": {text[:200]}" if text else "."))
@@ -172,7 +189,7 @@ class HttpTransport:
                 self.session_id = sid
             ctype = (r.getheader("Content-Type") or "").split(";")[0].strip().lower()
             if ctype == "text/event-stream":
-                for _ev, data in _sse_events(r):
+                for _ev, data in _sse_events(r, deadline):
                     try:
                         m = json.loads(data)
                     except ValueError:
@@ -223,8 +240,12 @@ class HttpTransport:
 
 
 class SessionExpired(McpError):
-    def __init__(self):
+    def __init__(self, never_ran=False):
+        """never_ran: the server refused the request before running it (HTTP 404 for a stale session id).
+        A stream that died after the request was accepted leaves it False: the call may have run."""
         super().__init__("The server forgot this session.")
+        self.never_ran = never_ran
+        self.never_sent = never_ran
 
 
 class SseTransport:
@@ -240,11 +261,16 @@ class SseTransport:
         self.closed = False
         self.conn = _connection(url, allow_private, CONNECT_TIMEOUT)
         try:
+            self._open(url)
+        except BaseException:
+            self.conn.close()
+            raise
+
+    def _open(self, url):
+        try:
             self.conn.request("GET", _target(url), headers={"Accept": "text/event-stream", "User-Agent": UA,
                                                             **self.headers})
-            if self.conn.sock:
-                self.conn.sock.settimeout(None)
-            r = self.conn.getresponse()
+            r = self.conn.getresponse()    # still under the connect timeout: a silent server can't hang us
         except tools.ToolError as e:
             raise McpError(str(e))
         except (OSError, http.client.HTTPException) as e:
@@ -253,6 +279,12 @@ class SseTransport:
             raise AuthRequired(r.status, r.getheader("WWW-Authenticate"))
         if r.status != 200:
             raise McpError(f"The server answered {r.status}.")
+        try:    # the stream is long-lived: no read timeout from here on
+            sock = self.conn.sock or getattr(getattr(getattr(r, "fp", None), "raw", None), "_sock", None)
+            if sock:
+                sock.settimeout(None)
+        except Exception:
+            pass
         self.resp = r
         ready = threading.Event()
         self.ready = ready
@@ -490,9 +522,11 @@ class Session:
                     msg["params"] = params
                 try:
                     r = self.transport.request(msg, _answer_server, timeout)
-                except SessionExpired:
+                except SessionExpired as e:
                     self.transport.close()
                     self.transport = None
+                    if method == "tools/call" and not e.never_ran:
+                        raise McpError("The connection dropped while the tool was running, so it may or may not have finished.")
                     if attempt:
                         raise McpError("The server keeps dropping the session.")
                     continue
@@ -530,10 +564,18 @@ class Session:
         return self.call("tools/call", {"name": name, "arguments": arguments or {}})
 
     def close(self):
-        with self.lock:
-            if self.transport:
-                self.transport.close()
-                self.transport = None
+        """Closes the transport. If a call holds the lock (a stuck server), waits only 5 s and then
+        closes the transport anyway, which also unblocks that call."""
+        got = self.lock.acquire(timeout=5)
+        try:
+            t = self.transport
+            if got:
+                self.transport = None   # a running call still uses it, so only clear it when we hold the lock
+            if t:
+                t.close()
+        finally:
+            if got:
+                self.lock.release()
 
 
 def open_any(spec, allow_private=False):

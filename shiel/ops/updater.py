@@ -130,6 +130,30 @@ def installer_url(release, windows=False):
         f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/{release['tag_name']}/{name}"
 
 
+def parse_sha256sums(text):
+    """{file name: lowercase hex digest} from a `sha256sum` listing ("<hex>  name" or "<hex> *name")."""
+    out = {}
+    for line in str(text or "").splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and len(parts[0]) == 64:
+            out[parts[1].lstrip("*").strip()] = parts[0].lower()
+    return out
+
+
+def verify_sha256(path, sums_text, name):
+    """Raise ValueError unless the file at `path` has the digest `sums_text` lists for `name`."""
+    import hashlib  # noqa: PLC0415
+    want = parse_sha256sums(sums_text).get(name)
+    if not want:
+        raise ValueError(f"SHA256SUMS.txt has no entry for {name}")
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    if h.hexdigest() != want:
+        raise ValueError(f"{name} does not match the checksum the release publishes")
+
+
 def version_of(release):
     return str(release.get("tag_name") or "").lstrip("v")
 

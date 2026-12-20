@@ -2,7 +2,7 @@
 
 Shiel follows [Semantic Versioning](https://semver.org). The version lives in [`VERSION`](VERSION);
 `python3 scripts/set_version.py <version>` copies it into the desktop app, and pushing a tag
-`v<version>` builds Shiel Desktop for macOS, Windows and Linux and publishes it as a GitHub Release
+`v<version>` builds Shiel Desktop for macOS and Linux and publishes it as a GitHub Release
 (`.github/workflows/release.yml`). Versions with `-alpha.N`, `-beta.N` or `-rc.N` are published as
 pre-releases.
 
@@ -157,6 +157,187 @@ pre-releases.
 ### Desktop installer
 - Open the macOS disk image on a designed window: the Shiel mark on white, with the app and Applications side by side and a drag arrow between them.
 
+### Accounts and sign-in
+- Password sign-up no longer claims pre-assigned admin, Code and API roles, and SSO no longer silently links to a self-registered password account.
+- Only admins can change or remove the shared Civitai API key, and other accounts no longer see its last digits.
+- Routines and reminders no longer fire for disabled or deleted accounts.
+- A new `behind_proxy` setting stops a same-host reverse proxy that sends no forwarding headers from skipping the setup token, two-step sign-in and the remote Code/Admin gate. Every loopback check now uses one list of proxy headers (including Cloudflare Access, Via, X-Forwarded-Proto and Tailscale headers), so a request that carries any of them is never treated as local. With `behind_proxy` on and no sign-in configured, Shiel refuses every request unless `allow_open_admin` is on.
+- Flooding the sign-in start URL no longer wipes in-flight GitHub and Discord sign-ins.
+- A stranger's wrong password guesses no longer lock the owner out of password sign-in.
+- Opening the local http address of a server whose public URL is https no longer causes sign-in loops, including in Shiel Desktop.
+- Admins can erase an account's chats, files and memories when deleting it, and the delete dialog says the data otherwise stays under that email.
+- Sign-in lockouts now stay in place when many junk sign-in attempts fill the rate limiter.
+- Parallel requests can no longer redeem a single-use invite or reset link twice.
+- Setup, sign-up and invite requests that have no password are now refused instead of creating an account nobody can sign in to.
+- Sign-in error details from the return link now appear only as a short quoted note under fixed text, so a crafted link can't pose as a Shiel message.
+- A Cloudflare Access certs outage no longer stalls every request behind repeated 10-second fetches.
+- The admin page now asks for confirmation before revoking a session.
+- A visible 'Last admin' hint now sits beside the disabled Clear roles button instead of a hover-only tooltip.
+- Signing out now clears the previous account's chats, drafts and queued messages from the device.
+- Signing out now removes the device's notification subscription, so the previous account stops notifying a shared device.
+
+### Setup and install
+- Setup no longer installs the CUDA runtime archive instead of llama-server on NVIDIA Linux machines.
+- Express setup no longer downloads a small draft or MTP helper file instead of the Qwen4 35B model, and the Qwen4 35B catalog entry now has its real download files and sizes from a repo that exists, so setup shows accurate sizes.
+- Linux and Windows machines with no dedicated GPU can now load models that fit in system RAM instead of refusing every request with a memory error.
+- The llama.cpp download is now checked against a pinned checksum, or the one GitHub publishes when it can be read, and a mismatch fails the install; setup no longer installs Node.js when its checksum can't be fetched.
+- Express setup on Linux NVIDIA no longer downloads and runs the unpinned Strata and Basalt engines unless you pick one, and refuses them when the release has no checksum.
+- A Linux CUDA llama.cpp build that can't find an NVIDIA GPU, such as with an outdated driver, now reports a clear error and removes that engine instead of quietly running the model on the processor.
+- Re-running setup on Linux now restarts Shiel's services so the new model and settings take effect.
+- Setup now says when Ollama or your own model server is not running or rejects the key, instead of blaming the internet connection.
+- Setup now checks the model API port (8081) as well, and names the port and service when another program holds a port.
+- Setup no longer installs a different quantization than the one shown when a Hugging Face repo lacks the requested one.
+- Setup now shows clear next steps when Tailscale Serve is not enabled or needs operator permission, instead of hanging or a generic retry message.
+- Express setup on Linux NVIDIA and AMD computers no longer picks a model whose engine benchmark packs need more disk space than is free.
+- API keys no longer end up in the setup draft, the setup draft and webui.json are readable only by their owner, and the draft is deleted after a successful install.
+- The setup finish page now shows an SSH tunnel command, instead of a dead localhost link, when setup is opened from another computer.
+- Setting up Cloudflare Access now requires an admin email, so the install never ends with no admin.
+- Tailscale setup now points to the local admin sign-up page and explains where the setup token lives.
+- The sign-in window now appears right after local setup finishes with built-in sign-in, instead of a "still starting" message.
+- Setup now checks free disk space on the drive that holds Shiel's models, not the home folder, before it starts.
+- An Apple Silicon Mac that runs setup under Rosetta is now detected, so it gets the Metal build instead of the CPU-only one.
+- Windows AMD graphics cards whose memory Windows reports capped now show '4+ GB' instead of '4 GB'.
+- arm64 Linux machines with an AMD graphics card now get the CPU build instead of the x64-only Vulkan and ROCm builds.
+- install.sh now installs the newest published release (a pre-release while only betas exist) instead of the tip of main, so a fresh install matches what `shiel update` follows; it falls back to main with a message when GitHub's release list can't be read.
+- Running setup again now updates the API proxy's upstream and model names, keeping any settings you edited.
+- The Linux systemd user services are now installed under XDG_CONFIG_HOME when it is set, so they are found and restarted.
+- Re-running setup with autostart off now stops the services it started last time instead of starting a second copy.
+- A double-submitted install in the setup wizard no longer starts two installs at once.
+- The installer now adds the shiel command to PATH on a fresh Mac (creating ~/.zshrc when missing) and for bash and fish, and tells you how to use it right away.
+- Install Shiel.command now installs to the default Shiel folder instead of in place when it is run from Downloads, Desktop, a mounted disk or a temp folder, so deleting the download no longer removes the install.
+- install.sh now installs into the default Shiel folder, not a Downloads, Desktop or Documents folder, when run from an unpacked ZIP on macOS.
+- The Windows installer's Python fallback now skips the Microsoft Store stub and Python older than 3.11, and fails clearly if creating the environment fails.
+- The Windows `shiel` command no longer fails when the user profile path contains non-ASCII characters.
+- The Windows installer and README now say that Windows is not supported yet.
+
+### Model server and API
+- A model server that crashes now restarts automatically, instead of returning errors until it is unloaded by hand.
+- The API proxy now refuses requests instead of skipping the key check when its key file is empty or unreadable, and refuses to start on an empty key file.
+- The API proxy no longer sends the master key, cookies or Cloudflare headers to external model servers such as Ollama or LM Studio.
+- Large unauthenticated API requests are now rejected before they are read, and API clients that stall while sending a request body time out.
+- The API proxy no longer starts a second copy of the model on a fresh install that has no models.json.
+- A lost image-generation lease no longer blocks chat: leases that stop sending heartbeats now expire and free the GPU.
+- A typo in models.json now keeps the last good model list, a model entry with a bad value is skipped instead of failing every request, and Admin's Loaded models panel shows the problem.
+- A runtime control request with a non-numeric timeout now gets a 400 instead of a dropped connection.
+- Model engines now stop when the API proxy receives SIGTERM, so they are not left running outside launchd or systemd.
+- A model's turn lease is now released when the client cancels just as the model finishes loading, so the model can still unload.
+- Model servers that Shiel starts itself now require the API key, unless models.json sets api_key_file or turns it off with "none". Anything else that calls a spawned model server's port directly now needs the key.
+- GGUF model files whose header claims an absurd layer count or deeply nested arrays are now ignored, instead of stalling or running out of memory.
+- An engine log over 20 MB is now moved aside to a `.1` file when the engine starts, so a long-running install no longer fills its disk with llama-server logs.
+- The context guard now keeps working when a tool advertises an absurdly deeply nested schema, instead of dropping to token-neutralizing only.
+
+### Code mode
+- Auto mode now asks before shell commands that write into .git, agent settings folders or MCP config files.
+- Auto mode now asks before env, xargs, find -exec, awk, curl, wget and git -c style commands that could run code or reach outside the project.
+- Connectors in Claude Code sessions now update or disappear as soon as they change in Connectors, and expired OAuth tokens are refreshed before launch without ever dropping a stored login.
+- Revert and Commit in Code mode no longer touch other files when a file name contains glob characters such as [id] or *.
+- Code mode no longer runs programs that an agent plants in a project's git config or `.gitattributes` (filters, hooks, fsmonitor, merge and diff helpers): every Shiel git call now uses neutral settings, ignores system git config and, on git 2.40 or newer, ignores `.gitattributes`. A repo whose own config defines such programs, including git-lfs filters or includes, now shows no git status until that config moves to the global git config, and a repo that relies on git-lfs filters shows raw files and commits large files instead of LFS pointers.
+- Code sessions no longer read an AGENTS.md that is a symlink to a file outside the project.
+- Cloning private GitHub repos with the host's gh sign-in is now limited to admins; other accounts connect their own GitHub or clone public repos.
+- Code mode sessions no longer fail to start when an account has an enabled stdio connector.
+- A rewound Claude Code session no longer forgets later turns after Shiel restarts.
+- Rewinding a Claude Code session to its first message now starts Claude's conversation over instead of resuming the removed turns.
+- The server's API keys, tokens and other environment variables no longer reach commands run by the native Code agent.
+- A native Code session no longer stops working after Stop is pressed during several parallel tool calls.
+- A new code_project_roots setting limits non-admin Code users to adding project folders inside folders an admin allows.
+- A Code project list save no longer sometimes drops a repo that finished cloning at the same moment.
+- Code mode agents of accounts without API access now get a key that works only from the host, not a reusable external API key.
+- Only admins can turn the Code sandbox off for a session, unless code_sandbox.allow_user_disable is set.
+- The Code daemon no longer starts without its sandbox when the sandbox helper fails, and the helper now runs with Shiel's own Python.
+- A coding agent's process now counts against the session limits even when the previous process exits just after a restart or crash recovery.
+- Deleting a Code session now also deletes its own Claude Code or agent transcript files.
+- A Code session deleted while a reply was running no longer comes back on disk.
+- Native Code sessions can now reach private-network and stdio MCP connectors for users who have that permission, as Chat mode does.
+- Cargo, Deno, Composer and RubyGems registry credential files are now hidden from Code mode's sandbox.
+- The Code status poll and adding a repo no longer stall on repeated git checks for many projects.
+- The Code project-add error no longer reveals the paths of other accounts' private projects.
+- A repeated Claude Code reminder now stays in full when the earlier copy was folded into a Shiel summary, instead of being replaced with 'Same note as earlier'.
+
+### Connectors
+- A misbehaving connector server can no longer exhaust memory or hang a tool call: its streamed replies are capped in size and total time.
+- Connector tool calls no longer run twice after a timeout or dropped connection.
+- A connector's saved sign-in now survives the sign-in server being briefly unreachable or two refreshes overlapping.
+- A connector's tools now stay available when one action is refused with a 403.
+- Shiel now asks before running unlabelled connector tools whose names mix a read verb with a change, such as get_or_create_user or find_and_replace.
+- Adding a connector no longer hangs forever when its server accepts the connection but never replies.
+- Saved local-command connectors no longer run or reach Code agents after an account loses permission to run them.
+
+### Chat, files and storage
+- After a server restart, a reply that was streaming now shows as interrupted instead of reconnecting forever.
+- Deleting a chat or all chats now also erases its saved reply transcripts instead of keeping them for 7 days.
+- A failed save, for example when the disk is full, now returns a readable server error instead of dropping the connection.
+- Starting a second copy of Shiel now fails with a clear message instead of marking the running copy's replies as interrupted.
+- Idle or stalled connections are now dropped after 60 seconds so slow clients can't tie up the server.
+- Deleting a chat or all chats now also deletes its uploaded files from disk, unless another chat or profile still uses them.
+- Each account's uploads are now limited to 2 GB (upload_quota_mb) and uploads are refused when the disk is nearly full, with a clear error; the create_file tool reports a full store instead of ending the reply.
+- The Archive page and exporting many large chats now use far less memory.
+- A slow or offline Obsidian vault folder no longer stalls other accounts' memory lists and edits.
+- A chat deleted on one device no longer comes back when another device still has it open and saves it.
+- The one-time upgrade that records archived chats is now safe to interrupt, so archived chats no longer show as active after a crash mid-upgrade.
+- Search indexing now keeps going past a chat that can't be read.
+- Word uploads that expand to an unreasonable size are now rejected instead of exhausting server memory.
+- GBK and Latin-1 text uploads are now read correctly instead of garbled, and Shiel notes when a file was not UTF-8.
+- Chunked request bodies now get a clear 411 instead of a misleading 'too large' error.
+- The number of replies one account can write at once is now limited, and replies waiting on a tool approval no longer use up slots for everyone else.
+- The server now starts even when a saved reply file in jobs/ is damaged.
+- "Remind me in N minutes" is no longer refused as already passed during the repeated hour when clocks go back.
+- Routine runs can now be streamed and stopped under Cloudflare Access when the account email has capital letters.
+- Push notifications are now sent in parallel with a shorter timeout, so one unresponsive device no longer delays the rest.
+- The push notification key is now kept when vapid.json can't be read, and subscriptions the push service rejects with 401 or 403 are dropped so devices resubscribe.
+- Screen readers no longer re-read a reply as it streams; they now hear one announcement when it finishes.
+- Right-to-left messages and typing (Arabic, Hebrew, Persian) now show with the correct direction and alignment.
+- A failed settings save is now retried automatically when the cause is a network or server error, and pending settings are sent when the page is closed or hidden, so changes made on a flaky connection are no longer lost.
+- Title-less confirm and step-up dialogs are now named for screen readers by their message, which is tied to the dialog as its description.
+- The offline page and its stylesheet now refresh after an update, instead of keeping the copy from the first install.
+- The dashboard no longer shows more free disk space than total on network volumes.
+- The trace recorder's folder and files are now owner-only, since traces hold full prompts and replies.
+
+### Importing
+- An import no longer gets stuck reading a damaged or booby-trapped database, and database views are ignored when looking for chats.
+- Importing a large Hermes export with many pictures now keeps memory use down by storing them on disk instead of in memory.
+- Tar archives that unpack to far more than they hold are now refused, even when the oversized part would be skipped.
+- Attached files over 25 MB, or unreadable, are now reported as left out instead of being dropped silently.
+- "Import again" after a restart or stop during reading or previewing no longer writes the import with no complete preview. It now reads the file again and shows the preview first.
+- Open WebUI exports with a single chat over 64 MB are now rejected instead of buffering up to 1 GB while reading them.
+- An import upload that fails because the disk is full now shows a clear message, instead of an admin-only error or a bare 500.
+- An import that hits the storage limit now skips the attached files it cannot store and says so in its report, instead of failing the whole import.
+- Finished import scratch data is now cleared after 24 hours while the server runs, and an upload is refused when the server lacks disk space for it.
+- An admin importing several people's data is now warned when a mapped email matches no Shiel account.
+
+### Shiel Desktop
+- Offline chat edits are now kept when the desktop app reconnects, even after several saves to the same chat.
+- Every offline settings change is now kept when the desktop app reconnects, not only the last one.
+- Shiel Desktop now shows the signed-out or lost-reply message when the server rejects a live reply stream, instead of reconnecting forever.
+- Shiel Desktop no longer sends the old server's sign-in cookie to a new server address when the new one is unreachable.
+- The desktop sign-in window now keeps watching for the login for as long as it stays open, so slow one-time codes are no longer lost.
+- Large uploads and downloads in Shiel Desktop now finish on slow links instead of failing as offline or returning an empty file.
+- Code sessions and gallery images are now removed from the desktop offline mirror once they are deleted on the server.
+- The Code terminal in Shiel Desktop now opens as a login shell with a UTF-8 locale, so Homebrew tools are on PATH and non-ASCII text works when the app is launched from Finder or the Dock.
+- Shiel Desktop terminals now close when the page reloads, and abandoned ones are reaped, so reloads no longer fill the four-terminal limit.
+- Shiel Desktop now connects to hosts such as localhost.example.com over https, and accepts [::1]:8090 as a local server.
+- Offline search no longer crashes the desktop database after a result containing a Turkish dotted capital I.
+- Large cached attachments no longer block the desktop chat list and search while they load.
+- Shiel Desktop now uses neutral sign-in wording instead of mentioning Cloudflare Access for every server.
+- Files and images shown in Shiel Desktop, including offline copies, now keep the server's sandbox and no-sniff headers.
+- Beta installs of Shiel Desktop can now see updates, because the update manifest is published to a fixed release tag.
+
+### Command line and updates
+- A malformed webui.json now produces a clear error naming the file and line, instead of a raw traceback.
+- `shiel uninstall --keep-config` now keeps your chats, uploads and accounts in the app's data folder, and the confirmation names that folder when it will be deleted.
+- `shiel stop`, `restart`, `update` and `uninstall` no longer kill an unrelated program that reused a process id left over from before a reboot.
+- `shiel start` now reports an error and where to find the logs when the background service did not start, instead of saying it started.
+- Shiel now keeps running on Windows after `shiel start` when you close the console window.
+- `shiel update` now checks the installer against the release's SHA256SUMS.txt before running it.
+
+### Images
+- Each account is now limited to 12 queued images so one person can't fill the shared image queue.
+- The ComfyUI-Shared folders are no longer created at startup, so Chat-only or read-only installs no longer touch them or fail to start.
+- Cancel now stops a Draw Things or MLX image that was cancelled just as it started.
+- Two simultaneous requests for the same LoRA no longer download it twice into one file.
+
+### Third-party licenses
+- License texts for the bundled Mermaid and Highlight.js libraries are now included, along with a THIRD_PARTY_NOTICES.md listing every vendored package.
+
 ## [0.1.0-beta.3] - 2026-12-09
 
 ### Character interactions in images
@@ -199,7 +380,7 @@ pre-releases.
 - One huge tool output keeps its beginning and end. When a session grows past what the model handles well, old tool output is cleared in one batch, and later the middle of the session is summarized while the reply waits; if it still can't fit, the agent is told to compact. Each change happens once, so replies stay fast afterwards.
 - A short status line after each tool round shows the agent its turn, how much context it is using and how long it has been working.
 - A **freehand** profile, after Microsoft's FreeHand study, leaves planning and memory to the model: no task reminders or loop notes, and in Code mode the agent can trim its own context by editing a `context.json` file. The default **guided** profile keeps the reminders, which the study found help smaller models; pick a profile per model in `api-proxy.json`.
-- Admins can tune or turn it off with `"context_guard"` in `api-proxy.json`; see docs/reference.md.
+- Admins can tune or turn it off with `"context_guard"` in `api-proxy.json`; `"enabled": false` turns it off and `"profile"` picks guided or freehand.
 
 ### Drafts stay with their chat
 - A half-written message, attachments included, now stays with the chat you typed it in and comes back when you open that chat again, after a reload or closing the app too. Switching chats no longer carries the text into the next one. Chats with a draft show a **Draft** label in the sidebar. Drafts are kept on this device for 30 days after you last edit them, and signing out clears them.

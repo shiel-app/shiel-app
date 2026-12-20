@@ -425,7 +425,12 @@ def parse_windows_wmi_gpus(text):
             continue
         low = name.lower()
         vendor = "nvidia" if "nvidia" in low else "amd" if ("amd" in low or "radeon" in low) else "intel" if "intel" in low else "other"
-        gpus.append({"vendor": vendor, "name": name, "vram_gb": round(ram / (1024 ** 3), 1)})
+        gpu = {"vendor": vendor, "name": name, "vram_gb": round(ram / (1024 ** 3), 1)}
+        if 0xFFF00000 <= ram <= 0xFFFFFFFF:
+            # AdapterRAM is a 32-bit field: it saturates at 4 GB, so the real size is unknown
+            gpu["vram_gb"] = 4.0
+            gpu["vram_capped"] = True
+        gpus.append(gpu)
     return gpus
 
 
@@ -443,7 +448,14 @@ def _lan_ip():
 
 
 def _disk_free(path=None):
+    """(free GB, label) of the volume holding `path` (default: the home folder). A path that does not
+    exist yet is measured at its nearest existing parent."""
     target = path or os.path.expanduser("~")
+    while target and not os.path.exists(target):
+        parent = os.path.dirname(target)
+        if parent == target:
+            break
+        target = parent
     if not os.path.exists(target):
         target = os.path.sep
     try:
@@ -469,6 +481,12 @@ def _disk_free(path=None):
     return free_gb, label
 
 
+def _mac_is_apple_silicon():
+    """True when the Mac has an Apple Silicon CPU even though this process reports x86_64 (Rosetta)."""
+    rc, out, _ = _run(["sysctl", "-n", "hw.optional.arm64"], timeout=2)
+    return rc == 0 and out.strip() == "1"
+
+
 def _os_kind_arch():
     """(os_kind, arch) from the interpreter alone: no subprocesses, safe to call first."""
     arch = platform.machine().lower()
@@ -478,6 +496,8 @@ def _os_kind_arch():
         arch_norm = "arm64"
     else:
         arch_norm = arch
+    if sys.platform == "darwin" and arch_norm == "x64" and _mac_is_apple_silicon():
+        arch_norm = "arm64"   # an x86_64 interpreter under Rosetta on an M-series Mac
     os_kind = "mac" if sys.platform == "darwin" else ("windows" if sys.platform == "win32" else "linux")
     return os_kind, arch_norm
 
@@ -725,7 +745,8 @@ def _probe_gpu(sysinfo):
 
     # 3. Linux AMD (sysfs + KFD + ROCm/Vulkan). Works on a stock Ubuntu with no ROCm installed: the
     #    card, its memory and its gfx target all come from sysfs.
-    if os_kind == "linux":
+    #    The Vulkan/ROCm llama.cpp builds are x64-only; arm64 falls through to the CPU build.
+    if os_kind == "linux" and arch == "x64":
         amd = read_amd_sysfs()
         amd_vram_gb = amd["vram_gb"]
         amd_gtt_gb = amd["gtt_gb"]
@@ -841,7 +862,7 @@ def _probe_gpu(sysinfo):
                 sys_ram = round(min(6.0, max(3.0, ram_gb * 0.12)), 1)
                 return {
                     "accel": "cpu",
-                    "gpu_desc": f"{best['name']}, {int(round(best['vram_gb']))} GB (Vulkan)",
+                    "gpu_desc": f"{best['name']}, {int(round(best['vram_gb']))}{'+' if best.get('vram_capped') else ''} GB (Vulkan)",
                     "gpus": wgpus,
                     "pools": [
                         {"id": "vram", "label": "GPU memory", "gb": best["vram_gb"], "sys": 0.8},
@@ -1694,11 +1715,12 @@ class _LazySysinfo:
         return self._future.result()[key]
 
 
-def probe_machine(catalog=None, _sequential=False):
-    """Probe the computer; never raises. An unexpected failure returns `_fallback_probe`, so the
+def probe_machine(catalog=None, _sequential=False, disk_path=None):
+    """Probe the computer; never raises. `disk_path` is the folder the downloads go to: its volume's
+    free space is reported as `disk` (default: the home folder). An unexpected failure returns `_fallback_probe`, so the
     setup page still loads and Express picks a small model."""
     try:
-        return _probe_machine(catalog, _sequential)
+        return _probe_machine(catalog, _sequential, disk_path)
     except Exception as e:
         return _fallback_probe(catalog, e)
 
@@ -1741,7 +1763,7 @@ def _fallback_probe(catalog=None, err=None):
     return probe
 
 
-def _probe_machine(catalog=None, _sequential=False):
+def _probe_machine(catalog=None, _sequential=False, disk_path=None):
     """Run a complete probe of the local computer and return a JSON-serializable dict.
 
     Independent probes run concurrently; `_sequential=True` runs the same steps one at a time in
@@ -1759,7 +1781,7 @@ def _probe_machine(catalog=None, _sequential=False):
         f_gguf = pool.submit(scan_local_gguf)
         f_engines = pool.submit(scan_found_engines, cat)
         f_omlx = pool.submit(scan_omlx, cat, os_kind, arch)
-        disk_gb, disk_label = _disk_free()
+        disk_gb, disk_label = _disk_free(disk_path)
         lan_ip = _lan_ip()
         sysinfo = f_sys.result()
         gpu = f_gpu.result()

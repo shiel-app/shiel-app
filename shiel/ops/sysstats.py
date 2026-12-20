@@ -445,7 +445,8 @@ def disks(paths=None):
         if not total or key in seen:
             continue
         seen.add(key)
-        free = st.f_bavail * st.f_frsize
+        # network volumes can report more available blocks than total blocks
+        free = min(st.f_bavail * st.f_frsize, total)
         out.append({"mount": mp, "label": label, "total": total, "free": free,
                     "used": max(0, total - free), "holds": list(roles_by_dev.get(dev, []))})
         devs.append((dev, os.path.realpath(mp)))

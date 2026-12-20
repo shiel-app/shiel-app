@@ -23,6 +23,9 @@ const DESKTOP_JS: &str = concat!(include_str!("../../ui/desktop.js"), "\n;\n", i
 const PREFERRED_PORT: u16 = 18490;
 const COOKIE_NAME: &str = "shiel_desktop";
 
+/// Same sandbox the server puts on /api/files and /api/img, so a cached file or image opened as a
+/// page cannot run script in the gateway origin.
+const OFFLINE_BLOB_CSP: &str = "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; plugin-types application/pdf";
 const CSP_HEADER: &str = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; \
     style-src 'self' 'unsafe-inline'; font-src 'self' data:; script-src 'self'; \
     connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; \
@@ -284,7 +287,7 @@ async fn desktop_connect(
             if let Ok(mut rt) = state.runtime.write() {
                 rt.connected = false;
                 rt.auth_required = true;
-                rt.last_error = Some("Cloudflare Access sign-in required.".into());
+                rt.last_error = Some("Sign-in required.".into());
             }
             let opened = crate::open_auth_window(state.clone(), &normalized).is_ok();
             Json(json!({
@@ -297,6 +300,11 @@ async fn desktop_connect(
         }
         ProbeOutcome::Offline(err) => {
             let _ = state.update_config(|c| {
+                if c.server_url != normalized {
+                    // New origin: the old account and session cookie are not valid for it.
+                    c.account_email = None;
+                    c.cookie_header = None;
+                }
                 c.server_url = normalized.clone();
             });
             if let Ok(mut rt) = state.runtime.write() {
@@ -638,7 +646,8 @@ async fn desktop_setup_complete(
     // The local server may still be starting: retry for up to ~30 s before connecting anyway.
     let mut outcome = sync::probe_server(&state.http, &normalized, None).await;
     for _ in 0..14 {
-        if matches!(outcome, ProbeOutcome::Online { .. }) {
+        // AuthRequired means the server is up and only needs a sign-in: no point waiting.
+        if matches!(outcome, ProbeOutcome::Online { .. } | ProbeOutcome::AuthRequired) {
             break;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -666,8 +675,33 @@ async fn desktop_setup_complete(
             state.trigger_sync();
             Json(json!({"ok": true, "connected": true, "server_url": normalized})).into_response()
         }
+        ProbeOutcome::AuthRequired => {
+            let _ = state.update_config(|c| {
+                c.server_url = normalized.clone();
+                c.cookie_header = None;
+            });
+            if let Ok(mut rt) = state.runtime.write() {
+                rt.connected = false;
+                rt.auth_required = true;
+                rt.last_error = Some("Sign-in required.".into());
+            }
+            let opened = crate::open_auth_window(state.clone(), &normalized).is_ok();
+            state.trigger_sync();
+            Json(json!({
+                "ok": true,
+                "connected": false,
+                "requires_auth": true,
+                "auth_window_opened": opened,
+                "server_url": normalized,
+            }))
+            .into_response()
+        }
         _ => {
             let _ = state.update_config(|c| {
+                if c.server_url != normalized {
+                    c.account_email = None;
+                    c.cookie_header = None;
+                }
                 c.server_url = normalized.clone();
             });
             if let Ok(mut rt) = state.runtime.write() {
@@ -913,8 +947,14 @@ async fn handle_api(State(state): State<Arc<AppState>>, req: Request) -> Respons
         Ok(m) => m,
         Err(_) => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
     };
-    let mut builder = state
-        .http
+    // Large transfers (blob downloads, uploads) have no total deadline: the 30 s client would cut
+    // a slow 40 MB upload or download mid-body and report the whole app offline.
+    let client = if is_blob_path(&method, &path) || body_bytes.len() > 1024 * 1024 || req_headers.contains_key("x-file-name") {
+        &state.http_stream
+    } else {
+        &state.http
+    };
+    let mut builder = client
         .request(reqwest_method, &upstream_url)
         .header("Sec-Fetch-Site", "same-origin");
     if let Some(c) = cfg.cookie_header.as_deref().filter(|s| !s.is_empty()) {
@@ -953,7 +993,7 @@ async fn handle_api(State(state): State<Arc<AppState>>, req: Request) -> Respons
                 }
                 return (
                     StatusCode::UNAUTHORIZED,
-                    Json(json!({"error": "Your Cloudflare Access session expired. Click Sign in in the top bar to reconnect."})),
+                    Json(json!({"error": "Your session expired. Click Sign in in the top bar to reconnect."})),
                 )
                     .into_response();
             }
@@ -969,7 +1009,17 @@ async fn handle_api(State(state): State<Arc<AppState>>, req: Request) -> Respons
                 state.trigger_sync();
             }
 
-            let resp_bytes = resp.bytes().await.unwrap_or_default();
+            let resp_bytes = match resp.bytes().await {
+                Ok(b) => b,
+                // Never hand the page a truncated body as a 200.
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"error": format!("The server's response was cut off: {e}")})),
+                    )
+                        .into_response();
+                }
+            };
 
             // Write-through into local SQLite / Blob mirror
             if status.is_success() {
@@ -982,7 +1032,12 @@ async fn handle_api(State(state): State<Arc<AppState>>, req: Request) -> Respons
                 let name = k.as_str().to_ascii_lowercase();
                 if matches!(
                     name.as_str(),
-                    "content-type" | "cache-control" | "content-disposition" | "etag"
+                    "content-type"
+                        | "cache-control"
+                        | "content-disposition"
+                        | "etag"
+                        | "content-security-policy"
+                        | "x-content-type-options"
                 ) {
                     if let (Ok(hn), Ok(hv)) = (
                         HeaderName::from_bytes(name.as_bytes()),
@@ -996,6 +1051,14 @@ async fn handle_api(State(state): State<Arc<AppState>>, req: Request) -> Respons
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => {
+            // A slow reply is not an offline server: only connection failures flip the app offline.
+            if !e.is_connect() && (e.is_timeout() || e.is_body() || e.is_request()) {
+                return (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    Json(json!({"error": format!("The server did not finish in time: {e}")})),
+                )
+                    .into_response();
+            }
             if let Ok(mut rt) = state.runtime.write() {
                 rt.connected = false;
                 rt.last_error = Some(e.to_string());
@@ -1166,6 +1229,27 @@ async fn handle_sse(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
+            if is_job_stream && !(status.is_success() && ctype.contains("text/event-stream")) {
+                // Upstream answered with something other than a stream. Report it honestly so the
+                // page can show "signed out" or "reply lost" instead of retrying forever; only a
+                // connect error or a 5xx falls through to the offline reply below.
+                if is_auth_redirect_or_block(status, &ctype) {
+                    if let Ok(mut rt) = state.runtime.write() {
+                        rt.connected = false;
+                        rt.auth_required = true;
+                        rt.last_error = Some("Session expired — sign in to reconnect.".into());
+                    }
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"error": "Your session expired. Click Sign in in the top bar to reconnect."})),
+                    )
+                        .into_response();
+                }
+                if status.is_client_error() {
+                    let code = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::NOT_FOUND);
+                    return (code, Json(json!({"error": "The server has no stream for this reply."}))).into_response();
+                }
+            }
             if status.is_success() && ctype.contains("text/event-stream") {
                 let st_clone = state.clone();
                 let mut byte_stream = resp.bytes_stream();
@@ -1421,6 +1505,8 @@ fn offline_fallback(
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, mime)
                     .header(header::CACHE_CONTROL, "private, max-age=3600")
+                    .header("x-content-type-options", "nosniff")
+                    .header("content-security-policy", OFFLINE_BLOB_CSP)
                     .body(Body::from(bytes))
                     .unwrap();
             }
@@ -1488,6 +1574,30 @@ mod tests {
     use http_body_util::BodyExt;
     use tempfile::tempdir;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn offline_switch_to_new_server_drops_old_session_cookie() {
+        let data = tempdir().unwrap();
+        let assets = tempdir().unwrap();
+        let state = AppState::new(data.path().into(), assets.path().into()).unwrap();
+        state.update_config(|c| {
+            c.server_url = "http://127.0.0.1:9".into();
+            c.cookie_header = Some("session=x".into());
+            c.account_email = Some("a@b".into());
+        }).unwrap();
+        let cookie = format!("{COOKIE_NAME}={}", state.auth_token);
+        let app = build_router(state.clone());
+        let connect = |url: &str| Request::builder().method("POST").uri("/_desktop/connect")
+            .header(header::COOKIE, &cookie).header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"server_url": url}).to_string())).unwrap();
+        // Same URL, unreachable: the cookie survives a temporary outage.
+        let _ = app.clone().oneshot(connect("http://127.0.0.1:9")).await.unwrap();
+        assert_eq!(state.current_config().cookie_header.as_deref(), Some("session=x"));
+        // Different URL, unreachable: the old server's credentials are dropped.
+        let _ = app.oneshot(connect("http://127.0.0.1:19")).await.unwrap();
+        let cfg = state.current_config();
+        assert!(cfg.cookie_header.is_none() && cfg.account_email.is_none());
+    }
 
     #[tokio::test]
     async fn local_code_never_falls_back_and_rejects_cross_origin() {
@@ -1923,5 +2033,41 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let js = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
         assert!(js.contains("data-tauri-drag-region"));
+    }
+
+    async fn mock_upstream(status_line: &'static str) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { return };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let body = "{}";
+                    let r = format!("HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = s.write_all(r.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn job_stream_reports_upstream_404_and_401_not_offline() {
+        for (line, want, auth) in [("404 Not Found", StatusCode::NOT_FOUND, false), ("401 Unauthorized", StatusCode::UNAUTHORIZED, true)] {
+            let url = mock_upstream(line).await;
+            let data = tempdir().unwrap();
+            let assets = tempdir().unwrap();
+            let state = AppState::new(data.path().into(), assets.path().into()).unwrap();
+            state.update_config(|c| { c.server_url = url.clone(); }).unwrap();
+            let cookie = format!("{COOKIE_NAME}={}", state.auth_token);
+            let app = build_router(state.clone());
+            let req = Request::builder().uri("/api/jobs/abc/events").header(header::COOKIE, &cookie).body(Body::empty()).unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            assert_eq!(res.status(), want);
+            assert_eq!(state.current_runtime().auth_required, auth);
+        }
     }
 }

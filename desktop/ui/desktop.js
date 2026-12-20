@@ -386,7 +386,7 @@
       el("div", { class: "field" },
         el("label", { class: "field-label", text: "Server address" }),
         connInput,
-        el("span", { class: "field-hint", text: "Remote servers behind Cloudflare Access will open a sign-in window automatically." }),
+        el("span", { class: "field-hint", text: "Remote servers that need sign-in will open a sign-in window automatically." }),
       ),
       el("div", { class: "desk-presets" },
         el("button", { type: "button", class: "chip", text: "Local (127.0.0.1:8090)", onclick: () => { connInput.value = "http://127.0.0.1:8090"; connInput.focus(); } }),
@@ -548,7 +548,7 @@
       const r = await dapi("POST", "/_desktop/connect", { server_url: connInput.value });
       if (r.requires_auth) {
         closeDlg(connDlg);
-        window.appShell?.toast?.("Finish signing in with Cloudflare Access in the new window.");
+        window.appShell?.toast?.("Finish signing in in the new window.");
       } else {
         closeDlg(connDlg);
         window.appShell?.toast?.("Connected to Shiel. Syncing history…");

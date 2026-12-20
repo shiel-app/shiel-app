@@ -15,7 +15,7 @@ conversations stay on your machine; only the web searches, pages and connectors 
   <a href="https://shiel.app">shiel.app</a> ·
   <a href="https://docs.shiel.app">docs.shiel.app</a> ·
   <a href="https://github.com/shiel-app/shiel-app#quick-start">Quick start</a> ·
-  <a href="https://github.com/shiel-app/shiel-app/blob/main/docs/linux.md">Linux guide</a>
+  <a href="https://docs.shiel.app">Linux guide</a>
 </p>
 
 ## Why Shiel
@@ -54,7 +54,7 @@ No `sudo`, no Homebrew, no manual Python setup.
 curl -fsSL https://raw.githubusercontent.com/shiel-app/shiel-app/main/install.sh | bash
 ```
 
-On Windows, use PowerShell:
+On Windows (not supported yet, experimental), use PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/shiel-app/shiel-app/main/install.ps1 | iex
@@ -83,7 +83,7 @@ Or download **Shiel Desktop** and click *Set up this computer*.
 &nbsp;
 
 - **Try it and tell us what broke.** [Open an issue](https://github.com/shiel-app/shiel-app/issues).
-- **Send a pull request.** Read the [contributing notes](https://github.com/shiel-app/shiel-app#contributing) first.
+- **Send a pull request.** Read the [contributing notes](https://github.com/shiel-app/shiel-app/blob/main/CONTRIBUTING.md) first.
   The short version: stay dependency-light, follow the design system, add tests.
 - **Report a vulnerability** privately through
   [security advisories](https://github.com/shiel-app/shiel-app/security/advisories/new), not a public issue.

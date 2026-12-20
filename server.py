@@ -84,6 +84,7 @@ Events: {"r": reasoning delta} {"c": content delta} {"think_ms": n} {"tps": n}
 """
 import base64
 import hashlib
+import shutil
 import hmac
 import http.client
 import ipaddress
@@ -98,6 +99,7 @@ import socket
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -146,6 +148,7 @@ JOBS_DIR = os.path.abspath(os.path.expanduser(hostos.env("JOBS_DIR") or os.path.
 DATA_DIR = os.path.abspath(os.path.expanduser(hostos.env("DATA_DIR") or os.path.join(HERE, "data")))
 MAX_BODY = 40 * 1024 * 1024        # images arrive as data URLs
 MAX_RUNNING = 8                    # llama-server queues beyond its own slots
+MAX_RUNNING_PER_ACCOUNT = 4        # replies one account may write at once, so one person cannot fill MAX_RUNNING
 KEEP_MEMORY_S = 3600               # finished jobs stay in memory this long
 KEEP_DISK_S = 7 * 86400            # ...and on disk this long
 PING_S = 15                        # keep-alive under Cloudflare's 100 s idle limit
@@ -165,19 +168,20 @@ def load_config():
            "cf_team_domain": "", "cf_aud": "", "require_access": False,
            "api_public_url": "", "api_key_viewers": []}
     if os.path.exists(CONFIG_PATH):
-        with open(CONFIG_PATH) as f:
-            cfg.update(json.load(f))
+        try:
+            with open(CONFIG_PATH) as f:
+                doc = json.load(f)
+        except (OSError, ValueError) as e:   # JSONDecodeError names the line and column
+            sys.exit(f"Can't read {CONFIG_PATH}: {e}")
+        if not isinstance(doc, dict):
+            sys.exit(f"Can't read {CONFIG_PATH}: expected a JSON object, found {type(doc).__name__}")
+        cfg.update(doc)
     return cfg
 
 
 def _is_loopback(host):
     h = str(host or "").strip().strip("[]").lower()
-    if h == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(h).is_loopback
-    except ValueError:
-        return False
+    return h == "localhost" or access.peer_is_loopback(h)
 
 
 def images_installed():
@@ -188,15 +192,13 @@ def images_installed():
         return False
 
 
-_PROXY_HEADERS = ("Cf-Connecting-Ip", "Cf-Ray", "X-Forwarded-For", "X-Forwarded-Host", "Forwarded", "X-Real-Ip")
-
-
 def local_request_ok(headers, cfg):
     """Without any auth, accept only direct requests to a loopback name (or a host listed in
-    "allowed_hosts"); "allow_open_admin": true turns the check off."""
+    "allowed_hosts"); "allow_open_admin": true turns the check off. Proxy and tunnel headers
+    (access.PROXY_HEADERS, the one list) and "behind_proxy": true make a request remote."""
     if cfg.get("allow_open_admin") is True:
         return True
-    if any(headers.get(hd) for hd in _PROXY_HEADERS):
+    if cfg.get("behind_proxy") is True or not access.headers_are_local(headers):
         return False
     host = (headers.get("Host") or "").strip().lower()
     if not host:
@@ -463,6 +465,10 @@ def has_own_api_key(email):
 API_KEYS = api_keys.KeyFile()
 os.makedirs(JOBS_DIR, mode=0o700, exist_ok=True)
 STORE = store.Store(DATA_DIR, vault_root=os.path.join(HOME, "Shiel Vaults"))
+try:     # "upload_quota_mb": uploads one account may keep (default 2048; 0 = no limit)
+    STORE.file_quota = max(0, int(float(CFG.get("upload_quota_mb", store.FILE_QUOTA_BYTES // 1048576)) * 1048576))
+except (TypeError, ValueError):
+    pass
 TELE = telemetry.get(hostos.env("TELEMETRY_DB") or os.path.join(DATA_DIR, "telemetry.db"))
 NOTIFY = notify.Notifier(DATA_DIR)
 CONN = None   # connectors.Connectors, made once the helpers it uses exist (below)
@@ -536,13 +542,17 @@ class AccessVerifier:
         self.aud = aud.strip()
         self.keys = {}
         self.fetched = 0.0
+        self.retry_at = 0.0   # after a failed fetch, no new fetch (normal or forced) before this time
         self.lock = threading.Lock()
 
     def _refresh(self, force=False):
         with self.lock:
-            if not force and self.keys and time.time() - self.fetched < 3600:
+            now = time.time()
+            if now < self.retry_at:
+                return  # the certs endpoint just failed: don't make every request wait on it again
+            if not force and self.keys and now - self.fetched < 3600:
                 return
-            if force and time.time() - self.fetched < 30:
+            if force and self.keys and now - self.fetched < 30:
                 return  # don't hammer the certs endpoint with unknown kids
             url = f"https://{self.team}/cdn-cgi/access/certs"
             try:
@@ -551,14 +561,14 @@ class AccessVerifier:
             except Exception as e:
                 # keep using the keys we have; try again in a minute rather than on every request
                 sys.stderr.write(f"Access certs fetch failed: {e}\n")
-                self.fetched = time.time() - 3600 + 60 if self.keys else time.time() - 3600 + 30
+                self.retry_at = time.time() + (60 if self.keys else 30)
                 return
             keys = {}
             for k in data.get("keys", []):
                 if k.get("kty") == "RSA":
                     keys[k["kid"]] = (int.from_bytes(_b64url(k["n"]), "big"),
                                       int.from_bytes(_b64url(k["e"]), "big"))
-            self.keys, self.fetched = keys, time.time()
+            self.keys, self.fetched, self.retry_at = keys, time.time(), 0.0
 
     def verify(self, token):
         """Return the claims dict if valid, else None."""
@@ -601,7 +611,28 @@ class AccessVerifier:
 
 CONN = connectors.Connectors(STORE, DATA_DIR, CFG, lambda email: telemetry.is_admin(email, CFG), site_icon, NOTIFY)
 
-IMPORTER = importer.Importer(STORE, CONN, DATA_DIR, lambda email: telemetry.is_admin(email, CFG), ingest=media.ingest)
+def _account_exists(email):
+    """Whether a sign-in account has this email (import mapping check). Without built-in accounts
+    (Cloudflare Access creates them on first sign-in) there is nothing to check, so every email passes."""
+    return True if AUTH is None else AUTH.store.get_user_by_email(email) is not None
+
+
+IMPORTER = importer.Importer(STORE, CONN, DATA_DIR, lambda email: telemetry.is_admin(email, CFG), ingest=media.ingest,
+                             account_exists=lambda email: _account_exists(email))
+
+def _purge_account_data(email):
+    """Erases a deleted account's chats, files, memories, proposals, routines, to-dos, settings and
+    install log (admin delete with purge_data). The Obsidian vault folder on disk is left alone."""
+    owner = store.owner_key(email)
+    with STORE.lock:
+        STORE.delete_all_chats(owner)
+        STORE.delete_routines_and_todos(owner)
+        for table in ("settings", "files", "memories", "proposals", "vaults", "code_installs"):
+            STORE.db.execute(f"DELETE FROM {table} WHERE owner=?", (owner,))
+    shutil.rmtree(os.path.join(STORE.files_dir, hashlib.sha256(owner.encode()).hexdigest()[:20]),
+                  ignore_errors=True)
+    purge_chat_jobs(owner)
+
 
 AUTH_MODE = auth.auth_mode(CFG)
 VERIFIER = None
@@ -612,7 +643,8 @@ if AUTH_MODE == "cloudflare":
     else:
         sys.exit("Cloudflare Access auth is enabled but cf_team_domain / cf_aud are missing in " + CONFIG_PATH)
 elif AUTH_MODE == "builtin":
-    AUTH = auth.AuthController(DATA_DIR, CFG, tele=TELE, app_store=STORE, on_disable=API_KEYS.revoke)
+    AUTH = auth.AuthController(DATA_DIR, CFG, tele=TELE, app_store=STORE, on_disable=API_KEYS.revoke,
+                               on_delete_data=_purge_account_data)
     telemetry.set_admin_check(AUTH.store.role_is_admin)
     codemode.set_allowed_check(AUTH.store.role_can_code)
     api_keys.set_allowed_check(AUTH.store.role_can_api)
@@ -2112,7 +2144,10 @@ class Job:
                         elif name == "todo":
                             text, ui = todo_tool(self, args)
                         elif name == "create_file":
-                            text, ui = generated_files.create(STORE, self.account, args)
+                            try:
+                                text, ui = generated_files.create(STORE, self.account, args)
+                            except store.StorageFull as e:
+                                text, ui = f"Error: {e}", {"ok": False, "error": str(e)}
                         elif name == "read_file":
                             text, ui = self._read_file(args)
                         elif name in obsidian.TOOL_NAMES:
@@ -2569,8 +2604,12 @@ class Job:
                 out.append(c)
         return content, reasoning, out, finish, stray
 
+    purged = False   # its chat was deleted: the file is gone for good and must not be written again
+
     def save(self):
         self.last_save = time.time()
+        if self.purged:
+            return
         path = os.path.join(JOBS_DIR, self.id + ".json")
         tmp = path + f".{threading.get_ident()}.tmp"
         try:
@@ -2593,8 +2632,10 @@ class Job:
                 d = json.load(f)
         except (OSError, ValueError):
             return None
+        if not isinstance(d, dict):
+            return None
         job = cls(job_id, d.get("owner"), d.get("chat_id"), d.get("msg_id"))
-        job.events = d.get("events", [])
+        job.events = d.get("events") if isinstance(d.get("events"), list) else []
         job.done, job.status = True, d.get("status", "done")
         job.created, job.finished = d.get("created", 0), d.get("finished", 0)
         return job
@@ -2605,21 +2646,41 @@ def recover_jobs():
     for name in os.listdir(JOBS_DIR):
         if not name.endswith(".json"):
             continue
-        job = Job.load(name[:-5])
-        if not job or job.status != "running":
-            continue
-        final = {"done": True, "status": "error",
-                 "error": "The server restarted while writing this reply. Retry to write it again."}
-        rev = job.store_result(final)
-        if rev:
-            final["rev"] = rev
-        job.events.append(final)
-        job.status, job.finished = "error", time.time()
-        job.save()
+        try:
+            job = Job.load(name[:-5])
+            if not job or job.status != "running":
+                continue
+            _interrupt_job(job)
+        except Exception as e:  # noqa: BLE001  (one unreadable file must not stop the server starting)
+            sys.stderr.write(f"recover_jobs: skipped {name}: {type(e).__name__}: {e}\n")
+
+
+def _interrupt_job(job):
+    final = {"done": True, "status": "error",
+             "error": "The server restarted while writing this reply. Retry to write it again."}
+    rev = job.store_result(final)
+    if rev:
+        final["rev"] = rev
+    job.events.append(final)
+    job.status, job.finished = "error", time.time()
+    job.save()
 
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
+
+
+def _job_slots_full(account, skip_chat=None):
+    """Caller holds JOBS_LOCK. A message when no reply slot is free for this account, else None.
+    A reply parked on a tool approval waits for a person, not the model, so it holds no slot.
+    A job in skip_chat is about to be cancelled by the new reply and does not count either."""
+    live = [j for j in JOBS.values() if not j.done and not j.approvals]
+    if len(live) >= MAX_RUNNING:
+        return f"{len(live)} replies are already being written. Wait for one to finish."
+    mine = sum(1 for j in live if j.account == account and not (skip_chat and j.chat_id == skip_chat))
+    if mine >= MAX_RUNNING_PER_ACCOUNT:
+        return f"You already have {mine} replies being written. Wait for one to finish."
+    return None
 
 
 def get_job(job_id):
@@ -2638,13 +2699,57 @@ def cancel_chat_jobs(owner, chat_id=None):
         j.cancel()
 
 
+def purge_chat_jobs(owner, chat_id=None):
+    """Erases the saved replies in jobs/ of a deleted chat (every chat of the account when chat_id is None).
+    owner is the storage key. Replies still running are marked so their last save doesn't bring the file back."""
+    def mine(job_owner, job_chat):
+        return store.owner_key(job_owner) == owner and (chat_id is None or job_chat == chat_id)
+    with JOBS_LOCK:
+        for jid, j in list(JOBS.items()):
+            if j.account == owner and (chat_id is None or j.chat_id == chat_id):
+                j.purged = True
+                if j.done:
+                    del JOBS[jid]
+    try:
+        names = os.listdir(JOBS_DIR)
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        p = os.path.join(JOBS_DIR, name)
+        try:
+            with open(p) as f:
+                d = json.load(f)
+            if isinstance(d, dict) and d.get("owner") is not None and mine(d["owner"], d.get("chat_id")):
+                os.remove(p)
+        except (OSError, ValueError, TypeError):
+            pass
+
+
 def janitor():
     while True:
         time.sleep(600)
-        now = time.time()
+        janitor_tick()
+
+
+def janitor_tick(now=None):
+    """One cleanup pass. Every step runs on its own, so one failure (a locked sqlite file, a missing
+    folder) is logged and the other steps and the thread carry on."""
+    now = time.time() if now is None else now
+
+    def step(name, fn):
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001
+            sys.stderr.write(f"janitor: {name}: {type(e).__name__}: {e}\n")
+
+    def sweep_memory():
         with JOBS_LOCK:
             for jid in [j for j, job in JOBS.items() if job.done and now - job.finished > KEEP_MEMORY_S]:
                 del JOBS[jid]
+
+    def sweep_disk():
         for name in os.listdir(JOBS_DIR):
             p = os.path.join(JOBS_DIR, name)
             try:
@@ -2652,19 +2757,22 @@ def janitor():
                     os.remove(p)
             except OSError:
                 pass
-        PROXY.prune()
-        TELE.prune()
-        if AUTH is not None:
-            AUTH.store.prune_expired()
-        try:
-            STORE.prune_todos(routines.TODO_KEEP_DONE_S)
-            for owner, doc in STORE.all_routines():   # once-reminders listed under Earlier, then gone
-                last = doc.get("last") or {}
-                if doc.get("kind") == "reminder" and not doc.get("enabled") and (doc.get("schedule") or {}).get("repeat") == "once" \
-                        and last.get("status") == "done" and now - (last.get("ran") or now) > routines.EARLIER_S:
-                    STORE.delete_routine(owner, doc["id"])
-        except Exception as e:  # noqa: BLE001
-            sys.stderr.write(f"janitor: routines: {type(e).__name__}: {e}\n")
+
+    step("jobs in memory", sweep_memory)
+    step("jobs on disk", sweep_disk)
+    step("media cache", PROXY.prune)
+    step("telemetry", TELE.prune)
+    if AUTH is not None:
+        step("sessions", AUTH.store.prune_expired)
+    try:
+        STORE.prune_todos(routines.TODO_KEEP_DONE_S)
+        for owner, doc in STORE.all_routines():   # once-reminders listed under Earlier, then gone
+            last = doc.get("last") or {}
+            if doc.get("kind") == "reminder" and not doc.get("enabled") and (doc.get("schedule") or {}).get("repeat") == "once" \
+                    and last.get("status") == "done" and now - (last.get("ran") or now) > routines.EARLIER_S:
+                STORE.delete_routine(owner, doc["id"])
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write(f"janitor: routines: {type(e).__name__}: {e}\n")
 
 
 # ---------------------------------------------------------------- routines, reminders and to-dos
@@ -2952,7 +3060,7 @@ def fire(owner, doc, now):
     if _people_replying() and late < routines.YIELD_S:
         return "waiting"   # a person's reply first, for a while
     with JOBS_LOCK:
-        running = sum(1 for j in JOBS.values() if not j.done)
+        running = sum(1 for j in JOBS.values() if not j.done and not j.approvals)
     if running >= MAX_RUNNING:
         return "waiting"
     job = start_routine_run(owner, doc, due, now, retry=bool(retry))
@@ -2973,13 +3081,31 @@ def fire(owner, doc, now):
     return "started"
 
 
+def _owner_active(owner):
+    """False for a routine owner whose built-in account was deleted or disabled. Other auth modes (no
+    accounts table) and the 'local' owner always count as active."""
+    if AUTH is None or owner == "local":
+        return True
+    try:
+        u = AUTH.store.get_user_by_email(owner)
+    except Exception as e:  # noqa: BLE001  (a lookup failure must not silence every routine)
+        sys.stderr.write(f"routines: account lookup: {type(e).__name__}: {e}\n")
+        return True
+    return u is not None and not u["disabled"]
+
+
 def scheduler_tick(now=None):
     """Fires everything due. The scheduler thread calls this every ROUTINE_TICK_S (and at once on startup,
     which catches up on runs missed while the server was stopped: each overdue routine runs once)."""
     now = time.time() if now is None else now
     out = []
+    active = {}   # owner -> bool, one account lookup per owner per tick
     with ROUTINE_LOCK:
         for owner, doc in STORE.due_routines(now):
+            if owner not in active:
+                active[owner] = _owner_active(owner)
+            if not active[owner]:
+                continue   # left as it is: turning the account back on resumes it
             try:
                 out.append((doc["id"], fire(owner, doc, now)))
             except Exception as e:  # noqa: BLE001  (one bad routine must not stop the others)
@@ -3206,8 +3332,26 @@ def _is_public_static(path):
     return path in PUBLIC_STATIC or path.startswith(("/vendor/inter-4.1/", "/vendor/uncut-sans/"))
 
 
+def stamp_service_worker(data, static_dir=None):
+    """Append a hash of the files static/sw.js caches (its quoted "/name.ext" paths) as a comment.
+
+    The browser reinstalls a service worker only when sw.js itself changes, so without this a release that
+    restyles shiel.css or offline.html would leave the offline page cached by the old install stale.
+    """
+    static_dir = static_dir or STATIC
+    h = hashlib.sha256()
+    for name in sorted(set(re.findall(r'"(/[\w.-]+\.(?:html|js|css|svg|png))"', data.decode("utf-8", "replace")))):
+        try:
+            with open(os.path.join(static_dir, name.lstrip("/")), "rb") as f:
+                h.update(name.encode() + b"\0" + f.read())
+        except OSError:
+            pass
+    return data + f"\n// offline-files: {h.hexdigest()[:16]}\n".encode()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "shiel"
+    timeout = 60   # per socket read/write: idle or trickling connections are dropped; SSE pings every PING_S
     sys_version = ""
 
     @property
@@ -3364,7 +3508,7 @@ class Handler(BaseHTTPRequestHandler):
             res = AUTH.gate(self, user, self._auth_session, klass)
         elif claims is not None:
             pol = access.policy(CFG)
-            code = access.check_cloudflare(pol, claims) if access.gate_applies(pol, access.request_is_local(self)) else None
+            code = access.check_cloudflare(pol, claims) if access.gate_applies(pol, access.request_is_local(self, CFG)) else None
             res = (403, access.payload(code, ["access"], "Sign in again through Cloudflare Access to use this from here.")) if code else None
         else:
             res = None
@@ -3391,7 +3535,15 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return self.rfile.read(length)
 
+    def _chunked(self):
+        """True for a body sent with Transfer-Encoding: chunked and no Content-Length (not supported)."""
+        return ("chunked" in (self.headers.get("Transfer-Encoding") or "").lower()
+                and not self.headers.get("Content-Length"))
+
     def _json_body(self, limit=MAX_BODY):
+        if self._chunked():
+            self._json(411, {"error": "Content-Length is required; chunked request bodies are not supported."})
+            return None
         raw = self._body(limit)
         if raw is None:
             self._json(413, {"error": "Request is empty or too large."})
@@ -3406,7 +3558,7 @@ class Handler(BaseHTTPRequestHandler):
         if not JOB_ID.match(job_id):
             return None
         job = get_job(job_id)
-        if job is None or job.owner != email:
+        if job is None or store.owner_key(job.owner) != store.owner_key(email):
             return None
         return job
 
@@ -3492,17 +3644,31 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/archive/chats":      # what the Archive page's cards show of each archived chat
             return self._json(200, {"chats": STORE.archive_digest(owner)})
         if path == "/api/export":
-            chats = [STORE.get_chat(owner, c["id"]) for c in STORE.list_chats(owner)]
+            chat_ids = [c["id"] for c in STORE.list_chats(owner)]
             settings = ensure_settings(owner)
             try:
                 mems = {p["id"]: STORE.list_memories(owner, p["id"]) for p in profiles.all_of(settings)}
             except obsidian.VaultError as e:
                 return self._json(503, {"error": str(e)})
-            body = json.dumps({"exported": datetime.now().astimezone().isoformat(), "account": owner,
-                               "settings": settings, "memories": mems, "chats": chats,
-                               "routines": [{k: v for k, v in d.items() if k != "email"} for d in STORE.list_routines(owner)],
-                               "todos": STORE.list_todos(owner, float("inf"))},
-                              ensure_ascii=False, indent=1).encode()
+            # Built piece by piece (same text as one json.dumps(indent=1)): only one parsed chat is alive at a time.
+            def dump(value, level=1):
+                return json.dumps(value, ensure_ascii=False, indent=1).replace("\n", "\n" + " " * level)
+            parts = ['{\n "exported": ' + dump(datetime.now().astimezone().isoformat()) +
+                     ',\n "account": ' + dump(owner) + ',\n "settings": ' + dump(settings) +
+                     ',\n "memories": ' + dump(mems) + ',\n "chats": [']
+            first = True
+            for cid in chat_ids:
+                chat = STORE.get_chat(owner, cid)
+                if chat is None:
+                    continue
+                parts.append(("" if first else ",") + "\n  " + dump(chat, 2))
+                first = False
+                del chat
+            parts.append(("]" if first else "\n ]") + ',\n "routines": ' + dump(
+                [{k: v for k, v in d.items() if k != "email"} for d in STORE.list_routines(owner)]) +
+                ',\n "todos": ' + dump(STORE.list_todos(owner, float("inf"))) + "\n}")
+            body = "".join(parts).encode()
+            del parts
             return self._send(200, body, "application/json", {
                 "Cache-Control": "no-store",
                 "Content-Disposition": f'attachment; filename="shiel-chats-{datetime.now():%Y-%m-%d}.json"'})
@@ -3683,6 +3849,8 @@ class Handler(BaseHTTPRequestHandler):
                 saved = STORE.put_chat(owner, protect_replies(owner, doc), req.get("rev"))
             except store.Conflict as c:
                 return self._json(409, {"error": "conflict", "chat": c.current})
+            except store.Gone:   # deleted on another device: not brought back by a stale save
+                return self._json(409, {"error": "gone"})
             except ValueError as e:
                 return self._json(400, {"error": str(e)})
             if store._archived_at(saved) and not (before and store._archived_at(before)):
@@ -3698,8 +3866,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self._same_origin():
             return self._json(403, {"error": "Cross-site request refused."})
         owner = store.owner_key(email)
-        path = urllib.parse.urlsplit(self.path).path
-        if AUTH is not None and AUTH.handle_authenticated(self, "DELETE", path, {}, self._auth_user, self._auth_session):
+        url = urllib.parse.urlsplit(self.path)
+        path = url.path
+        if AUTH is not None and AUTH.handle_authenticated(self, "DELETE", path, urllib.parse.parse_qs(url.query), self._auth_user, self._auth_session):
             return
         if self._routines_api("DELETE", path, urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query), owner):
             return
@@ -3715,12 +3884,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/chats":
             cancel_chat_jobs(owner)
+            purge_chat_jobs(owner)
             STORE.delete_all_chats(owner)
             NOTIFY.clear(owner, "chat:")
             return self._json(200, {"ok": True})
         m = re.match(r"^/api/chats/([\w-]+)$", path)
         if m:
             cancel_chat_jobs(owner, m.group(1))
+            purge_chat_jobs(owner, m.group(1))
             STORE.delete_chat(owner, m.group(1))
             NOTIFY.update(owner, f"chat:{m.group(1)}", None)
             return self._json(200, {"ok": True})
@@ -3752,7 +3923,7 @@ class Handler(BaseHTTPRequestHandler):
     def _browse_local(self):
         """True only for someone at this computer: a direct loopback connection, not through a proxy or tunnel."""
         peer = self.client_address[0] if getattr(self, "client_address", None) else ""
-        return _is_loopback(peer) and local_request_ok(self.headers, {})
+        return _is_loopback(peer) and local_request_ok(self.headers, CFG)
 
     def _browse(self, pick=False):
         """The OS file/folder chooser for the "Browse…" buttons. It opens on this computer, so it is
@@ -3804,7 +3975,7 @@ class Handler(BaseHTTPRequestHandler):
         paths = CFG.get("obsidian_vault_paths")
         host_path = paths.get(owner) if isinstance(paths, dict) else None
         local_path = (AUTH_MODE == "local" and not CFG.get("allow_open_admin") and _is_loopback(CFG.get("listen"))
-                      and local_request_ok(self.headers, {}))
+                      and local_request_ok(self.headers, CFG))
         if update:
             body = self._json_body(48 * 1024)
             if body is None:
@@ -4110,6 +4281,8 @@ class Handler(BaseHTTPRequestHandler):
             ctype = "application/manifest+json"
         with open(file, "rb") as f:
             data = f.read()
+        if file == os.path.join(STATIC, "sw.js"):
+            data = stamp_service_worker(data)
         if file.endswith((os.sep + "index.html", os.sep + "admin.html", os.sep + "login.html")):
             # Stamp each asset link with a hash of its contents, so browsers and
             # Cloudflare's edge fetch new code after every change.
@@ -4166,6 +4339,8 @@ class Handler(BaseHTTPRequestHandler):
                                       **SANDBOX_HEADERS})
 
     def _upload(self, owner):
+        if self._chunked():
+            return self._json(411, {"error": "Content-Length is required; chunked request bodies are not supported."})
         data = self._body(media.MAX_UPLOAD)
         if data is None:
             return self._json(413, {"error": f"Files can be up to {media.MAX_UPLOAD // 1048576} MB."})
@@ -4180,7 +4355,10 @@ class Handler(BaseHTTPRequestHandler):
                 meta = {**meta, "t": round(float(self.headers["X-Video-Frame"]), 2)}
             except ValueError:
                 pass
-        info = STORE.save_file(owner, os.path.basename(name)[:200], mime, kind, stored, meta, text)
+        try:
+            info = STORE.save_file(owner, os.path.basename(name)[:200], mime, kind, stored, meta, text)
+        except store.StorageFull as e:
+            return self._json(413, {"error": str(e)})
         if not self.headers.get("X-Video-Frame"):
             TELE.activity(owner, "file.upload", {"kind": kind, "mime": mime, "size": len(data)},
                           (getattr(self, "_tele", None) or (None, None))[1])
@@ -4249,6 +4427,7 @@ class Handler(BaseHTTPRequestHandler):
             "active_gpu_leases": [],
             "queued_turns": 0,
             "stats": {},
+            "warnings": list(reg.warnings),
         })
 
     def _model_action(self, email, action):
@@ -4324,7 +4503,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _internal_image_reclaim(self):
         client_ip = self.client_address[0] if getattr(self, "client_address", None) else ""
-        if not _is_loopback(client_ip) or any(self.headers.get(hd) for hd in _PROXY_HEADERS):
+        if not _is_loopback(client_ip) or not access.headers_are_local(self.headers):
             return self._json(403, {"error": "Loopback access only."})
         auth_hdr = (self.headers.get("Authorization") or "").strip()
         token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
@@ -4390,9 +4569,9 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, KeyError, ValueError):
                 body.pop("lora")
         with JOBS_LOCK:
-            running = sum(1 for j in JOBS.values() if not j.done)
-        if running >= MAX_RUNNING:
-            return self._json(429, {"error": f"{running} replies are already being written. Wait for one to finish."})
+            full = _job_slots_full(owner, chat["id"])
+        if full:
+            return self._json(429, {"error": full})
         settings = ensure_settings(owner)
         try:   # the page's zone and clock, for the schedule tool and routines that follow the account
             settings, _ = note_zone(owner, settings, req.get("tz"), req.get("clock"))
@@ -4454,6 +4633,8 @@ class Handler(BaseHTTPRequestHandler):
             STORE.put_chat(owner, chat, req.get("rev"))
         except store.Conflict as c:
             return self._json(409, {"error": "conflict", "chat": c.current})
+        except store.Gone:
+            return self._json(409, {"error": "gone"})
         except ValueError as e:
             return self._json(400, {"error": str(e)})
         # a chat writes one reply at a time: stop an earlier one still running (e.g. before a regenerate)
@@ -4462,6 +4643,12 @@ class Handler(BaseHTTPRequestHandler):
         for j in earlier:
             j.cancel()
         job = Job(secrets.token_urlsafe(12), email, chat["id"], msg_id)
+        with JOBS_LOCK:   # the early check is only a fast path: this one is atomic with registering the job
+            full = _job_slots_full(owner, chat["id"])
+            if not full:
+                JOBS[job.id] = job
+        if full:
+            return self._json(429, {"error": full})
         job.session = (getattr(self, "_tele", None) or (None, None))[1]
         job.check = focus is None and answer_check.wanted((resolved or {}).get("mode"), settings.get("defaults"))
         job.tz = account_tz(settings, req.get("tz"))
@@ -4472,10 +4659,13 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             m["jobId"], m["streaming"] = job.id, True
             return True
-        saved = STORE.update_chat(owner, chat["id"], mark)
+        try:
+            saved = STORE.update_chat(owner, chat["id"], mark)
+        except BaseException:   # the slot was taken above: give it back if the reply never starts
+            with JOBS_LOCK:
+                JOBS.pop(job.id, None)
+            raise
         title_for = chat if chat.get("autoTitle") and focus is None and sum(m.get("role") == "user" for m in msgs) == 1 else None
-        with JOBS_LOCK:
-            JOBS[job.id] = job
         job.save()
         threading.Thread(target=job.run, args=(body, web, messages, has_docs, title_for, user_texts, prof, compact), daemon=True,
                          name=f"job-{job.id}").start()
@@ -4495,6 +4685,13 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in self.SECURITY.items():
             self.send_header(k, v)
         self.end_headers()
+        if self.command == "HEAD":   # headers only: no stream, no held thread
+            self.close_connection = True
+            return
+        with job.cond:
+            if job.done and start > len(job.events):
+                # a restart kept fewer events than this client had seen: replay the final one so it can finish
+                start = max(0, len(job.events) - 1)
         i = start
         try:
             self.wfile.write(b": connected\n\n")
@@ -4545,6 +4742,29 @@ def image_activity(owner, jobs):
     NOTIFY.update(owner, key, "done" if done else "error", title="Image", url="/#image", body=body, push="done")
 
 
+def _guarded(fn):
+    """A route that raises (disk full, locked database...) answers a JSON 500 instead of dropping the connection."""
+    def run(self):
+        try:
+            return fn(self)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True   # the client went away or stalled: nothing to answer
+        except Exception as e:  # noqa: BLE001
+            sys.stderr.write(f"{self.command} {self.path}: {type(e).__name__}: {e}\n{traceback.format_exc()}")
+            self.close_connection = True
+            if getattr(self, "_status", None) is None:   # no response started yet
+                try:
+                    self._json(500, {"error": "Server error. Check disk space and the server log."})
+                except OSError:
+                    pass
+    run.__name__ = fn.__name__
+    return run
+
+
+for _m in ("do_GET", "do_POST", "do_PUT", "do_DELETE"):
+    setattr(Handler, _m, _guarded(getattr(Handler, _m)))
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -4563,6 +4783,10 @@ def main():
     err = check_listen_safety(CFG, AUTH_MODE)
     if err:
         sys.exit(err)
+    try:   # bind first: a second copy must fail here, before it rewrites the running copy's replies
+        srv = Server((CFG["listen"], int(CFG["port"])), Handler)
+    except OSError as e:
+        sys.exit(f"Cannot listen on {CFG['listen']}:{CFG['port']} ({e}). Is Shiel already running?")
     recover_jobs()
     tools.configure(CFG)
     _wire_imagegen_broker()
@@ -4577,7 +4801,12 @@ def main():
     threading.Thread(target=janitor, daemon=True, name="janitor").start()
     threading.Thread(target=scheduler, daemon=True, name="routines").start()
     # chats saved before search_chat existed: indexed in the background, a batch at a time
-    threading.Thread(target=STORE.backfill_index, daemon=True, name="chat-index").start()
+    def _backfill_index():
+        try:
+            STORE.backfill_index()
+        except Exception as e:  # noqa: BLE001
+            sys.stderr.write(f"chat-index: backfill stopped: {type(e).__name__}: {e}\n")
+    threading.Thread(target=_backfill_index, daemon=True, name="chat-index").start()
     try:   # accounts taken out of api_users lose their keys at the next start
         for gone in API_KEYS.prune(has_own_api_key):
             print(f"api key revoked: {gone} is no longer in api_users", flush=True)
@@ -4585,7 +4814,6 @@ def main():
         print(f"api keys: {e}", flush=True)
     # the admin System tab's history (CPU, GPU, memory, network, disk): a reading every 30 s, every 5 s while watched
     sysstats.get({"data": DATA_DIR, "images": imagegen.SHARED}).start()
-    srv = Server((CFG["listen"], int(CFG["port"])), Handler)
     # launchd/systemd stop the server with SIGTERM: exit normally, so Code mode's agent processes are stopped too
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     if AUTH is not None:

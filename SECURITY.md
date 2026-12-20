@@ -43,4 +43,4 @@ Test only on your own installation. Good-faith research on your own install is w
   `"code_sandbox": {"mode": "required"}` if you expose Shiel to the internet.
 - Put Shiel behind HTTPS (a Cloudflare Tunnel or Tailscale does this) so sign-in cookies are marked secure.
 
-Details: "Accounts and sign-in" in `docs/reference.md`.
+Details: "Accounts and sign-in" at [docs.shiel.app](https://docs.shiel.app).

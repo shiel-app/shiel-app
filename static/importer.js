@@ -305,6 +305,7 @@
         inp.addEventListener("input", () => { accounts[u.id] = inp.value.trim(); });
         lab.append(el("span", null, u.name || u.email || u.id), inp);
         map.append(lab);
+        if (u.known === false) map.append(el("p", "field-hint", "No account has this email yet"));
       }
       map.append(el("p", "field-hint", "Leave one empty to skip that person's data."));
       box.append(map);
@@ -376,7 +377,7 @@
     box.append(p);
     const row = el("div", "btn-row");
     if (j.state === "interrupted" || j.state === "stopped") {
-      const b = el("button", "btn-primary", "Import again"); b.type = "button";
+      const b = el("button", "btn-primary", j.preview ? "Import again" : "Read again"); b.type = "button";
       b.onclick = async () => { try { info.job = (await api("POST", "/api/import/start", { job: j.id, tz: zone() })).job; } catch (e) { window.appShell?.toast(e.message, { error: true }); } paint(); };
       row.append(b);
     }

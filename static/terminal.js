@@ -77,7 +77,7 @@
       t.cursor = r.next;
       if (r.truncated) { t.decoder = new TextDecoder(); t.term.write("\r\n[Earlier output was discarded]\r\n"); }
       if (r.data?.length) t.term.write(t.decoder.decode(new Uint8Array(r.data), { stream: true }));
-      if (r.exited) { t.term.write(t.decoder.decode()); t.id = null; note(t, "Terminal exited"); return; }
+      if (r.exited) { t.term.write(t.decoder.decode()); t.id = t.sid = null; note(t, "Terminal exited"); return; }
       // the server holds this request until there is new output, so ask again right away
       t.timer = setTimeout(() => poll(t), 0);
     } catch (e) { if (!t.closed && t.id === session) { t.id = null; note(t, e.message); } }
@@ -105,7 +105,7 @@
       const cwd = folder();
       const r = await api("start", { ...(cwd ? { cwd } : {}), cols: t.term.cols, rows: t.term.rows });
       if (t.closed) { api("close", { id: r.id }).catch(() => {}); return t; }
-      t.id = r.id; poll(t); if (t === active) t.term.focus();
+      t.id = t.sid = r.id; poll(t); if (t === active) t.term.focus();
     } catch (e) {
       if (t.term) note(t, e.message); else { close(t); window.appShell?.toast?.(e.message); }
     }
@@ -145,7 +145,7 @@
   function close(t) {
     if (t.closed) return;
     t.closed = true; clearTimeout(t.timer); t.ro?.disconnect();
-    const session = t.id; t.id = null;
+    const session = t.id || t.sid; t.id = t.sid = null;
     if (session) api("close", { id: session }).catch(() => {});
     t.term?.dispose(); t.el.remove();
     const i = list.indexOf(t); if (i >= 0) list.splice(i, 1);
@@ -199,6 +199,15 @@
     for (let i = 0; i < 40 && !t.id && !t.closed; i++) await new Promise((r) => setTimeout(r, 100));
     if (t.id) { write(t, `\x1b[200~${text}\x1b[201~`); t.term.focus(); }
   }
+  // A reload or navigation drops the page's session ids, so the shells would be orphaned (and fill the
+  // 4-terminal cap). fetch keepalive survives the unload and, unlike sendBeacon, can send the custom header.
+  addEventListener("pagehide", (e) => {
+    if (e.persisted) return; // the back/forward cache keeps the page alive; the idle reaper covers the rest
+    for (const t of list) {
+      if (!t.sid) continue; // t.sid outlives t.id: the unload cancels the output poll, which clears t.id first
+      try { fetch("/_desktop/terminal/close", { method: "POST", keepalive: true, headers: { "X-Shiel-Terminal": "1", "Content-Type": "application/json" }, body: JSON.stringify({ id: t.sid }) }).catch(() => {}); } catch {}
+    }
+  });
   window.LocalTerminal = { mount, show() { if (!root) return; bar.hidden = false; document.body.dataset.spViews = "1"; width(); if (!terminalPane.hidden) requestAnimationFrame(resize); }, hide() { if (bar) bar.hidden = true; delete document.body.dataset.spViews; if (widthSet) { widthSet = false; window.ShielPanelWidth?.clear(); } }, stage,
     // fn() -> the open session's working folder (an absolute local path) or ""
     setCwd(fn) { cwdOf = fn; } };

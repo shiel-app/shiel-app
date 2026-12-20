@@ -32,10 +32,10 @@
   function fmt(t, tz, extra) {
     const v = toMs(t);
     if (v == null) return "";
-    const o = { ...extra, hour: clock() === "12" ? "numeric" : "2-digit", minute: "2-digit" };
+    const o = { ...extra, hour: clock() === "12" ? "numeric" : "2-digit", minute: "2-digit", hour12: clock() === "12" };
     if (tz) o.timeZone = tz;
-    try { return new Date(v).toLocaleString(undefined, o); }
-    catch { delete o.timeZone; return new Date(v).toLocaleString(undefined, o); }   // a zone this browser doesn't know
+    try { return new Date(v).toLocaleString(UI_LANG, o); }
+    catch { delete o.timeZone; return new Date(v).toLocaleString(UI_LANG, o); }   // a zone this browser doesn't know
   }
   // "Tue 9 Dec, 07:30"
   const when = (t, tz) => fmt(t, tz, { weekday: "short", day: "numeric", month: "short" });
@@ -51,7 +51,7 @@
     const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm || "");
     if (!m) return "";
     const d = new Date(2000, 0, 3, +m[1], +m[2]);
-    return d.toLocaleTimeString(undefined, { hour: clock() === "12" ? "numeric" : "2-digit", minute: "2-digit" });
+    return d.toLocaleTimeString(UI_LANG, { hour: clock() === "12" ? "numeric" : "2-digit", minute: "2-digit", hour12: clock() === "12" });
   }
   // today in a zone as YYYY-MM-DD (a starting value for the date field, not schedule math)
   function today(tz) {

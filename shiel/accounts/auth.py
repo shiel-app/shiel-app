@@ -272,8 +272,11 @@ def parse_cookies(header):
 
 
 def is_https(h, cfg):
+    """True when this request arrived over https: a proxy/tunnel header says so, or webui.json
+    "public_url" is https and the request is not a direct visit from this computer (a plain-http
+    visit to 127.0.0.1 must get a cookie without Secure/__Host-, or WebKit drops it)."""
     pub = str(cfg.get("public_url") or "").strip().lower()
-    if pub.startswith("https://"):
+    if pub.startswith("https://") and not access.request_is_local(h, cfg):
         return True
     proto = (h.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
     if proto == "https":
@@ -294,10 +297,10 @@ def origin_of(h, cfg):
     return f"{scheme}://{host}"
 
 
-def is_local_direct(h):
+def is_local_direct(h, cfg=None):
     """True only for a direct request from this computer: loopback peer, no proxy or tunnel header,
-    loopback Host (shiel/accounts/access.py)."""
-    return access.request_is_local(h)
+    loopback Host, and webui.json "behind_proxy" not set (shiel/accounts/access.py)."""
+    return access.request_is_local(h, cfg)
 
 
 def session_cookie_name(secure):
@@ -321,6 +324,9 @@ class RateLimiter:
         self._lock = threading.Lock()
         self._hits = collections.defaultdict(list)
 
+    MAX_KEYS = 10000
+    MAX_WINDOW_S = 900   # the longest window any caller uses; older hits can never count
+
     def check(self, key, limit, window_s, now=None):
         now = time.time() if now is None else now
         cutoff = now - window_s
@@ -339,11 +345,26 @@ class RateLimiter:
         now = time.time() if now is None else now
         cutoff = now - window_s
         with self._lock:
-            if len(self._hits) > 10000:
-                self._hits.clear()
+            if len(self._hits) > self.MAX_KEYS:
+                self._prune(now)
             arr = [t for t in self._hits.get(key, []) if t > cutoff]
             arr.append(now)
             self._hits[key] = arr
+
+    def _prune(self, now):
+        """Drops expired hits and empty keys; if still over the cap, evicts the keys whose newest hit
+        is oldest. Never clears everything, so a flood of junk keys can't reset a live lockout."""
+        cutoff = now - self.MAX_WINDOW_S
+        for k in list(self._hits):
+            arr = [t for t in self._hits[k] if t > cutoff]
+            if arr:
+                self._hits[k] = arr
+            else:
+                del self._hits[k]
+        excess = len(self._hits) - self.MAX_KEYS
+        if excess > 0:
+            for k in sorted(self._hits, key=lambda k: self._hits[k][-1])[:excess]:
+                del self._hits[k]
 
     def reset(self, key):
         with self._lock:
@@ -669,12 +690,15 @@ class AuthStore:
         can_api = api_u == "*" or (isinstance(api_u, list) and e in {a.strip().lower() for a in api_u if isinstance(a, str)})
         return (e in admins, "*" in code or e in code, bool(can_api))
 
-    def create_user(self, email, *, name="", password=None, is_admin=False, can_code=False, can_api=False):
+    def create_user(self, email, *, name="", password=None, is_admin=False, can_code=False, can_api=False,
+                    apply_cfg_roles=True):
+        """Create an account. apply_cfg_roles=False skips the webui.json admins/code_users/api_users
+        roles: used for password sign-up, which does not prove the email is the registrant's."""
         e = normalize_email(email)
         if not e:
             raise ValueError("Enter a valid email address.")
         pw_hash = hash_password(password) if password is not None else None
-        ca, cc, ck = self._cfg_roles(e)
+        ca, cc, ck = self._cfg_roles(e) if apply_cfg_roles else (False, False, False)
         uid = secrets.token_urlsafe(12)
         now = time.time()
         clean_name = str(name or "").strip()[:80]
@@ -1130,6 +1154,11 @@ class AuthStore:
                 (now, used_by, _token_hash(raw_token), now))
             return cur.rowcount > 0
 
+    def unconsume_invite(self, raw_token):
+        """Gives back a link claimed by consume_invite when the account it was for couldn't be made."""
+        with self.lock:
+            self.db.execute("UPDATE invites SET used_at=NULL, used_by=NULL WHERE token_hash=?", (_token_hash(raw_token),))
+
     def list_invites(self):
         now = time.time()
         with self.lock:
@@ -1149,12 +1178,14 @@ class AuthStore:
 class AuthController:
     """Handles built-in auth HTTP routes, sessions, SSO callbacks, setup, and admin user management."""
 
-    def __init__(self, data_dir, cfg, *, tele=None, app_store=None, on_disable=None, opener=None, setup_token_path=None):
+    def __init__(self, data_dir, cfg, *, tele=None, app_store=None, on_disable=None, on_delete_data=None, opener=None, setup_token_path=None):
         self.cfg = cfg
         self.store = AuthStore(data_dir, cfg)
         self.tele = tele
         self.app_store = app_store
         self.on_disable = on_disable      # optional callback(email) when a user is disabled/deleted
+        self.on_delete_data = on_delete_data  # optional callback(email): erase that account's chats, files, memories
+                                              # (only when an admin deletes with ?purge_data=1)
         self.opener = opener              # injectable urllib opener for tests
         self.limiter = RateLimiter()
         self._oauth_lock = threading.Lock()
@@ -1264,7 +1295,7 @@ class AuthController:
         if not self.store.has_totp(user["id"]):
             return False
         pol = access.policy(self.cfg)
-        return pol["reauth"] == "always" or not access.request_is_local(h)
+        return pol["reauth"] == "always" or not access.request_is_local(h, self.cfg)
 
     def _login_user(self, h, user, method, *, extra_json=None, redirect_to=None, extra_cookies=None, mfa=None):
         """Signs in, or (two-step on, request from outside) starts the pending second step with no session.
@@ -1297,7 +1328,7 @@ class AuthController:
     def gate(self, h, user, sess, klass):
         """None when the request may use a Code or Admin route, else (403, body) to send."""
         pol = access.policy(self.cfg)
-        if not access.gate_applies(pol, access.request_is_local(h)):
+        if not access.gate_applies(pol, access.request_is_local(h, self.cfg)):
             return None
         uid = user["id"]
         has = self.store.has_totp(uid)
@@ -1318,7 +1349,7 @@ class AuthController:
         if not user:
             return None
         pol = access.policy(self.cfg)
-        if not access.gate_applies(pol, access.request_is_local(h)):
+        if not access.gate_applies(pol, access.request_is_local(h, self.cfg)):
             return None
         if self._recent_strong(sess):
             return None
@@ -1443,7 +1474,7 @@ class AuthController:
             cur_pw = str(body.get("current_password") or "")
             new_pw = str(body.get("new_password") or "")
             pol = access.policy(self.cfg)
-            if (self.store.has_totp(user["id"]) and access.gate_applies(pol, access.request_is_local(h))
+            if (self.store.has_totp(user["id"]) and access.gate_applies(pol, access.request_is_local(h, self.cfg))
                     and not self._recent_strong(sess)):
                 h._json(403, access.payload("reauth_required", access.methods_for(True, True),
                                             "Confirm it's you to change your password."))
@@ -1503,8 +1534,9 @@ class AuthController:
 
     # -- public API implementations
     def _api_status(self, h, user):
+        """GET /api/auth/status. When setup_needs_token is true it also carries setup_port, the port Shiel listens on locally (null if unknown)."""
         needs = self.needs_setup()
-        local = is_local_direct(h)
+        local = is_local_direct(h, self.cfg)
         cfg = self.store.get_config()
         out = {
             "mode": "builtin",
@@ -1515,6 +1547,12 @@ class AuthController:
             "password_enabled": cfg["password_enabled"],
             "providers": self.store.enabled_providers(),
         }
+        if needs and not local:
+            # The page may be reached through a proxy or tunnel, so tell it the real local port for its hint.
+            try:
+                out["setup_port"] = int(self.cfg.get("port") or 0) or None
+            except (TypeError, ValueError):
+                out["setup_port"] = None
         if needs and local:
             out["existing_accounts"] = self.existing_store_emails()
         h._json(200, out)
@@ -1531,7 +1569,7 @@ class AuthController:
         body = h._json_body(16384)
         if body is None or not isinstance(body, dict):
             return
-        if not is_local_direct(h):
+        if not is_local_direct(h, self.cfg):
             expected = self._ensure_setup_token()
             got = str(body.get("setup_token") or "").strip()
             if not got or not hmac.compare_digest(got, expected):
@@ -1544,6 +1582,9 @@ class AuthController:
             return
         name = str(body.get("name") or "").strip()[:80]
         password = body.get("password")
+        if not isinstance(password, str) or not password:
+            h._json(400, {"error": "Enter a password."})
+            return
         access_mode = body.get("access_mode") if body.get("access_mode") in ("whitelist", "open") else "whitelist"
         try:
             user = self.store.create_user(email, name=name, password=password, is_admin=True, can_code=True, can_api=True)
@@ -1582,17 +1623,26 @@ class AuthController:
         if not email or not password:
             h._json(400, {"error": "Enter your email and password."})
             return
-        ok_acct, retry_acct = self.limiter.check(f"login-acct:{email}", 8, 300)
+        # Lockout is per (email, address) so a stranger guessing the owner's password cannot lock the
+        # owner out from elsewhere; a looser per-email cap (skipped for direct local requests) bounds
+        # guessing spread over many addresses.
+        acct_key = f"login-acct:{email}:{ip}"
+        glob_key = f"login-acct-all:{email}"
+        local = access.request_is_local(h, self.cfg)
+        ok_acct, retry_acct = self.limiter.check(acct_key, 8, 300)
+        if ok_acct and not local:
+            ok_acct, retry_acct = self.limiter.check(glob_key, 40, 900)
         if not ok_acct:
             h._json(429, {"error": f"Too many failed attempts for this account. Try again in {retry_acct} s."})
             return
         user = self.store.check_password(email, password)
         if not user:
             self.limiter.record(f"login-ip:{ip}", 300)
-            self.limiter.record(f"login-acct:{email}", 300)
+            self.limiter.record(acct_key, 300)
+            self.limiter.record(glob_key, 900)
             h._json(401, {"error": "Incorrect email or password."})
             return
-        self.limiter.reset(f"login-acct:{email}")
+        self.limiter.reset(acct_key)
         self._login_user(h, user, "password", extra_json={"next": safe_next(body.get("next"))})
 
     # -- two-step sign-in
@@ -1671,7 +1721,7 @@ class AuthController:
                     self.limiter.record(f"pwchange:{uid}", 300)
                     h._json(400, {"error": "Password is incorrect."})
                     return
-            fresh = ok_pw or self._recent_strong(sess) or access.request_is_local(h) \
+            fresh = ok_pw or self._recent_strong(sess) or access.request_is_local(h, self.cfg) \
                 or (sess and time.time() - sess["created"] <= 600)
             if not fresh:
                 h._json(403, access.payload("reauth_required", ["password"], "Enter your password to set up two-step sign-in."))
@@ -1727,7 +1777,7 @@ class AuthController:
         uid = user["id"]
         pol = access.policy(self.cfg)
         has = self.store.has_totp(uid)
-        applies = access.gate_applies(pol, access.request_is_local(h))
+        applies = access.gate_applies(pol, access.request_is_local(h, self.cfg))
         methods = access.methods_for(has, user.get("has_password"))
         now = time.time()
         if method == "GET":
@@ -1795,6 +1845,12 @@ class AuthController:
         if not email:
             h._json(400, {"error": "Enter a valid email address."})
             return
+        password = body.get("password")
+        if not isinstance(password, str) or not password:
+            h._json(400, {"error": "Enter a password."})
+            return
+        # A password sign-up never proves the email is the registrant's, so it gets no pre-assigned
+        # roles (whitelist row or webui.json lists); an invite link or a provider's verified email does.
         wl = self.store.get_whitelist(email)
         if cfg["access_mode"] == "whitelist" and not wl:
             self.limiter.record(f"reg-ip:{ip}", 900)
@@ -1806,9 +1862,7 @@ class AuthController:
             return
         try:
             user = self.store.create_user(
-                email, name=body.get("name") or "", password=body.get("password"),
-                is_admin=bool(wl and wl["is_admin"]), can_code=bool(wl and wl["can_code"]),
-                can_api=bool(wl and wl["can_api"]))
+                email, name=body.get("name") or "", password=password, apply_cfg_roles=False)
         except ValueError as e:
             h._json(400, {"error": str(e)})
             return
@@ -1843,17 +1897,28 @@ class AuthController:
         if body is None or not isinstance(body, dict):
             return
         password = body.get("password")
+        if not isinstance(password, str) or not password:
+            h._json(400, {"error": "Enter a password."})
+            return
         if inv["purpose"] == "reset":
             user = self.store.get_user_by_email(inv["email"])
             if not user or user["disabled"]:
                 h._json(404, {"error": "Account not found or disabled."})
                 return
             try:
-                self.store.set_password(user["id"], password)
+                hash_password(password)   # validates length before the link is claimed
             except ValueError as e:
                 h._json(400, {"error": str(e)})
                 return
-            self.store.consume_invite(token, user["email"])
+            if not self.store.consume_invite(token, user["email"]):
+                h._json(404, {"error": "This link has expired or was already used."})
+                return
+            try:
+                self.store.set_password(user["id"], password)
+            except ValueError as e:
+                self.store.unconsume_invite(token)
+                h._json(400, {"error": str(e)})
+                return
             self._login_user(h, self.store.get_user(user["id"]), "password", extra_json={"next": "/"})
             return
 
@@ -1869,14 +1934,18 @@ class AuthController:
         if existing:
             h._json(409, {"error": "An account with that email already exists. Sign in instead."})
             return
+        # Claim the link first (atomic) so two parallel submissions can't both create accounts.
+        if not self.store.consume_invite(token, email):
+            h._json(404, {"error": "This link has expired or was already used."})
+            return
         try:
             user = self.store.create_user(
                 email, name=body.get("name") or "", password=password,
                 is_admin=inv["is_admin"], can_code=inv["can_code"], can_api=inv["can_api"])
         except ValueError as e:
+            self.store.unconsume_invite(token)
             h._json(400, {"error": str(e)})
             return
-        self.store.consume_invite(token, email)
         self._login_user(h, user, "password", extra_json={"next": "/"})
 
     # -- SSO flow
@@ -1903,6 +1972,11 @@ class AuthController:
         invite = (q.get("invite") or [""])[0].strip() or None
         if invite and not self.store.lookup_invite(invite):
             return self._sso_error(h, "That invite link has expired or was already used.")
+        ip, _, _ = h._client()
+        ok, _retry = self.limiter.check(f"sso-start:{ip}", 30, 60)
+        if not ok:
+            return self._sso_error(h, "Too many sign-in attempts. Try again in a minute.")
+        self.limiter.record(f"sso-start:{ip}", 60)
         state = secrets.token_urlsafe(24)
         nonce = secrets.token_urlsafe(16)
         verifier = secrets.token_urlsafe(48)
@@ -1912,8 +1986,11 @@ class AuthController:
         with self._oauth_lock:
             for k in [k for k, v in list(self._oauth_pending.items()) if now - v["at"] > OAUTH_TTL_S]:
                 self._oauth_pending.pop(k, None)
-            if len(self._oauth_pending) > 1000:
-                self._oauth_pending.clear()
+            if len(self._oauth_pending) >= 1000:
+                # evict the oldest states, never everyone's in-flight sign-ins
+                pend = self._oauth_pending
+                for k in sorted(pend, key=lambda k: pend[k]["at"])[:len(pend) - 999]:
+                    pend.pop(k, None)
             self._oauth_pending[state] = {
                 "provider": pid, "verifier": verifier, "nonce": nonce, "redirect_uri": redirect_uri,
                 "next": nxt, "action": action, "link_uid": user["id"] if action == "link" else None,
@@ -1976,6 +2053,12 @@ class AuthController:
         if existing:
             if existing["disabled"]:
                 return self._sso_error(h, "This account has been disabled by an admin.")
+            if (not existing["is_admin"] and self.store._raw_user_by_id(existing["id"])["password_hash"]
+                    and not self.store.user_identities(existing["id"])):
+                # Never auto-link to a non-admin password account: whoever set that password (a self-service
+                # sign-up) may not own the email. Admin accounts are set up by the owner and still link.
+                return self._sso_error(
+                    h, f"An account with {email} already exists. Sign in with your password, then link {prov.name} in Settings.")
             self.store.link_identity(existing["id"], pid, prof["subject"], email, prof.get("username"))
             return self._login_user(h, existing, pid, redirect_to=pending["next"], extra_cookies=[clear_state])
 
@@ -2172,8 +2255,13 @@ class AuthController:
                     return True
                 if self.on_disable:
                     self.on_disable(gone_email)
+                purged = False
+                if (q.get("purge_data") or [""])[0] in ("1", "true") and self.on_delete_data:
+                    self.on_delete_data(gone_email)
+                    purged = True
                 if self.tele:
-                    self.tele.activity(user["email"], "auth.user_delete", {"target": gone_email}, sess["id"] if sess else None)
+                    self.tele.activity(user["email"], "auth.user_delete",
+                                       {"target": gone_email, "purged_data": purged}, sess["id"] if sess else None)
                 h._json(200, {"ok": True})
                 return True
 

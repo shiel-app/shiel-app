@@ -15,10 +15,12 @@ Commands:
   shiel update    Update to the newest release (--check only looks; --beta includes pre-releases;
                   --version vX.Y.Z picks one)
   shiel uninstall Remove Shiel from this computer (--dry-run lists what would go; --keep-config keeps
-                  settings, accounts and keys; --yes skips the question)
+                  settings, keys and the data folder with chats; --yes skips the question)
 
 Without a service manager (launchd/systemd) `shiel start` runs the parts as detached processes and records
-their pids in <config>/pids.json. It then waits (START_TIMEOUT) until the web app answers /api/config, and
+their pids in <config>/pids.json (`stop` only signals a recorded pid whose command line is still Shiel's:
+a pid reused by another program after a reboot is left alone). With launchd or systemd it waits the same way
+and exits 1 with the errors and a log hint when the web app never answers. It then waits (START_TIMEOUT) until the web app answers /api/config, and
 exits 1 with the log tail of whatever died (or never answered) instead of claiming success. A hand-written
 config (webui.json with no stack.json) works: the model server address comes from webui.json "upstream" and
 the API proxy starts when <config>/api-proxy.json exists (the Setup Wizard always writes stack.json, and
@@ -126,6 +128,14 @@ def _pid_alive(pid):
         return False
 
 
+def _pid_is_shiel(pid, paths=None):
+    """Whether a recorded pid is still a Shiel process (a reused pid belongs to something else)."""
+    try:
+        return setup_apply.pid_is_shiel(int(pid), paths)
+    except (ValueError, TypeError):
+        return False
+
+
 def _log_tail(path, n=LOG_TAIL_LINES):
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -146,6 +156,32 @@ def _service_names(stack):
     return names
 
 
+def _wait_up(app_url):
+    """Poll until the web app answers /api/config; False after START_TIMEOUT."""
+    deadline = time.monotonic() + START_TIMEOUT
+    while True:
+        if _ping(app_url + "/api/config"):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(START_POLL)
+
+
+def _managed_started(manager, paths, errors, hint):
+    """Report a launchd/systemd start only once the web app answers: a unit can start and then die, and
+    systemctl returns as soon as the process is forked. 0 when up, else 1 with the errors and a log hint."""
+    if not errors and _wait_up(_app_url(paths)):
+        print(f"Started Shiel via {manager}.")
+        return 0
+    print("Error: Shiel did not start.")
+    for e in errors:
+        print(e)
+    if not errors:
+        print(f"The web app did not answer on {_app_url(paths)} within {START_TIMEOUT:g} s.")
+    print(hint)
+    return 1
+
+
 def cmd_start(paths, stack):
     if not stack and not os.path.isfile(os.path.join(paths["config_dir"], "webui.json")):
         print("Shiel isn't set up yet. Opening the Setup Wizard…")
@@ -155,29 +191,34 @@ def cmd_start(paths, stack):
     if mgr == "launchd":
         uid = os.getuid()
         started = False
+        errors = []
         for label, _ in _service_names(stack):
             plist = os.path.join(paths["launch_agents"], f"{label}.plist")
             if os.path.isfile(plist):
                 subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", plist], capture_output=True, check=False)
-                subprocess.run(["launchctl", "kickstart", "-k", f"gui/{uid}/{label}"], capture_output=True, check=False)
+                r = subprocess.run(["launchctl", "kickstart", "-k", f"gui/{uid}/{label}"], capture_output=True,
+                                   text=True, check=False)
+                if r.returncode != 0:
+                    errors.append(f"{label}: {(r.stderr or r.stdout or '').strip() or f'exit {r.returncode}'}")
                 started = True
         if started:
-            print("Started Shiel via launchd.")
-            return 0
+            return _managed_started("launchd", paths, errors,
+                                    f"See the logs in {paths['logs_dir']} (shiel logs).")
     elif mgr == "systemd":
         units = [f"{u}.service" for _, u in _service_names(stack)
                  if os.path.isfile(os.path.join(paths["systemd_user"], f"{u}.service"))]
         if units:
-            subprocess.run(["systemctl", "--user", "start", *units], check=False)
-            print("Started Shiel via systemd.")
-            return 0
+            r = subprocess.run(["systemctl", "--user", "start", *units], capture_output=True, text=True,
+                               check=False)
+            errors = [(r.stderr or r.stdout or "").strip() or f"exit {r.returncode}"] if r.returncode != 0 else []
+            return _managed_started("systemd", paths, errors, "See: journalctl --user -u shiel-app -n 50")
 
     # Fallback: start detached processes directly
     app_url = _app_url(paths)
     pid_path = os.path.join(paths["config_dir"], "pids.json")
     if _ping(app_url + "/api/config"):
         recorded = setup_apply._read_json(pid_path, {})
-        if recorded.get("app") and _pid_alive(recorded["app"]):
+        if recorded.get("app") and _pid_alive(recorded["app"]) and _pid_is_shiel(recorded["app"], paths):
             print(f"Shiel is already running ({app_url}).")
             return 0
         print(f"Error: another process already answers on {app_url}, so Shiel was not started.\n"
@@ -193,7 +234,11 @@ def cmd_start(paths, stack):
         logf = os.path.join(paths["logs_dir"], logname)
         with open(logf, "ab") as lf:
             kw = {"cwd": cwd, "stdout": lf, "stderr": lf, "env": child_env}
-            if sys.platform != "win32":
+            if sys.platform == "win32":   # no console to close: the processes outlive this one
+                kw["creationflags"] = (getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                                       | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                                       | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+            else:
                 kw["start_new_session"] = True
             procs[name] = (subprocess.Popen(argv, **kw), logf)
 
@@ -255,6 +300,8 @@ def cmd_stop(paths, stack):
     pids = setup_apply._read_json(pid_path, {})
     live = []
     for _, pid in pids.items():
+        if not _pid_is_shiel(pid, paths):   # stale entry: the pid now belongs to an unrelated process
+            continue
         try:
             os.kill(int(pid), signal.SIGTERM)
             live.append(int(pid))
@@ -294,7 +341,8 @@ def cmd_status(paths, stack):
     upstream = (stack or {}).get("upstream") or webui.get("upstream") or "http://127.0.0.1:8080"
     pids = setup_apply._read_json(os.path.join(paths["config_dir"], "pids.json"), {})
     answers = _ping(local + "/api/config")
-    foreign = answers and bool(pids.get("app")) and not _pid_alive(pids["app"])
+    foreign = answers and bool(pids.get("app")) and not (
+        _pid_alive(pids["app"]) and _pid_is_shiel(pids["app"], paths))
     app_ok = answers and not foreign
     llm_ok = _ping(upstream.rstrip("/") + "/health") or _ping(upstream.rstrip("/") + "/v1/models")
     if foreign:
@@ -488,7 +536,9 @@ def _download(url, dest, timeout=60):
 
 
 def cmd_update(paths, stack, args, fetch=updater.fetch_json, download=_download, run=subprocess.run):
-    """Look up releases on GitHub and, unless --check, install the chosen one over this install."""
+    """Look up releases on GitHub and, unless --check, install the chosen one over this install. When the
+    release publishes SHA256SUMS.txt and its own installer asset, the installer must match its checksum
+    before anything is stopped or run (a mismatch, a missing entry or a failed download aborts with 1)."""
     app_dir = paths["app_dir"]
     current = _installed_version(app_dir)
     try:
@@ -540,6 +590,18 @@ def cmd_update(paths, stack, args, fetch=updater.fetch_json, download=_download,
         except (OSError, urllib.error.URLError) as e:
             print(f"Couldn't download {url}: {getattr(e, 'reason', None) or e}")
             return 1
+        sums = updater.asset_url(rel, "SHA256SUMS.txt")
+        if sums and updater.asset_url(rel, os.path.basename(script)):
+            sums_file = os.path.join(tmp, "SHA256SUMS.txt")
+            try:
+                download(sums, sums_file)
+                with open(sums_file, encoding="utf-8", errors="replace") as f:
+                    updater.verify_sha256(script, f.read(), os.path.basename(script))
+            except (OSError, urllib.error.URLError, ValueError) as e:
+                print(f"Not installing: couldn't verify the installer ({getattr(e, 'reason', None) or e}).")
+                return 1
+        else:
+            print("This release publishes no checksum for its installer; skipping the integrity check.")
         was_set_up = bool(stack) or os.path.isfile(os.path.join(paths["config_dir"], "webui.json"))
         print("Stopping Shiel…")
         cmd_stop(paths, stack)
@@ -589,7 +651,7 @@ def cmd_uninstall(paths, stack, args, run=subprocess.run, ask=input, out=print):
     if failures:
         out(f"Finished with {failures} problem(s); see above.")
         return 1
-    out("Shiel has been removed." + (f" Your settings are still in {paths['config_dir']}." if args.keep_config else ""))
+    out("Shiel has been removed." + (f" Your settings are still in {paths['config_dir']}, and your chats and uploads in {os.path.join(paths['app_dir'], 'data')}." if args.keep_config else ""))
     return 0
 
 
@@ -605,7 +667,7 @@ def _sub_main(argv):
         ap.add_argument("--check", action="store_true", help="Only say whether an update is available")
     else:
         ap.description = "Remove Shiel from this computer."
-        ap.add_argument("--keep-config", action="store_true", help="Keep settings, accounts, API keys and chats")
+        ap.add_argument("--keep-config", action="store_true", help="Keep settings and API keys (~/.config/shiel) and the app's data folder (chats, uploads, accounts)")
         ap.add_argument("--yes", "-y", action="store_true", help="Don't ask for confirmation")
         ap.add_argument("--dry-run", action="store_true", help="Only list what would be removed")
     args = ap.parse_args(rest)

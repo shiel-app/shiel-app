@@ -85,7 +85,9 @@ class SetupState:
                  async_probe=False, bootstrap_script=None):
         self.paths = paths or setup_apply.default_paths(app_dir=resolve_app_dir())
         self.catalog = catalog or hwprobe.load_catalog()
-        self.probe_fn = probe_fn or (lambda: hwprobe.probe_machine(self.catalog))
+        # measure free space where the downloads go, not in the home folder
+        self.probe_fn = probe_fn or (lambda: hwprobe.probe_machine(
+            self.catalog, disk_path=self.paths.get("models_dir") or self.paths.get("app_dir")))
         self.token = token or secrets.token_urlsafe(24)
         self.bootstrap_script = bootstrap_script
         self.job_factory = job_factory or self._default_job
@@ -94,6 +96,7 @@ class SetupState:
         self._probe_exc = None
         self._probe_ready = threading.Event()
         self.job = None
+        self.installing = False  # set while POST /api/setup/install builds its job, so two requests cannot both start one
         if async_probe:
             # Report "ready" before the ~0.3–0.5 s hardware probe finishes; the first
             # /api/setup/state request waits for it.
@@ -153,17 +156,34 @@ class SetupState:
         except (OSError, ValueError):
             return None
 
+    # Fields that hold secrets: never written to the draft, so the user types them again when resuming.
+    DRAFT_SECRET_KEYS = ("serverKey", "hfToken", "claudeApiKey", "braveKey")
+
     def save_draft(self, choices):
-        os.makedirs(self.paths["config_dir"], exist_ok=True)
-        tmp = self.draft_path() + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(choices, f, indent=2)
-        os.replace(tmp, self.draft_path())
+        """Save the wizard's answers for resuming, minus API keys and tokens, in an owner-only file."""
+        cfg = self.paths["config_dir"]
+        os.makedirs(cfg, exist_ok=True)
+        if sys.platform != "win32":
+            try:
+                os.chmod(cfg, 0o700)
+            except OSError:
+                pass
+        safe = {k: v for k, v in choices.items() if k not in self.DRAFT_SECRET_KEYS} if isinstance(choices, dict) else choices
+        setup_apply._write_secret_file(self.draft_path(), json.dumps(safe, indent=2) + "\n")
+
+    def discard_draft(self):
+        try:
+            os.remove(self.draft_path())
+        except OSError:
+            pass
 
     def state_payload(self):
         probe = self.probe  # may wait for the background probe; never under self.lock
         with self.lock:
             job = self.job
+        snap = job.snapshot() if job else None
+        if snap and snap["done"] and not snap["running"] and not snap["failed"]:
+            self.discard_draft()  # the install finished; the draft is no longer needed
         express = setup_plan.express_choices(probe, self.catalog, use_ollama=False)
         express_plan = setup_plan.build_plan(probe, express, self.catalog)
         express_ollama = None
@@ -185,7 +205,7 @@ class SetupState:
             "expressTiers": express_tiers,
             "expressOllama": express_ollama,
             "draft": self.load_draft(),
-            "install": job.snapshot() if job else None,
+            "install": snap,
             "runtime": self.runtime_payload(),
         }
 
@@ -469,32 +489,38 @@ def make_handler(state):
                 choices = body.get("choices") if isinstance(body.get("choices"), dict) else body
                 probe = state.probe
                 with state.lock:
-                    if state.job and state.job.snapshot()["running"]:
-                        self._json(409, {"error": "An install is already running.", "snapshot": state.job.snapshot()})
+                    if state.installing or (state.job and state.job.snapshot()["running"]):
+                        self._json(409, {"error": "An install is already running.",
+                                         "snapshot": state.job.snapshot() if state.job else None})
                         return
-                err = setup_plan.validate_choices(probe, choices, state.catalog)
-                if err:
-                    self._json(400, {"error": err})
+                    state.installing = True  # reserve the slot until the job is stored or setup fails
+                try:
+                    err = setup_plan.validate_choices(probe, choices, state.catalog)
+                    if err:
+                        self._json(400, {"error": err})
+                        return
+                    plan = setup_plan.build_plan(probe, choices, state.catalog)
+                    if not plan["disk_ok"]:
+                        # build_plan keeps 5 GB spare, so the free space needed is the download plus that
+                        need_gb = math.ceil(float(plan.get("total_gb") or 0.0) + 5.0)
+                        free_gb = float(plan.get("disk_gb") or 0.0)
+                        short = max(1, math.ceil(need_gb - free_gb))
+                        self._json(400, {
+                            "error": (f"Shiel needs about {need_gb} GB of free space and this computer has "
+                                      f"{free_gb:.0f} GB. Free up about {short} GB, then try again."),
+                            "code": "disk", "needGb": need_gb, "freeGb": round(free_gb, 1),
+                        })
+                        return
+                    state.save_draft(choices)
+                    job = state.job_factory(plan, probe)
+                    with state.lock:
+                        state.job = job
+                    job.start()
+                    self._json(200, {"ok": True, "snapshot": job.snapshot()})
                     return
-                plan = setup_plan.build_plan(probe, choices, state.catalog)
-                if not plan["disk_ok"]:
-                    # build_plan keeps 5 GB spare, so the free space needed is the download plus that
-                    need_gb = math.ceil(float(plan.get("total_gb") or 0.0) + 5.0)
-                    free_gb = float(plan.get("disk_gb") or 0.0)
-                    short = max(1, math.ceil(need_gb - free_gb))
-                    self._json(400, {
-                        "error": (f"Shiel needs about {need_gb} GB of free space and this computer has "
-                                  f"{free_gb:.0f} GB. Free up about {short} GB, then try again."),
-                        "code": "disk", "needGb": need_gb, "freeGb": round(free_gb, 1),
-                    })
-                    return
-                state.save_draft(choices)
-                job = state.job_factory(plan, probe)
-                with state.lock:
-                    state.job = job
-                job.start()
-                self._json(200, {"ok": True, "snapshot": job.snapshot()})
-                return
+                finally:
+                    with state.lock:
+                        state.installing = False
 
             if path == "/api/setup/retry":
                 try:

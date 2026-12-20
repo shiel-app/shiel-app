@@ -12,8 +12,18 @@ Safety rules for everything below
     Shiel made itself (its path is generated here, recorded in a server-side file, and checked to sit directly
     inside the worktrees folder before it is used).
   - A project's own git config and hooks are not trusted: reading flags turn off hooks and the file-system
-    monitor (`core.hooksPath=/dev/null`, `core.fsmonitor=false`), external diff and text conversion drivers are
+    monitor (`core.hooksPath` is an empty folder Shiel owns, `core.fsmonitor=false`), external diff and text conversion drivers are
     never used, and `GIT_OPTIONAL_LOCKS=0` keeps `git status` from touching the index.
+  - Every call also carries command-line overrides that no config file can beat (blank ssh/credential/gpg/
+    editor/pager programs, `GIT_CONFIG_NOSYSTEM=1`) and `--attr-source=<empty tree>` on git 2.40+ (older git:
+    blank filter/merge/diff drivers for each name in .gitattributes and the config), so a config or
+    .gitattributes planted after the scan below cannot start a program. A repo that needs git-lfs filters
+    sees raw files in status and commit while this is on.
+  - The agent can write the repo's own config, so git() refuses to run at all while that config (or a linked
+    worktree's) defines anything that would start a program: clean/smudge filters, merge drivers, diff
+    commands, includes, ssh/editor/askpass commands, credential helpers, remote helpers, "!" aliases.
+  - Every path given to git is a literal path (`GIT_LITERAL_PATHSPECS=1`), so revert and commit of a file named
+    `[id].tsx` or `*.js` never touch other files that the name would match as a glob.
   - Only files inside the folder being reported on are ever read (to count the lines of new files): not
     symlinks, not files over MAX_FILE bytes, and never more than MAX_UNTRACKED of them.
 
@@ -29,14 +39,20 @@ import re
 import secrets
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
 import hostos
 
-# Reading flags for any repo: no hooks, no file-system monitor, no external helpers.
-SAFE = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.pager=cat",
-        "-c", "protocol.ext.allow=never")
+# Command-line `-c` settings beat every config file, so these hold even if the agent rewrites the repo's
+# config after unsafe_config() looked at it: no hooks (core.hooksPath is added by _neutral()), no file-system
+# monitor, no external helpers, no editors, no credential helpers, no signing program.
+SAFE = ("-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-c", "protocol.ext.allow=never",
+        "-c", "core.sshCommand=", "-c", "diff.external=", "-c", "credential.helper=", "-c", "gpg.program=",
+        "-c", "core.editor=true", "-c", "sequence.editor=true", "-c", "core.askPass=",
+        "-c", "core.gitProxy=", "-c", "core.alternateRefsCommand=", "-c", "core.attributesFile=/dev/null",
+        "-c", "commit.gpgsign=false")
 TIMEOUT = 5                  # seconds for a reading command
 CREATE_TIMEOUT = 120         # a checkout of a large repo
 MAX_FILES = 200              # files listed in the report (the totals cover every file)
@@ -59,17 +75,179 @@ class EnvError(Exception):
 def _env():
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(PATH=hostos.tool_path(), GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat",
-               GIT_CONFIG_NOSYSTEM="0", LC_ALL="C")
+               GIT_CONFIG_NOSYSTEM="1", LC_ALL="C",
+               GIT_LITERAL_PATHSPECS="1")   # a file named "[id].tsx" or "*.js" is that file, not a glob
     return env
 
 
+_SECTION = re.compile(r'^\s*\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]\s*(.*)$')
+_KEYLINE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*)\s*(?:=\s*(.*))?$")
+_RISKY_SECTIONS = {"filter", "include", "includeif", "credential", "uploadpack", "sequence", "difftool",
+                   "mergetool", "web", "browser", "man", "sendemail", "receive", "trailer", "interactive"}
+_RISKY_KEYS = {"core": {"sshcommand", "editor", "askpass", "gitproxy", "attributesfile", "worktree"},
+               "merge": {"driver"}, "diff": {"command", "textconv", "external"},
+               "remote": {"vcs", "uploadpack", "receivepack", "proxy"}, "gpg": {"program"},
+               "ssh": {"variant", "program"}, "http": {"sslcommand", "proxy"}}
+
+
+def _config_files(path):
+    """The repo config files an agent in `path` could have written: config, config.worktree, common config."""
+    d = os.path.abspath(path)
+    while True:
+        dot = os.path.join(d, ".git")
+        if os.path.lexists(dot):
+            break
+        up = os.path.dirname(d)
+        if up == d:
+            return []
+        d = up
+    gitdir = dot
+    try:
+        if os.path.isfile(dot):
+            with open(dot, "r", errors="replace") as f:
+                line = f.readline().strip()
+            if not line.startswith("gitdir:"):
+                return [dot]
+            gitdir = os.path.normpath(os.path.join(d, line[7:].strip()))
+    except OSError:
+        return [dot]
+    files = [os.path.join(gitdir, "config"), os.path.join(gitdir, "config.worktree")]
+    try:
+        with open(os.path.join(gitdir, "commondir"), "r", errors="replace") as f:
+            common = os.path.normpath(os.path.join(gitdir, f.read().strip()))
+        files += [os.path.join(common, "config"), os.path.join(common, "config.worktree")]
+    except OSError:
+        pass
+    return files
+
+
+def unsafe_config(path):
+    """Why git must not run in `path`: the first repo config setting that would run a program, else None."""
+    for cfg in _config_files(path):
+        name = os.path.basename(cfg)
+        try:
+            if os.path.getsize(cfg) > 1024 * 1024:
+                return f"{name} is too large"
+            with open(cfg, "r", errors="replace") as f:
+                lines = f.read().replace("\\\n", "").splitlines()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return f"{name} can't be read"
+        section = ""
+        for raw in lines:
+            line = raw.strip()
+            if not line or line[0] in "#;":
+                continue
+            rest = line
+            m = _SECTION.match(line)
+            if m:
+                section, sub, rest = m.group(1).lower(), m.group(2), m.group(3).strip()
+                section = section.split(".", 1)[0]  # old syntax: [filter.x] is section filter, subsection x
+                if section in _RISKY_SECTIONS:
+                    return f"[{section}] in {name}"
+                if not rest or rest[0] in "#;":
+                    continue
+            k = _KEYLINE.match(rest)
+            if not k:
+                continue
+            key, val = k.group(1).lower(), (k.group(2) or "").strip()
+            if key in _RISKY_KEYS.get(section, ()) or (section == "alias" and val.startswith("!")) \
+                    or (section == "remote" and key == "url" and "::" in val):
+                return f"{section}.{key} in {name}"
+    return None
+
+
+_neutral_state = {"hooks": None, "attr": None}
+_NAME_ATTR = re.compile(r"(?:^|\s)(filter|merge|diff)=([^\s=]+)")
+_NAME_CFG = re.compile(r'^\s*\[\s*(filter|merge|diff)(?:\s+"((?:[^"\\]|\\.)*)"|\.([^\s\]]+))\s*\]', re.I)
+
+
+def _hooks_dir():
+    """An empty folder Shiel owns, used as core.hooksPath so no repo hook can run."""
+    d = _neutral_state["hooks"]
+    if not d or not os.path.isdir(d):
+        d = _neutral_state["hooks"] = tempfile.mkdtemp(prefix="shiel-nohooks-")
+    return d
+
+
+def _git_has_attr_source():
+    """True when the installed git has --attr-source (2.40+); asked once."""
+    if _neutral_state["attr"] is None:
+        ok = False
+        try:
+            r = subprocess.run(["git", "--version"], capture_output=True, timeout=5, env=_env(), stdin=subprocess.DEVNULL)
+            m = re.search(r"(\d+)\.(\d+)", r.stdout.decode("utf-8", "replace"))
+            ok = bool(m) and (int(m.group(1)), int(m.group(2))) >= (2, 40)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        _neutral_state["attr"] = ok
+    return _neutral_state["attr"]
+
+
+def _driver_names(path):
+    """Filter, merge and diff driver names the repo's attributes or config mention right now."""
+    names = {"filter": set(), "merge": set(), "diff": set()}
+    cfgs = _config_files(path)
+    files = list(cfgs)
+    files += [os.path.join(os.path.dirname(c), "info", "attributes") for c in cfgs if os.path.basename(c) == "config"]
+    top = os.path.abspath(path)
+    while not os.path.lexists(os.path.join(top, ".git")) and os.path.dirname(top) != top:
+        top = os.path.dirname(top)
+    files.append(os.path.join(top, ".gitattributes"))
+    for f in files:
+        try:
+            if os.path.getsize(f) > 1024 * 1024:
+                continue
+            with open(f, "r", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        for line in text.splitlines():
+            m = _NAME_CFG.match(line)
+            if m:
+                names[m.group(1).lower()].add(m.group(2) or m.group(3))
+            elif not line.lstrip().startswith("["):
+                for kind, name in _NAME_ATTR.findall(line):
+                    names[kind].add(name)
+    return names
+
+
+def _neutral(path):
+    """Extra git arguments that stop the repo's own files from running a program, whatever they hold when git
+    starts: an owned empty hooks folder, and either an empty attribute source (git 2.40+, so the work tree's
+    .gitattributes selects nothing) or blank drivers for every name found in the attributes and config."""
+    args = ["-c", "core.hooksPath=" + _hooks_dir(), "--no-pager"]
+    if _git_has_attr_source():
+        args.insert(0, "--attr-source=" + EMPTY_TREE)
+    else:
+        n = _driver_names(path)
+        for name in sorted(n["filter"]):
+            for k in ("clean", "smudge", "process"):
+                args += ["-c", f"filter.{name}.{k}="]
+        for name in sorted(n["merge"]):
+            args += ["-c", f"merge.{name}.driver="]
+        for name in sorted(n["diff"]):
+            args += ["-c", f"diff.{name}.textconv=", "-c", f"diff.{name}.command="]
+    return args
+
+
 def git(path, *args, timeout=TIMEOUT, safe=True):
-    """(returncode, stdout bytes, stderr text) of `git -C path ...`; returncode None when git can't run."""
-    argv = ["git", "-C", path] + (list(SAFE) if safe else []) + list(args)
+    """(returncode, stdout bytes, stderr text) of `git -C path ...`; returncode None when git can't run.
+    Also None, without running anything, when the repo's own config would make git start a program
+    (see unsafe_config): the agent can write that file."""
+    why = unsafe_config(path)
+    if why:
+        return None, b"", f"git was not run: the repository config sets {why}"
+    argv = ["git", "-C", path] + _neutral(path) + (list(SAFE) if safe else []) + list(args)
     try:
         r = subprocess.run(argv, capture_output=True, timeout=timeout, env=_env(), stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None, b"", ""
+    # The agent can rewrite the config while git starts (a window no scan closes); report it if it did.
+    why = unsafe_config(path)
+    if why:
+        return None, b"", f"git was not run: the repository config sets {why}"
     return r.returncode, r.stdout[:MAX_OUT], r.stderr.decode("utf-8", "replace").strip()
 
 

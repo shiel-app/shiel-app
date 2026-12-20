@@ -614,12 +614,15 @@
   function finishReturn() {
     const q = new URLSearchParams(location.search);
     if (!q.has("cx_auth")) return;
-    const ok = q.get("cx_auth") === "ok", error = q.get("cx_error") || "", id = q.get("cx_id") || "";
+    // cx_error comes from the URL, so show it only as a short quoted detail under fixed copy, never as Shiel's own words
+    const detail = String(q.get("cx_error") || "").replace(/\s+/g, " ").trim();
+    const error = detail && detail.length <= 140 && !/https?:|www\.|\w\.(com|net|org|io|dev|app|co|xyz|ru|cn)\b|[<>]/i.test(detail) ? detail : "";
+    const ok = q.get("cx_auth") === "ok", id = (q.get("cx_id") || "").slice(0, 64);
     history.replaceState(null, "", location.pathname + location.hash);
     load().then(() => {
       const s = serverById(id);
       if (ok) toast(`${s?.title || "The app"} is connected.`);
-      else toast(error || "The sign-in didn't finish.", { error: true, ms: 7000 });
+      else toast(error ? `The sign-in didn't finish. The provider said: "${error}"` : "The sign-in didn't finish.", { error: true, ms: 7000 });
       if (shown) { if (detailId && detailId === id) renderDetail(); else setTab("yours"); }
     });
   }

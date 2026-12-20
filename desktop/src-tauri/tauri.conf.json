@@ -41,7 +41,7 @@
     "updater": {
       "pubkey": "REPLACED_AT_BUILD_TIME",
       "endpoints": [
-        "https://github.com/shiel-app/shiel-app/releases/latest/download/latest.json"
+        "https://github.com/shiel-app/shiel-app/releases/download/updates/latest.json"
       ],
       "windows": {
         "installMode": "passive"

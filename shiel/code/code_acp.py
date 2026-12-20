@@ -406,6 +406,36 @@ def _jsonable(o):
     return o.as_dict() if isinstance(o, code_policy.Intent) else str(o)
 
 
+def purge_agent_files(agent_home, sids):
+    """Deletes what an agent keeps for its own sessions under `agent_home` (its HOME): any file or folder named
+    for a session id, or the id plus an extension (Claude Code's projects/*/<id>.jsonl, file-history/<id>, ...).
+    Never follows links or leaves the folder. Returns the paths removed."""
+    ids = {s for s in (str(x or "") for x in sids) if len(s) >= 8 and re.fullmatch(r"[A-Za-z0-9_-]+", s)}
+    root = os.path.realpath(agent_home)
+    removed = []
+    if not ids or not os.path.isdir(root):
+        return removed
+    for cur, dirs, files in os.walk(root, followlinks=False):
+        depth = os.path.relpath(cur, root).count(os.sep) + (0 if cur == root else 1)
+        keep = []
+        for name in dirs + files:
+            base = name.split(".", 1)[0]
+            path = os.path.join(cur, name)
+            if base in ids and (name == base or name.startswith(base + ".")):
+                try:
+                    if os.path.isdir(path) and not os.path.islink(path):
+                        shutil.rmtree(path, ignore_errors=True)
+                    else:
+                        os.unlink(path)
+                    removed.append(path)
+                except OSError:
+                    pass
+            elif name in dirs and name not in ("node_modules", ".git") and depth < 6:
+                keep.append(name)
+        dirs[:] = keep
+    return removed
+
+
 class Journal:
     """Frames of each session, on disk, bounded; and each session's meta (owner, project, title)."""
     CHUNKS = ("message_chunk", "thought_chunk", "user_chunk")
@@ -929,11 +959,21 @@ class AcpAdapter:
             s = self.sessions.pop(sid, None)
         if s and s.rpc:
             s.rpc.stop("delete")
+        self._purge(sid)
         try:
             self.journal.delete(sid)
         except ValueError:
             return False
         return True
+
+    def _purge(self, sid):
+        """Removes the agent's own copy of a deleted session (its transcript and state under the account's agent HOME)."""
+        try:
+            m = self.journal.meta(sid) or {}
+            sids = [m.get("agent_sid"), *(m.get("old_agent_sids") or [])]
+            purge_agent_files(os.path.join(self.home(m.get("owner") or "local"), "home"), sids)
+        except (OSError, ValueError):
+            pass
 
     def _restart(self, s):
         """Starts a stopped session's process again and picks the session up (resume, else load)."""
@@ -1330,10 +1370,11 @@ class AcpAdapter:
                        "intent": self.normalize(merged)})
 
     def _exited(self, s, rpc, key, code):
-        self.pool.release(key)
         self.journal.flush(s.sid)
         if s.rpc is not rpc:
+            # A newer process owns the pool slot now; releasing here would uncount it.
             return
+        self.pool.release(key)
         s.rpc = None
         self._cleanup(s)
         why = rpc.why

@@ -46,6 +46,8 @@ DEFAULT_POLICY = {
     "max_slot_cache_gb": 16,
     "use_llama_router": False,
     "safety_margin_gb": None,
+    "gpu_lease_ttl_s": 300,      # a heartbeating GPU lease expires this long after its last renewal
+    "gpu_lease_max_s": 21600,    # a GPU lease with no heartbeat expires this long after it was taken
 }
 
 UPSTREAM_LIST_TTL = 60.0   # seconds between background reads of an external server's model list (no models.json)
@@ -294,7 +296,7 @@ def _read_gguf_kv_and_facts(path):
                 kv = res.get("kv") or {}
                 facts = gguf_header.model_facts(kv, file_bytes=total)
                 return kv, facts
-    except (OSError, gguf_header.NotGGUF, ValueError, struct.error):
+    except (OSError, ValueError, struct.error, RecursionError, MemoryError, TypeError, OverflowError):
         return None, None
     return None, None
 
@@ -690,6 +692,21 @@ def _read_json(path):
         return {}
 
 
+def _read_json_strict(path):
+    """Read a JSON object file. Returns (data, error): error is None, or a short reason when the
+    file is unreadable, not valid JSON (with line and column) or not an object."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as e:
+        return {}, f"line {e.lineno} col {e.colno}: {e.msg}"
+    except (OSError, ValueError) as e:
+        return {}, str(e) or e.__class__.__name__
+    if not isinstance(data, dict):
+        return {}, "top level is not a JSON object"
+    return data, None
+
+
 def _stat_sig(path):
     try:
         st = os.stat(path)
@@ -911,6 +928,7 @@ class RegistryStore:
         self._policy = dict(DEFAULT_POLICY)
         self._warnings = []
         self._loaded = False
+        self._config_error = None   # why models.json can't be parsed right now; None when it can
         self._server_models = _ServerModels()
         self._server = None     # (url, api_key) of the fallback's external server, whose models it adds
         self.reload(force=True)
@@ -975,10 +993,14 @@ class RegistryStore:
 
         warnings = []
         for row in items:
-            spec = ModelSpec.from_dict(row)
-            if not spec.id:
+            try:
+                spec = ModelSpec.from_dict(row)
+                if not spec.id:
+                    continue
+                estimate_model_memory(spec, catalog=cat, policy=policy)
+            except (ValueError, TypeError, OverflowError) as e:
+                warnings.append(f"model {row.get('id') or row.get('name') or '?'}: {e}; skipped")
                 continue
-            estimate_model_memory(spec, catalog=cat, policy=policy)
             models[spec.id] = spec
             warnings.extend(spec.warnings)
 
@@ -1107,8 +1129,16 @@ class RegistryStore:
             if self._loaded and not force and sig == self._sig:
                 return False
             cat = self._load_catalog()
+            self._config_error = None
             if sig[0] == "models":
-                data = _read_json(self.config_path)
+                data, err = _read_json_strict(self.config_path)
+                if err:
+                    # Keep serving what was loaded before; don't wipe the registry over a typo.
+                    self._config_error = err
+                    self._warnings = [f"models.json is invalid: {err}"]
+                    self._sig = sig
+                    self._loaded = True
+                    return True
                 models, aliases, policy, warnings = self._parse_models_payload(data, cat)
             else:
                 models, aliases, policy, warnings = self._synthesize_fallback(cat)
@@ -1124,6 +1154,8 @@ class RegistryStore:
     def save(self, data=None):
         """Atomically persist registry configuration to `models.json` and reload."""
         with self._lock:
+            if data is None and self._config_error:
+                raise ValueError(f"models.json is invalid ({self._config_error}); fix it before saving")
             from_providers = {mid for mid, spec in self._models.items() if spec.provider}
             if data is None:
                 payload = {
@@ -1166,8 +1198,11 @@ class RegistryStore:
         """
         model_id, adapter_id = str(model_id or ""), str(adapter_id or "")
         with self._lock:
+            self.reload()
             if not os.path.exists(self.config_path):
                 raise ValueError("models.json does not exist yet")
+            if self._config_error:
+                raise ValueError(f"models.json is invalid ({self._config_error}); fix it first")
             data = _read_json(self.config_path)
             raw_models = data.get("models")
             row = None
@@ -1200,6 +1235,8 @@ class RegistryStore:
                 raise KeyError(f"Unknown model {model_id!r}")
             if not os.path.exists(self.config_path):
                 raise ValueError("models.json does not exist yet")
+            if self._config_error:
+                raise ValueError(f"models.json is invalid ({self._config_error}); fix it first")
             data = _read_json(self.config_path)
             raw_aliases = data.get("aliases")
             if not isinstance(raw_aliases, dict):
@@ -1233,6 +1270,14 @@ class RegistryStore:
         with self._lock:
             self.reload()
             return dict(self._policy)
+
+    def is_stack_local(self, spec):
+        """True for a model that exists only because setup's stack.json was read (no models.json) and that the
+        broker would have to launch itself (not external, not a provider's). Setup already runs that server,
+        with its own flags, so a request for it goes to the running upstream and never starts a second copy."""
+        if spec is None or getattr(spec, "provider", None) or spec.engine == "external":
+            return False
+        return not os.path.exists(self.config_path)
 
     def default_model_id(self):
         with self._lock:

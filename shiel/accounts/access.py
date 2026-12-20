@@ -13,6 +13,8 @@ class "admin": /api/admin, /api/auth/admin, model engine edits, stdio connector 
 403 (not 401) because the web app and the desktop gateway treat every 401 as "signed out".
 
 webui.json keys (all optional):
+  "behind_proxy":         false  true: no request counts as local (set it when a same-host reverse proxy
+                                 forwards to Shiel without X-Forwarded-For); setup then needs the token
   "code_reauth":          "remote" (default) | "always" (loopback too) | "off"
   "require_2fa":          "privileged" (default: admins and Code users) | "all" | "off"
   "code_reauth_idle_min": 15     Code routes: minutes since the last gated request
@@ -67,8 +69,12 @@ def headers_are_local(headers):
     return not any(headers.get(hd) for hd in PROXY_HEADERS)
 
 
-def request_is_local(h):
-    """True only for a direct request from this computer (rules above). h: the request handler."""
+def request_is_local(h, cfg=None):
+    """True only for a direct request from this computer (rules above). h: the request handler.
+    cfg: webui.json; "behind_proxy": true makes every request remote, for a same-host reverse proxy
+    that rewrites Host and adds no forwarding header (a stock nginx proxy_pass to 127.0.0.1)."""
+    if cfg and cfg.get("behind_proxy") is True:
+        return False
     peer = (getattr(h, "client_address", None) or ("",))[0]
     return peer_is_loopback(peer) and headers_are_local(h.headers) and host_is_loopback(h.headers.get("Host"))
 

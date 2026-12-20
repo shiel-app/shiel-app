@@ -45,10 +45,21 @@
     return new Promise((resolve) => {
       const d = el("dialog", "dlg stepup-dlg");
       const f = el("form", "dlg-card"); f.method = "dialog"; f.noValidate = true;
-      const head = el("h2", "dlg-title", opts.title || ""); head.id = `stepT${++uid}`;
-      d.setAttribute("aria-labelledby", head.id); d.setAttribute("role", "dialog");
-      f.append(head);
-      if (opts.message) f.append(el("p", "dlg-msg", opts.message));
+      d.setAttribute("role", "dialog");
+      if (opts.title) {
+        const head = el("h2", "dlg-title", opts.title); head.id = `stepT${++uid}`;
+        d.setAttribute("aria-labelledby", head.id);
+        f.append(head);
+      } else {
+        // No heading to point at: name the dialog directly instead of pointing at a missing heading.
+        d.setAttribute("aria-label", opts.message || (opts.fields && opts.fields[0] && opts.fields[0].label) || "Dialog");
+        ++uid;
+      }
+      if (opts.message) {
+        const msg = el("p", "dlg-msg", opts.message); msg.id = `stepM${uid}`;
+        d.setAttribute("aria-describedby", msg.id);
+        f.append(msg);
+      }
 
       const inputs = {};
       if (opts.build) opts.build(f);

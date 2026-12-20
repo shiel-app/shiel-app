@@ -269,6 +269,18 @@ def _default_http_fn(
         return 0, {"error": str(exc)}
 
 
+_LOG_ROTATE_BYTES = 20 * 1024 * 1024
+
+
+def _rotate_log(log_path: str, max_bytes: int = _LOG_ROTATE_BYTES) -> None:
+    """Move a log past `max_bytes` to `<log_path>.1`, replacing any earlier one."""
+    try:
+        if os.path.getsize(log_path) > max_bytes:
+            os.replace(log_path, log_path + ".1")
+    except OSError:
+        pass
+
+
 def _default_popen_fn(
     argv: list[str],
     *,
@@ -278,7 +290,8 @@ def _default_popen_fn(
 ) -> subprocess.Popen[Any]:
     """Spawn a background engine subprocess with merged environment.
 
-    Output goes to `log_path` (appended) when given, else is discarded.
+    Output goes to `log_path` (appended) when given, else is discarded. A log
+    over 20 MB is first moved to `<log_path>.1` (one generation kept).
     """
     proc_env = os.environ.copy()
     if env:
@@ -287,6 +300,7 @@ def _default_popen_fn(
     if log_path:
         try:
             os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+            _rotate_log(log_path)
             out = open(log_path, "ab")  # noqa: SIM115 - the child keeps its own copy
         except OSError:
             out = subprocess.DEVNULL

@@ -43,9 +43,10 @@ import html
 import json
 import os
 import re
+import sqlite3
 
 from shiel.importers import importer
-from shiel.importers.importer import ImportProblem, clip, columns, open_sqlite, tables
+from shiel.importers.importer import ImportProblem, clip, columns, open_sqlite, reraise_interrupt, tables
 
 SOURCE = "openwebui"
 LABEL = "Open WebUI"
@@ -56,6 +57,7 @@ SKIP_NAMES = {"config.json", "package.json", "package-lock.json", "litellm_confi
 MAX_BRANCH_CHATS = 50               # per source chat
 MAX_DEPTH = 20                      # versions nested inside versions
 MAX_INLINE = 25 * 1024 * 1024       # an image kept inside the chat itself (data: URL)
+MAX_CHAT_JSON = 64 * 1024 * 1024    # one chat's JSON in an export array, read into memory at once
 MAX_TEXT = 4 * 1024 * 1024          # extracted text kept beside a file
 REASONING_TAGS = [("<think>", "</think>"), ("<thinking>", "</thinking>"), ("<reason>", "</reason>"),
                   ("<reasoning>", "</reasoning>"), ("<thought>", "</thought>"), ("<Thought>", "</Thought>"),
@@ -819,9 +821,11 @@ def _json_array(path):
             except json.JSONDecodeError:
                 if eof:
                     raise
-                if len(buf) - pos > 512 * 1024 * 1024:
-                    raise ImportProblem("One chat in this export is over 512 MB, so the export can't be read.") from None
-                more(max(step, len(buf)))    # a big chat: read on, doubling, until it parses
+                left = len(buf) - pos
+                if left > MAX_CHAT_JSON:
+                    raise ImportProblem("One chat in this export is over 64 MB, so the export can't be read.") from None
+                # a big chat: read on, doubling, but never past the ceiling
+                more(min(max(step, left), MAX_CHAT_JSON - left + 1))
                 continue
             pos = end
             yield obj
@@ -942,6 +946,9 @@ def _find_uploads(root, db):
 def _rows(con, sql, args=()):
     try:
         return [dict(r) for r in con.execute(sql, args)]
+    except sqlite3.OperationalError as e:
+        reraise_interrupt(e)    # a stopped or runaway query ends the import; other errors are a layout we don't know
+        return []
     except Exception:   # noqa: BLE001  (sqlite3 errors from an unfamiliar layout)
         return []
 

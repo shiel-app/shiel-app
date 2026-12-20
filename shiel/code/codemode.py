@@ -20,7 +20,7 @@ Which agents are on (webui.json; without it only "qwen", as before):
                      api_models_from + /v1, else http://127.0.0.1:8081/v1), with the owner's own key
   "code_model_key_path": optional private file containing the credential for code_model_api; when set,
                          unreadable or empty files fail closed rather than issuing a local key
-  "code_sandbox":    how ACP agent processes are sandboxed (code_sandbox.py, docs/linux.md §7)
+  "code_sandbox":    how ACP agent processes are sandboxed (code_sandbox.py)
   "code_subagents":  {"enabled": true, "max_parallel": 2, "slots": 2}: the scout/builder/checker subagent roles
                      and how many run at once (code_subagents.py)
 
@@ -40,7 +40,10 @@ check as sessions and branches) and are open only to the emails in `code_users` 
 ("*" means every signed-in account), or to the local account when Cloudflare Access is off. A session belongs to the account that
 created it (store.code_sessions): only its owner sees and works in it; admins see every session,
 may watch one, and may adopt or assign one with no owner on record. code_max_mode caps the
-permission mode of non-admins (code_policy.max_mode). POST sessions/<sid>/answer takes
+permission mode of non-admins (code_policy.max_mode). Non-admins add a folder project only inside
+`code_project_roots` (a list of folders in webui.json; unset means GitHub repos only); admins may add any folder
+in the home folder (a setup with no admin configured keeps every account unrestricted). A GitHub clone uses the host's `gh` sign-in for admins only: other accounts use their
+connected GitHub token, or clone anonymously (public repos). POST sessions/<sid>/answer takes
 {requestId, allow[, answers, reply, scope]}: scope "session" (with allow) also lets later requests like this
 one go ahead for the live session when the permission frame carried allow_session_label (400 if it isn't
 eligible). See code_bridge.py for how sessions
@@ -116,7 +119,7 @@ _models_lock = threading.Lock()
 _models_cache = {"key": None, "ts": 0.0, "items": None}
 _MODELS_TTL = 15.0
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,120}$")
-SUPPORTED_AGENTS = ("native", "claude")   # support tiers (docs/reference.md); every other agent is experimental
+SUPPORTED_AGENTS = ("native", "claude")   # support tiers (see README "Supported platforms"); every other agent is experimental
 
 
 def configure(cfg, store, home=None, reopen=False, notifier=None, github_token=None, connectors_fn=None, slash_fn=None):
@@ -232,9 +235,18 @@ def set_strong_check(fn):
     _strong_check = fn
 
 
-def _sandbox_off_refused(h, patch):
-    """True after answering 403 reauth_required when `patch` turns the sandbox off without a fresh step-up."""
-    if not (isinstance(patch, dict) and patch.get("sandbox") is False) or _strong_check is None:
+def _sandbox_off_refused(h, patch, admin=True):
+    """True after answering 403 when `patch` turns the sandbox off and the caller may not.
+
+    An account that isn't an admin may not unless webui.json's code_sandbox.allow_user_disable is true
+    (this holds in every auth mode, unlike the step-up check). Otherwise, when a step-up check is set, it
+    must pass (403 reauth_required without a fresh second factor)."""
+    if not (isinstance(patch, dict) and patch.get("sandbox") is False):
+        return False
+    if not admin and not code_sandbox.settings(_cfg)["allow_user_disable"]:
+        h._json(403, {"error": "Only an admin can turn the sandbox off."})
+        return True
+    if _strong_check is None:
         return False
     res = _strong_check(h)
     if not res:
@@ -622,6 +634,18 @@ def _read_model_key(path):
         return None
 
 
+def _may_have_api_key(owner):
+    """Whether this account may hold a normal external API key: can_api / api_users, or an admin
+    (api_key_viewers) who sees the shared key anyway."""
+    try:
+        if api_keys.allowed(owner, _cfg):
+            return True
+    except Exception:
+        return False
+    viewers = _cfg.get("api_key_viewers")
+    return isinstance(viewers, list) and owner.strip().lower() in {str(v).strip().lower() for v in viewers}
+
+
 def _agent_model_key(owner):
     """Use an explicitly provisioned model key, or the owner's server-issued key.
 
@@ -631,7 +655,12 @@ def _agent_model_key(owner):
     if "code_model_key_path" in _cfg:
         return _read_model_key(_cfg.get("code_model_key_path"))
     try:
-        return api_keys.KeyFile(api_keys.PATH).get_or_issue(owner or "local")["key"]
+        kf = api_keys.KeyFile(api_keys.PATH)
+        # An account without API access must not get a reusable external key out of its agent's
+        # environment: it gets a key that only works from this machine (api_proxy refuses it elsewhere).
+        if owner and not _may_have_api_key(owner):
+            return kf.get_or_issue_internal(owner)["key"]
+        return kf.get_or_issue(owner or "local")["key"]
     except (OSError, ValueError, KeyError):
         return None
 
@@ -1139,7 +1168,28 @@ def _git(path, *args):
     return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
 
 
+_REPO_TTL = 5.0
+_repo_cache = {}
+_repo_cache_lock = threading.Lock()
+
+
 def repo_info(path):
+    """Cached for a few seconds per real path: see _repo_info."""
+    key = os.path.realpath(path)
+    now = time.monotonic()
+    with _repo_cache_lock:
+        hit = _repo_cache.get(key)
+        if hit and now - hit[0] < _REPO_TTL:
+            return dict(hit[1])
+    info = _repo_info(path)
+    with _repo_cache_lock:
+        if len(_repo_cache) > 200:
+            _repo_cache.clear()
+        _repo_cache[key] = (time.monotonic(), info)
+    return dict(info)
+
+
+def _repo_info(path):
     """{"repo": "owner/name" for a GitHub remote (else the remote's last part), "branch": ...}, None when not a repo."""
     url = _git(path, "config", "--get", "remote.origin.url")
     repo = None
@@ -1185,17 +1235,24 @@ def _env():
                 GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1")
 
 
-def add_repo(repo, run=subprocess.run, register=None, owner=None, token=None):
-    """Starts cloning a GitHub repo into its own container folder, private to owner. Returns the job."""
+def add_repo(repo, run=subprocess.run, register=None, owner=None, token=None, host_gh=None):
+    """Starts cloning a GitHub repo into its own container folder, private to owner. Returns the job.
+
+    host_gh says whether the clone may use the host's own `gh` sign-in when the account has no token of
+    its own. The route passes True only for admins; other accounts clone anonymously (public repos) or
+    with their connected GitHub token. None means the single-user case: allowed when there is no owner."""
     owner = store_mod.owner_key(owner) if owner else None
+    if host_gh is None:
+        host_gh = owner is None
     key = (owner, repo.lower())
     with _lock:
         records = _records()
-        for p in projects():
-            access = project_access(p, records)
-            if (is_container(p) and (owner is None or access["owner"] == owner or access["legacy"])
-                    and (repo_info(p).get("repo") or "").lower() == repo.lower()):
-                raise ValueError(f"{repo} is already added.")
+        mine = [p for p in projects() if is_container(p)
+                and (owner is None or (a := project_access(p, records))["owner"] == owner or a["legacy"])]
+    for p in mine:   # git runs outside the lock: it can be slow
+        if (repo_info(p).get("repo") or "").lower() == repo.lower():
+            raise ValueError(f"{repo} is already added.")
+    with _lock:
         if key in _clones and _clones[key]["state"] == "cloning":
             return _clones[key]
         root = containers_root()
@@ -1206,15 +1263,19 @@ def add_repo(repo, run=subprocess.run, register=None, owner=None, token=None):
             root = os.path.join(root, "account-" + hashlib.sha256(owner.encode("utf-8")).hexdigest())
         os.makedirs(root, mode=0o700, exist_ok=True)
         dest = os.path.join(root, f"{repo.replace('/', '-')}-{secrets.token_hex(3)}")
-        job = _clones[key] = {"repo": repo, "path": dest, "state": "cloning", "error": None, "owner": owner}
+        job = _clones[key] = {"repo": repo, "path": dest, "state": "cloning", "error": None, "owner": owner,
+                                      "host_gh": bool(host_gh)}
     threading.Thread(target=_clone, args=(job, run, register or _register, token), daemon=True, name="code-clone").start()
     return job
 
 
 def _clone(job, run, register, token=None):
     repo, dest = job["repo"], job["path"]
-    gh = _tool("gh")
+    gh = _tool("gh") if job.get("host_gh", True) or token else None   # the host's gh login is for admins only
     env = _env()
+    if not token and not gh:
+        # anonymous clone: also keep the host's stored git credentials (keychain, credential store) out of it
+        env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="credential.helper", GIT_CONFIG_VALUE_0="")
     if token:
         # the connected account's token, for this one clone: through git's environment config, so it
         # is never in the command line or written into the repo's .git/config
@@ -1232,7 +1293,10 @@ def _clone(job, run, register, token=None):
         ok, err = False, [str(e)]
     if not ok:
         shutil.rmtree(dest, ignore_errors=True)
-        job.update(state="error", error=(err[0] if err else "git clone failed")[:300])
+        msg = (err[0] if err else "git clone failed")[:300]
+        if not token and not job.get("host_gh", True):
+            msg = (msg + " Connect GitHub in Settings to clone private repos.")[:340]
+        job.update(state="error", error=msg)
         return
     if gh and not token:   # a connected account's clone must not inherit the host's gh identity
         run(["git", "-C", dest, "config", "credential.https://github.com.helper", ""], capture_output=True, timeout=10)
@@ -1699,7 +1763,7 @@ def handle(h, method, path, query, email, owner, read_json):
             session_prefs, prefs_err = _validate_prefs_patch(body.get("prefs"))
             if prefs_err:
                 return h._json(400, {"error": prefs_err}) or True
-            if _sandbox_off_refused(h, session_prefs):
+            if _sandbox_off_refused(h, session_prefs, admin):
                 return True
             try:
                 s = hub().open_new(p, session_prefs, ceiling_for(email), agent, owner=owner,
@@ -1817,7 +1881,7 @@ def handle(h, method, path, query, email, owner, read_json):
                         p_patch, p_err = _validate_prefs_patch(body["prefs"])
                         if p_err:
                             return h._json(400, {"error": p_err}) or True
-                        if _sandbox_off_refused(h, p_patch):
+                        if _sandbox_off_refused(h, p_patch, admin):
                             return True
                         hub().set_prefs(sid, p_patch)
                     focus = compaction.code_command(text) if text else None
@@ -1837,7 +1901,7 @@ def handle(h, method, path, query, email, owner, read_json):
                     patch, err = _validate_prefs_patch(body)
                     if err:
                         return h._json(400, {"error": err}) or True
-                    if _sandbox_off_refused(h, patch):
+                    if _sandbox_off_refused(h, patch, admin):
                         return True
                     if patch.get("project"):
                         _session(sid, patch["project"], admin, owner)
@@ -1881,7 +1945,8 @@ def handle(h, method, path, query, email, owner, read_json):
             if not repo:
                 return h._json(400, {"error": "Enter a GitHub repository like owner/name, or its github.com link."}) or True
             try:
-                job = add_repo(repo, owner=owner, token=_github_token(owner) if _github_token else None)
+                job = add_repo(repo, owner=owner, token=_github_token(owner) if _github_token else None,
+                               host_gh=admin)
             except ValueError as e:
                 return h._json(409, {"error": str(e)}) or True
             return h._json(202, {"repo": job["repo"], "state": job["state"]}) or True
@@ -2012,7 +2077,7 @@ def _status(h, admin=True, max_mode="full", mine=None, owner=None):
                   "projects": projs, "people": people if any(x["manage"] for x in projs) or admin else [],
                   "me": owner,
                   "host": socket.gethostname(),
-                  "cloning": [{k: v for k, v in j.items() if k != "owner"} for j in _clones.values()
+                  "cloning": [{k: v for k, v in j.items() if k not in ("owner", "host_gh")} for j in _clones.values()
                               if admin or j.get("owner") in (None, owner)],
                   "sandbox": (dict(box.describe(), agents=acp, daemon_covered=False) if admin
                               else _public_sandbox(box)),
@@ -2076,6 +2141,15 @@ def _put_name(h, body, owner, admin):
     return h._json(200, {"path": p, "label": name or None})
 
 
+def project_roots():
+    """Real paths of webui.json `code_project_roots`: the folders non-admin accounts may add as projects
+    (admins may add any folder in the home folder). Unset or empty: non-admins add GitHub repos only."""
+    roots = _cfg.get("code_project_roots")
+    if isinstance(roots, str):
+        roots = [roots]
+    return [os.path.realpath(os.path.expanduser(r)) for r in roots or [] if isinstance(r, str) and r.strip()]
+
+
 def _put_projects(h, paths, owner=None, admin=True):
     """Saves the folder projects an account sees: new ones become its own (private), removed ones must
     be its own (or it's an admin); projects it can't see, GitHub repos and Shiel's folder stay."""
@@ -2092,27 +2166,44 @@ def _put_projects(h, paths, owner=None, admin=True):
         real = os.path.realpath(os.path.expanduser(p))
         if real not in clean:
             clean.append(real)
-    cur = projects()
-    recs = _records()
-    real_cur = [os.path.realpath(p) for p in cur]
-    seen = [os.path.realpath(p) for p in cur if not special(p) and can_see(p, owner, admin, recs)]
-    removed = [p for p in seen if p not in clean]
-    added = [p for p in clean if p not in real_cur]
-    keep = [r for r, p in zip(real_cur, cur) if r not in removed and not special(p)]
-    final = list(dict.fromkeys(keep + added))
-    for a in final:   # Qwen Code won't start with one project inside another
-        for b in final:
-            if a != b and os.path.commonpath([a, b]) == a:
-                return h._json(400, {"error": f"{b} is inside {a}. Projects can't be inside each other."})
-    final += [r for r, p in zip(real_cur, cur) if special(p) and os.path.isdir(p)]
-    for p in removed:
-        if not can_manage(p, owner, admin, recs):
-            return h._json(403, {"error": f"{os.path.basename(p)} is shared with you; only its owner or an admin "
-                                          "can remove it."})
-    _save_projects(final)
-    for p in added:
-        _set_access(p, owner if owner is not None else None, [] if owner is not None else [EVERYONE])
-    for p in removed:
-        _forget_access(p)
+    roots = project_roots()
+    def apply():
+        cur = projects()
+        recs = _records()
+        real_cur = [os.path.realpath(p) for p in cur]
+        seen = [os.path.realpath(p) for p in cur if not special(p) and can_see(p, owner, admin, recs)]
+        removed = [p for p in seen if p not in clean]
+        added = [p for p in clean if p not in real_cur]
+        no_admins = not _cfg.get("admins") and not (_cfg.get("auth_mode") or "").strip()   # nobody to ask, as in can_manage
+        if not admin and not no_admins:   # other accounts may only add folders inside the roots an admin allowed
+            for p in added:
+                if not code_policy.inside_roots(p, roots):
+                    return 403, {"error": f"{p}: Only admins can add folders from outside the allowed "
+                                                  "project folders (code_project_roots)."}
+        keep = [r for r, p in zip(real_cur, cur) if r not in removed and not special(p)]
+        final = list(dict.fromkeys(keep + added))
+        mine_ok = {r for r, p in zip(real_cur, cur) if can_see(p, owner, admin, recs)} | set(added)
+        _visible = lambda r: r in mine_ok  # noqa: E731
+        for a in final:   # Qwen Code won't start with one project inside another
+            for b in final:
+                if a != b and os.path.commonpath([a, b]) == a:
+                    if admin or (_visible(a) and _visible(b)):
+                        return 400, {"error": f"{b} is inside {a}. Projects can't be inside each other."}
+                    return 400, {"error": "That folder overlaps another project."}   # no paths of ones the caller can't see
+        final += [r for r, p in zip(real_cur, cur) if special(p) and os.path.isdir(p)]
+        for p in removed:
+            if not can_manage(p, owner, admin, recs):
+                return 403, {"error": f"{os.path.basename(p)} is shared with you; only its owner or an admin "
+                                              "can remove it."}
+        _save_projects(final)
+        for p in added:
+            _set_access(p, owner if owner is not None else None, [] if owner is not None else [EVERYONE])
+        for p in removed:
+            _forget_access(p)
+        return 200, final
+    with _lock:   # read-modify-write of projects.json: a clone finishing or another save must not be lost
+        status, final = apply()
+    if status != 200:
+        return h._json(status, final)
     _restart_service()
     h._json(200, {"projects": [p for p in final if not special(p) and can_see(p, owner, admin)]})

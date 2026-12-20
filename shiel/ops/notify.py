@@ -38,6 +38,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import hostos
 
@@ -47,6 +48,9 @@ PRESENCE_S = 45                # a page counts as in use this long after its las
 KEEP_DONE_S = 3 * 86400        # unseen finished items are kept this long
 KEEP_SEEN_S = 3600             # ...seen ones this long (so other devices catch up)
 MAX_SUBS = 12                  # per account
+MAX_PRESENCE = 32              # device keys remembered per account
+SEND_THREADS = 4               # pushes in flight at once, so one hung endpoint can't hold up the rest
+SEND_TIMEOUT_S = 5
 WAIT_S = 25
 # Push services we post to; anything else would let a page make the server call any URL.
 PUSH_HOSTS = (".push.apple.com", ".googleapis.com", ".mozilla.com", ".mozaws.net", ".notify.windows.com")
@@ -83,14 +87,23 @@ def _public_raw(pub):
 
 
 def load_vapid(path=VAPID_PATH):
-    """(private key, public key as base64url). Made and saved on first use."""
+    """(private key, public key as base64url). Made and saved on first use (file missing). Any other
+    read error (permissions, descriptor limits) raises, so a transient failure can't replace the key
+    every subscription was made with; a file that exists but is unreadable as a key is kept as
+    vapid.json.bad before a new key is made."""
     from cryptography.hazmat.primitives import serialization
     ec = _ec()
     try:
         with open(path) as f:
             d = json.load(f)
         key = serialization.load_pem_private_key(d["private_pem"].encode(), None)
-    except (OSError, ValueError, KeyError):
+    except FileNotFoundError:
+        key = None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        os.replace(path, path + ".bad")
+        sys.stderr.write(f"notify: {path} was unreadable; kept as {path}.bad and made a new key\n")
+        key = None
+    if key is None:
         key = ec.generate_private_key(ec.SECP256R1())
         pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                 serialization.NoEncryption()).decode()
@@ -178,6 +191,7 @@ class Notifier:
         self.sender = sender or self._post
         self.q = queue.Queue()
         self._load()
+        self.pool = ThreadPoolExecutor(max_workers=SEND_THREADS, thread_name_prefix="push-send")
         threading.Thread(target=self._worker, daemon=True, name="push").start()
 
     # -- persistence
@@ -345,10 +359,17 @@ class Notifier:
     def present(self, owner, device, active):
         with self.cond:
             d = self.presence.setdefault(owner, {})
+            now = time.time()
             if active:
-                d[str(device)[:64]] = time.time()
+                for k in [k for k, t in d.items() if now - t >= PRESENCE_S]:
+                    del d[k]
+                d[str(device)[:64]] = now
+                while len(d) > MAX_PRESENCE:
+                    del d[min(d, key=d.get)]
             else:
                 d.pop(str(device)[:64], None)
+                if not d:
+                    self.presence.pop(owner, None)
 
     def in_use(self, owner):
         now = time.time()
@@ -420,16 +441,21 @@ class Notifier:
 
     def _worker(self):
         while True:
-            owner, s, msg = self.q.get()
-            try:
-                status = self.sender(s, msg)
-            except Exception as e:  # noqa: BLE001  (one device must not stop the others)
-                sys.stderr.write(f"notify: push failed: {type(e).__name__}: {e}\n")
-                continue
-            if status in (404, 410):       # the device unsubscribed or the subscription expired
-                self.unsubscribe(owner, s["endpoint"])
-            elif status and status >= 400:
-                sys.stderr.write(f"notify: push service answered {status} for {urllib.parse.urlsplit(s['endpoint']).hostname}\n")
+            item = self.q.get()
+            self.pool.submit(self._send_one, *item)
+
+    def _send_one(self, owner, s, msg):
+        try:
+            status = self.sender(s, msg)
+        except Exception as e:  # noqa: BLE001  (one device must not stop the others)
+            sys.stderr.write(f"notify: push failed: {type(e).__name__}: {e}\n")
+            return
+        # 404/410: the device unsubscribed or the subscription expired. 401/403: it was made with
+        # another VAPID key; the page subscribes again with the current one.
+        if status in (401, 403, 404, 410):
+            self.unsubscribe(owner, s["endpoint"])
+        elif status and status >= 400:
+            sys.stderr.write(f"notify: push service answered {status} for {urllib.parse.urlsplit(s['endpoint']).hostname}\n")
 
     def _post(self, s, msg):
         key, pub = self.vapid()
@@ -440,7 +466,7 @@ class Notifier:
             "Content-Type": "application/octet-stream",
             "Authorization": f"vapid t={vapid_jwt(key, s['endpoint'], subject)}, k={pub}"})
         try:
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with urllib.request.urlopen(req, timeout=SEND_TIMEOUT_S) as r:
                 return r.status
         except urllib.error.HTTPError as e:
             return e.code
@@ -497,6 +523,8 @@ def handle(h, method, path, query, owner, n, read_json):
             return h._json(200, {"key": n.vapid()[1]}) or True
         except ImportError:
             return h._json(503, {"error": "Notifications need the cryptography package on the server (pip install cryptography)."}) or True
+        except OSError:
+            return h._json(503, {"error": "The notification key could not be read. Try again."}) or True
     if method == "POST" and path == "/api/push/subscribe":
         b = body()
         if b is None:

@@ -12,16 +12,22 @@
 #   --port <num>       Port for the Setup Wizard (default 8099)
 #   --app-dir <path>   Install directory (default ~/.local/share/shiel-app)
 #
-# Re-running it updates an existing install to SHIEL_REPO_BRANCH (a branch or a tag); venv, models,
-# bin, data and jobs are kept. `shiel update` does this for the newest release.
+# By default it installs the newest published release (the same channel `shiel update` follows):
+# the newest stable tag, or the newest pre-release while only betas exist. If GitHub's release list
+# can't be read it falls back to the tip of main and says so. SHIEL_REPO_BRANCH=<branch or tag>
+# overrides this. Re-running it updates an existing install to that ref; venv, models, bin, data
+# and jobs are kept.
 set -euo pipefail
 
 REPO_OWNER="${SHIEL_REPO_OWNER:-shiel-app}"
 REPO_NAME="${SHIEL_REPO_NAME:-shiel-app}"
-REPO_BRANCH="${SHIEL_REPO_BRANCH:-main}"
+REPO_BRANCH="${SHIEL_REPO_BRANCH:-}"   # empty: the newest release tag (see resolve_default_ref)
 APP_DIR="${SHIEL_APP_DIR:-$HOME/.local/share/shiel-app}"
 LOCAL_BIN="$HOME/.local/bin"
+ORIG_PATH="$PATH"   # before we prepend $LOCAL_BIN below: the shell-profile step needs the user's own PATH
 
+EXPLICIT_APP_DIR=0
+[[ -n "${SHIEL_APP_DIR:-}" ]] && EXPLICIT_APP_DIR=1
 BOOTSTRAP_ONLY=0
 SKIP_NODE=0
 NO_OPEN=0
@@ -35,7 +41,7 @@ while [[ $# -gt 0 ]]; do
     --no-open)        NO_OPEN=1; shift ;;
     --listen)         LISTEN="${2:?missing value for --listen}"; shift 2 ;;
     --port)           PORT="${2:?missing value for --port}"; shift 2 ;;
-    --app-dir)        APP_DIR="${2:?missing value for --app-dir}"; shift 2 ;;
+    --app-dir)        APP_DIR="${2:?missing value for --app-dir}"; EXPLICIT_APP_DIR=1; shift 2 ;;
     -h|--help)
       sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
@@ -85,9 +91,28 @@ if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
 USE_SCRIPT_DIR=0
+# <!-- in-place-guard -->
+# A ZIP unpacked in Downloads, Desktop or Documents is easy to move or delete, and macOS may deny
+# background services access to it, so install to the default folder instead. A git checkout, an
+# explicit --app-dir / SHIEL_APP_DIR, or SHIEL_INSTALL_IN_PLACE=1 keeps the old behavior.
+in_place_is_fragile() {
+  [[ "$(uname -s)" == "Darwin" ]] || return 1
+  [[ -e "$1/.git" ]] && return 1
+  [[ "${SHIEL_INSTALL_IN_PLACE:-}" == "1" ]] && return 1
+  case "$1" in
+    "$HOME/Downloads"|"$HOME/Downloads/"*|"$HOME/Desktop"|"$HOME/Desktop/"*|"$HOME/Documents"|"$HOME/Documents/"*) return 0 ;;
+  esac
+  return 1
+}
+# <!-- /in-place-guard -->
 if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/server.py" && -f "$SCRIPT_DIR/setup_server.py" ]]; then
-  APP_DIR="$SCRIPT_DIR"
-  USE_SCRIPT_DIR=1
+  if in_place_is_fragile "$SCRIPT_DIR"; then
+    # An explicit install dir (--app-dir / SHIEL_APP_DIR) or the default is used instead of this folder.
+    printf '    %s is easy to move or delete; installing to %s instead.\n' "$SCRIPT_DIR" "$APP_DIR" >&2
+  else
+    APP_DIR="$SCRIPT_DIR"
+    USE_SCRIPT_DIR=1
+  fi
 fi
 APP_DIR="${APP_DIR%/}"
 
@@ -202,6 +227,28 @@ update_git_checkout() {
 
 # curl with retries for flaky networks (--retry-all-errors needs curl 7.71+; older curls get --retry only).
 CURL_RETRY=(--retry 5 --retry-delay 3)
+
+# Pick the ref to install when SHIEL_REPO_BRANCH is unset. <!-- default-ref -->
+# GitHub's /releases/latest skips pre-releases, so read the releases list (newest first) and take the
+# first stable v<X.Y.Z> tag, else the first pre-release tag. No jq: tag_name values are pulled out of
+# the JSON with grep/sed. Falls back to main when the lookup fails or finds no usable tag.
+resolve_default_ref() {
+  [[ -n "$REPO_BRANCH" ]] && return 0
+  local json tags tag
+  json="$(curl -fsSL --max-time 20 "${CURL_RETRY[@]}" -H 'Accept: application/vnd.github+json' \
+    "https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases?per_page=20" 2>/dev/null)" || json=""
+  tags="$(printf '%s' "$json" | tr ',' '\n' | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\(v[0-9][0-9.]*\(-[0-9A-Za-z.]*\)\{0,1\}\)".*/\1/p')"
+  tag="$(printf '%s\n' "$tags" | grep -E '^v[0-9]+(\.[0-9]+)*$' | head -n 1 || true)"
+  [[ -n "$tag" ]] || tag="$(printf '%s\n' "$tags" | grep -E '^v[0-9]' | head -n 1 || true)"
+  if [[ -n "$tag" ]]; then
+    REPO_BRANCH="$tag"
+    note "Installing the newest release, $tag."
+  else
+    REPO_BRANCH="main"
+    note "Could not read the release list from GitHub; installing the latest development version (main) instead."
+  fi
+}
+# <!-- /default-ref -->
 if curl --help all 2>/dev/null | grep -q -- '--retry-all-errors'; then CURL_RETRY+=(--retry-all-errors); fi
 
 # Download $REPO_BRANCH as an archive and put its code into $APP_DIR. On an existing install the
@@ -237,6 +284,7 @@ install_archive() {
 if [[ "$USE_SCRIPT_DIR" == "1" ]]; then
   say "Using Shiel folder at $APP_DIR"
 else
+  resolve_default_ref
   # Avoid triggering macOS's Xcode Command Line Tools dialog on bare `git` stubs
   HAS_REAL_GIT=0
   if command -v git >/dev/null 2>&1; then
@@ -429,12 +477,31 @@ exec "$VENV_PY" -I "$APP_DIR/shielctl.py" "\$@"
 EOF
 chmod +x "$LOCAL_BIN/shiel"
 
-# Ensure ~/.local/bin is in user's shell profile if not already present
-for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
-  if [[ -f "$rc" ]] && ! grep -q '\.local/bin' "$rc" 2>/dev/null; then
-    printf '\n# Shiel CLI\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$rc"
+# Make `shiel` reachable from new terminals. <!-- path-setup -->
+# Skipped when the user's own PATH (ORIG_PATH) already has $LOCAL_BIN. The profile is chosen from
+# $SHELL and created if missing (a fresh Mac has no ~/.zshrc).
+setup_shell_path() {
+  case ":$ORIG_PATH:" in *":$LOCAL_BIN:"*) return 0 ;; esac
+  local line='export PATH="$HOME/.local/bin:$PATH"' rc="" shname
+  shname="$(basename "${SHELL:-}")"
+  case "$shname" in
+    zsh)  rc="$HOME/.zshrc" ;;
+    bash) if [[ -f "$HOME/.bashrc" ]]; then rc="$HOME/.bashrc"
+          elif [[ -f "$HOME/.bash_profile" ]]; then rc="$HOME/.bash_profile"
+          else rc="$HOME/.profile"; fi ;;
+    fish) mkdir -p "$HOME/.config/fish/conf.d"
+          rc="$HOME/.config/fish/conf.d/shiel.fish"
+          line='fish_add_path "$HOME/.local/bin"' ;;
+    *)    rc="$HOME/.profile" ;;
+  esac
+  if [[ ! -f "$rc" ]] || ! grep -q '\.local/bin' "$rc" 2>/dev/null; then
+    printf '\n# Shiel CLI\n%s\n' "$line" >> "$rc"
   fi
-done
+  note "Open a new Terminal to use 'shiel', or run: export PATH=\"\$HOME/.local/bin:\$PATH\""
+  note "Until then, run $LOCAL_BIN/shiel"
+}
+# <!-- /path-setup -->
+setup_shell_path
 
 echo "ok" > "$STATUS_FILE"
 release_bootstrap_lock

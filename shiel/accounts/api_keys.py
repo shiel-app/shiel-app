@@ -11,6 +11,11 @@ Keys live in ~/.config/shiel/api-keys.json (SHIEL_API_KEYS overrides), readable 
 this Mac user: {"accounts": {"email": {"key": "qk-...", "created": unix time}}}.
 server.py writes it, api_proxy.py rereads it when it changes.
 
+Code mode also keeps "internal" keys in the same file, {"internal": {"email": {"key", "created"}}},
+for accounts that may not have an API key of their own (no can_api / api_users). They are never
+listed, shown, pruned or issued from Settings, and api_proxy.py accepts them only from a direct
+loopback client (never through the Cloudflare tunnel), so an agent that leaks one gains nothing outside this machine.
+
 From a terminal:
   venv/bin/python -m shiel.accounts.api_keys list             accounts with a key
   venv/bin/python -m shiel.accounts.api_keys revoke EMAIL     delete an account's key (it can make a new one
@@ -83,6 +88,7 @@ class KeyFile:
         self._lock = threading.Lock()
         self._stamp = None
         self._by_digest = {}
+        self._internal = set()
 
     # -- file
     def _read(self):
@@ -127,10 +133,33 @@ class KeyFile:
     def get_or_issue(self, email):
         return self.get(email) or self.issue(email)
 
+    def get_or_issue_internal(self, email):
+        """The account's loopback-only key for Code mode agents (made on first use), apart from its Settings key."""
+        email = _norm(email)
+        if not email:
+            raise ValueError("No account.")
+        with self._lock:
+            doc = self._read()
+            inner = doc.get("internal")
+            if not isinstance(inner, dict):
+                inner = doc["internal"] = {}
+            entry = inner.get(email)
+            if not (isinstance(entry, dict) and isinstance(entry.get("key"), str)):
+                entry = inner[email] = {"key": PREFIX + secrets.token_urlsafe(32), "created": int(time.time())}
+                self._write(doc)
+            return dict(entry)
+
+    def is_internal(self, key):
+        """Whether a key (already checked with lookup) is an internal, loopback-only one."""
+        with self._lock:
+            return bool(key) and _digest(key) in self._internal
+
     def revoke(self, email):
         with self._lock:
             doc = self._read()
             gone = doc["accounts"].pop(_norm(email), None) is not None
+            if isinstance(doc.get("internal"), dict) and doc["internal"].pop(_norm(email), None) is not None:
+                gone = True
             if gone:
                 self._write(doc)
         return gone
@@ -163,11 +192,18 @@ class KeyFile:
                 stamp = None
             if stamp != self._stamp:
                 try:
-                    accounts = self._read()["accounts"] if stamp else {}
+                    doc = self._read() if stamp else {"accounts": {}}
                 except RuntimeError:
-                    accounts = {}   # a broken file lets no account key in
+                    doc = {"accounts": {}}   # a broken file lets no account key in
+                accounts = doc["accounts"]
+                inner = doc.get("internal") if isinstance(doc.get("internal"), dict) else {}
                 self._by_digest = {_digest(v["key"]): e for e, v in accounts.items()
                                    if isinstance(v, dict) and isinstance(v.get("key"), str)}
+                self._internal = set()
+                for e, v in inner.items():
+                    if isinstance(v, dict) and isinstance(v.get("key"), str):
+                        self._by_digest[_digest(v["key"])] = e
+                        self._internal.add(_digest(v["key"]))
                 self._stamp = stamp
             return self._by_digest.get(_digest(key))
 

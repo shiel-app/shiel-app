@@ -74,8 +74,15 @@ APPROVAL_WAIT_S = 900
 IDLE_CLOSE_S = 600
 ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 SAFE_PATH = re.compile(r"^[\w.@+-]+(?:/[\w.@+ -]+)*$")
-READ_VERBS = ("get", "list", "search", "read", "fetch", "find", "query", "resolve", "describe", "view", "show",
-              "lookup", "retrieve", "ask", "explain", "check", "count", "browse", "summarize")
+READ_VERBS = ("get", "list", "search", "read", "fetch", "find", "query", "describe", "view", "show",
+              "lookup", "retrieve", "explain", "count", "browse", "summarize")
+# A tool whose name has any of these words changes something (get_or_create_user, find_and_replace), even
+# when it starts with a read verb. Only used when the server gives no readOnlyHint / destructiveHint.
+WRITE_WORDS = frozenset((
+    "create", "update", "delete", "remove", "add", "send", "write", "put", "patch", "replace", "merge", "rename",
+    "resolve", "execute", "exec", "kill", "drop", "clear", "reset", "upload", "import", "publish", "approve",
+    "assign", "archive", "restore", "invite", "submit", "cancel", "edit", "save", "commit", "deploy", "grant",
+    "revoke", "and", "or"))
 SKILL_NAME_CHARS = 64           # the agentskills SKILL.md limits
 SKILL_DESC_CHARS = 1024
 BUILTIN_SKILLS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills")
@@ -94,6 +101,10 @@ DRAFT_SECTIONS = ("When to use", "Steps", "Pitfalls", "Check your work")
 OUTSIDE_TOOLS = {"web_search": "web", "fetch_url": "web", "find_tools": "apps", "call_tool": "apps"}
 
 
+class _Refused(Exception):
+    """Internal: a tool call got a plain HTTP 403 (not a sign-in problem)."""
+
+
 class ConnectorError(Exception):
     pass
 
@@ -101,6 +112,17 @@ class ConnectorError(Exception):
 def slug(text, fallback="item"):
     s = re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-")[:40]
     return s or fallback
+
+
+class ServerEntry(dict):
+    """A code_exports "mcp_servers" entry. It serializes as a plain dict (other agents write it into their own
+    MCP config), and carries what only Shiel's native Code client needs as attributes: allow_private (the
+    owner may reach private-network servers, as in Chat mode) and cwd (a stdio server's working folder)."""
+
+    def __init__(self, data, allow_private=False, cwd=None):
+        super().__init__(data)
+        self.allow_private = bool(allow_private)
+        self.cwd = cwd
 
 
 def account_dir(data_dir, owner):
@@ -139,8 +161,8 @@ def is_read_only(tool):
         return True
     if ann.get("destructiveHint") is True or ann.get("readOnlyHint") is False:
         return False
-    first = re.split(r"[_\-.\s]|(?<=[a-z])(?=[A-Z])", str(tool.get("name") or ""))[0].lower()
-    return first in READ_VERBS
+    words = [w.lower() for w in re.split(r"[_\-.\s]|(?<=[a-z])(?=[A-Z])", str(tool.get("name") or "")) if w]
+    return bool(words) and words[0] in READ_VERBS and not WRITE_WORDS.intersection(words)
 
 
 # ---------------------------------------------------------------- skills written from a chat
@@ -343,6 +365,7 @@ class Connectors:
         self.notifier = notifier
         self.sessions = {}            # (owner, id) -> mcp_client.Session
         self.sessions_lock = threading.Lock()
+        self._refresh_locks = {}
         self.oauth_pending = {}       # state -> {...}
         self.drafts = {}              # draft id -> {owner, key, done (Event), result, error, at}: "Save as a skill"
         self.drafts_lock = threading.Lock()
@@ -647,9 +670,9 @@ class Connectors:
                     p["servers"] = [x for x in p["servers"] if x != sid]
                     self.db.execute("UPDATE connector_plugins SET doc=? WHERE owner=? AND id=?", (json.dumps(p), owner, p["id"]))
 
-    def _spec(self, doc, secret):
+    def _spec(self, owner, doc, secret):
         if doc.get("stdio"):
-            cwd = os.path.join(account_dir(self.data_dir, doc["_owner"]), "stdio", doc["id"])
+            cwd = os.path.join(account_dir(self.data_dir, owner), "stdio", doc["id"])
             os.makedirs(cwd, mode=0o700, exist_ok=True)
             return {"transport": "stdio", "command": doc["stdio"]["command"], "args": doc["stdio"].get("args") or [],
                     "env": secret.get("env") or {}, "cwd": cwd}
@@ -665,21 +688,29 @@ class Connectors:
     def _session(self, owner, email, sid):
         """An open session for a server, refreshing an expired OAuth token first."""
         key = (owner, sid)
+        doc, secret = self._server(owner, sid, with_secret=True)
+        if doc and doc.get("stdio") and not self.can_stdio(email):
+            # Rights were removed after the server was saved: stop it and refuse to run it.
+            with self.sessions_lock:
+                old = self.sessions.pop(key, None)
+            if old:
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            raise ConnectorError("Running servers on this machine needs admin approval.")
         with self.sessions_lock:
             s = self.sessions.get(key)
         if s:
             return s
-        doc, secret = self._server(owner, sid, with_secret=True)
         if not doc:
             raise ConnectorError("No such server.")
         oauth = secret.get("oauth") or {}
         tok = oauth.get("tokens")
         if tok and tok.get("expires_at") and tok["expires_at"] < time.time() and tok.get("refresh_token"):
             self._refresh_token(owner, email, doc, secret)
-        doc["_owner"] = owner
-        s, used = mcp_client.open_any(self._spec(doc, secret), self.can_private(email))
+        s, used = mcp_client.open_any(self._spec(owner, doc, secret), self.can_private(email))
         if not doc.get("transport") and not doc.get("stdio"):
-            doc.pop("_owner", None)
             doc["transport"] = used
             self._save_server(owner, doc)
         with self.sessions_lock:
@@ -691,22 +722,47 @@ class Connectors:
         return s
 
     def _refresh_token(self, owner, email, doc, secret):
-        oauth = secret.get("oauth") or {}
-        try:
-            oauth["tokens"] = mcp_oauth.refresh(oauth["meta"], oauth["client"], oauth["tokens"], self.can_private(email))
-        except (mcp_oauth.OAuthError, KeyError) as e:
-            oauth.pop("tokens", None)
+        """Refreshes an OAuth token. One refresh per server at a time: a second caller that finds newer tokens
+        already stored uses them (servers that rotate refresh tokens refuse a second use of the old one).
+        A network error or a 5xx from the sign-in server keeps the stored login (ConnectorError); only a
+        definitive refusal drops the tokens and raises AuthRequired."""
+        with self._refresh_lock(owner, doc["id"]):
+            _, stored = self._server(owner, doc["id"], with_secret=True)
+            stored_tokens = ((stored or {}).get("oauth") or {}).get("tokens") or {}
+            old_tokens = ((secret.get("oauth") or {}).get("tokens")) or {}
+            if (stored_tokens and stored_tokens != old_tokens and stored_tokens.get("access_token")
+                    and not (stored_tokens.get("expires_at") and stored_tokens["expires_at"] < time.time() + 30)):
+                secret["oauth"] = stored["oauth"]
+                return
+            oauth = secret.get("oauth") or {}
+            try:
+                oauth["tokens"] = mcp_oauth.refresh(oauth["meta"], oauth["client"], oauth["tokens"], self.can_private(email))
+            except mcp_oauth.OAuthTransient as e:
+                raise ConnectorError("Couldn't reach the sign-in server to renew this app's login. Try again in a moment.") from e
+            except (mcp_oauth.OAuthError, KeyError) as e:
+                oauth.pop("tokens", None)
+                secret["oauth"] = oauth
+                self._save_server(owner, {k: v for k, v in doc.items() if k != "_owner"}, secret)
+                raise AuthRequired(401, "") from e
             secret["oauth"] = oauth
             self._save_server(owner, {k: v for k, v in doc.items() if k != "_owner"}, secret)
-            raise AuthRequired(401, "") from e
-        secret["oauth"] = oauth
-        self._save_server(owner, {k: v for k, v in doc.items() if k != "_owner"}, secret)
+
+    def _refresh_lock(self, owner, sid):
+        with self.sessions_lock:
+            return self._refresh_locks.setdefault((owner, sid), threading.Lock())
 
     def _drop_session(self, owner, sid):
         with self.sessions_lock:
             s = self.sessions.pop((owner, sid), None)
         if s:
             threading.Thread(target=s.close, daemon=True).start()
+
+    @staticmethod
+    def _close_quietly(s):
+        try:
+            s.close()
+        except Exception:
+            pass
 
     def _idle_loop(self):
         while True:
@@ -715,11 +771,8 @@ class Connectors:
             with self.sessions_lock:
                 idle = [k for k, s in self.sessions.items() if now - s.used > IDLE_CLOSE_S]
                 gone = [self.sessions.pop(k) for k in idle]
-            for s in gone:
-                try:
-                    s.close()
-                except Exception:
-                    pass
+            for s in gone:   # off this thread: a session stuck on a silent server must not stall the reaper
+                threading.Thread(target=self._close_quietly, args=(s,), daemon=True, name="mcp-close").start()
             for st in [k for k, v in list(self.oauth_pending.items()) if now - v["at"] > 900]:
                 self.oauth_pending.pop(st, None)
 
@@ -1233,31 +1286,49 @@ class Connectors:
 
     # ------------------------------------------------------------ for the model
     def code_exports(self, owner):
-        """MCP servers and skill/plugin directories for Code mode agents (such as ClaudeAdapter)."""
+        """MCP servers and skill/plugin directories for Code mode agents (such as ClaudeAdapter).
+        An OAuth token that has expired (or is about to) is refreshed first, when a refresh token exists.
+        Entries are ServerEntry dicts: native Code uses their allow_private and cwd attributes."""
         if not owner:
             return {"mcp_servers": {}, "plugin_dirs": []}
+        email = None if owner == "local" else owner     # owner keys are lowercased emails (store.owner_key)
+        private = bool(self.can_private(email))
         mcp_servers = {}
         for s in self._servers(owner):
             if not s.get("enabled"):
                 continue
+            if s.get("stdio") and not self.can_stdio(email):
+                continue        # the account lost its right to run commands on this machine
             _, secret = self._server(owner, s["id"], with_secret=True)
-            spec = self._spec(s, secret or {})
+            tok = ((secret or {}).get("oauth") or {}).get("tokens") or {}
+            if tok.get("refresh_token") and tok.get("expires_at") and tok["expires_at"] < time.time() + 60:
+                # The agent reads this token once at launch, so hand it a fresh one.
+                # Best effort: call the refresh directly and save only on success, so a refused or
+                # failed refresh never drops the stored login (unlike _refresh_token).
+                try:
+                    oauth = secret["oauth"]
+                    oauth["tokens"] = mcp_oauth.refresh(oauth["meta"], oauth["client"], oauth["tokens"], private)
+                    doc = self._server(owner, s["id"])
+                    self._save_server(owner, {k: v for k, v in doc.items() if k != "_owner"}, secret)
+                except Exception:
+                    _, secret = self._server(owner, s["id"], with_secret=True)
+            spec = self._spec(owner, s, secret or {})
             sid = str(s.get("id") or s.get("title") or "").strip()
             if not sid:
                 continue
             if spec.get("transport") == "stdio" and spec.get("command"):
-                mcp_servers[sid] = {
+                mcp_servers[sid] = ServerEntry({
                     "type": "stdio",
                     "command": spec["command"],
                     "args": list(spec.get("args") or []),
                     "env": dict(spec.get("env") or {}),
-                }
+                }, private, spec.get("cwd"))
             elif spec.get("url"):
-                mcp_servers[sid] = {
+                mcp_servers[sid] = ServerEntry({
                     "type": "sse" if spec.get("transport") == "sse" else "http",
                     "url": spec["url"],
                     "headers": dict(spec.get("headers") or {}),
-                }
+                }, private, None)
         plugin_dirs = []
         skills = []
         for sk in self._skills(owner):
@@ -1377,6 +1448,9 @@ class Connectors:
             try:
                 res = self._session(owner, email, sid).call_tool(tname, args)
             except McpError as e:
+                if isinstance(e, AuthRequired) and e.status == 403 and not e.www:
+                    # A plain 403 on one call is a per-resource or scope refusal, not a dead login
+                    raise _Refused() from e
                 if isinstance(e, AuthRequired):
                     _, secret = self._server(owner, sid, with_secret=True)
                     if ((secret.get("oauth") or {}).get("tokens") or {}).get("refresh_token"):
@@ -1385,11 +1459,18 @@ class Connectors:
                         res = self._session(owner, email, sid).call_tool(tname, args)
                     else:
                         raise
-                elif "Couldn't reach" in str(e) or "session" in str(e).lower():
+                elif e.never_sent or (tool.get("read_only") and "Couldn't reach" in str(e)):
+                    # Re-send only when the request provably never ran (or can't change anything). Any other
+                    # failure may have run an approved action already: report it instead of repeating it.
                     self._drop_session(owner, sid)
                     res = self._session(owner, email, sid).call_tool(tname, args)
                 else:
+                    if "Couldn't reach" in str(e):
+                        self._drop_session(owner, sid)
                     raise
+        except _Refused:
+            return (f"Error: {doc['title']} refused this action (HTTP 403). The saved login may not have permission for it.",
+                    {**ui, "ok": False, "error": "permission denied"})
         except AuthRequired:
             doc = self._server(owner, sid)
             doc.update(status="needs_auth", error="Sign in again to use this app.")

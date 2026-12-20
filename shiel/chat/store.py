@@ -12,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import threading
 import time
@@ -22,6 +23,8 @@ from shiel.chat import vault as obsidian
 CHAT_ID = re.compile(r"^[A-Za-z0-9_-]{4,40}$")
 FILE_ID = re.compile(r"^[A-Za-z0-9_-]{8,40}$")
 MAX_CHAT_BYTES = 24 * 1024 * 1024
+FILE_QUOTA_BYTES = 2 * 1024 ** 3      # uploads one account may keep (Store.file_quota; 0 = no limit)
+MIN_FREE_BYTES = 256 * 1024 ** 2      # uploads are refused once the data disk has less than this free
 MAX_SETTINGS_BYTES = 256 * 1024
 MEMORY_CHARS = 300
 MAX_MEMORIES = 200
@@ -160,6 +163,10 @@ class Conflict(Exception):
         self.current = current
 
 
+class Gone(Exception):
+    """put_chat: the client edited a saved chat (base_rev > 0) that no longer exists (deleted elsewhere)."""
+
+
 def owner_key(email):
     return (email or "local").strip().lower()
 
@@ -170,9 +177,17 @@ def _archived_at(doc):
     return float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and at > 0 else 0.0
 
 
+class StorageFull(ValueError):
+    """An upload would take an account past its storage allowance, or the disk is nearly full.
+    The message is for the person."""
+
+
 class Store:
     def __init__(self, root, *, vault_root=None):
         self.root = root
+        self.file_quota = FILE_QUOTA_BYTES   # bytes of uploads per account; the server sets it from "upload_quota_mb"
+        self._owner_locks = {}               # owner -> RLock held while that account's vault folder is read or written
+        self._owner_locks_guard = threading.Lock()
         self.vault_root = Path(vault_root) if vault_root else Path(root) / "vaults"
         self._vault_failed = {}   # owner -> when ensure_vault last failed (retried after 5 minutes)
         os.makedirs(root, mode=0o700, exist_ok=True)
@@ -252,14 +267,22 @@ class Store:
             self.db.execute("ALTER TABLE chats ADD COLUMN profile TEXT")
         # archived: when (ms) the chat was put away, 0 while it is in the sidebar
         if "archived" not in [r[1] for r in self.db.execute("PRAGMA table_info(chats)")]:
-            self.db.execute("ALTER TABLE chats ADD COLUMN archived REAL NOT NULL DEFAULT 0")
-            for owner, cid, raw in self.db.execute("SELECT owner, id, doc FROM chats").fetchall():
-                try:
-                    at = json.loads(raw).get("archived")
-                except ValueError:
-                    continue
-                if isinstance(at, (int, float)) and at > 0:
-                    self.db.execute("UPDATE chats SET archived=? WHERE owner=? AND id=?", (at, owner, cid))
+            # one transaction (DDL is transactional in SQLite): killed midway, the column is gone too and
+            # the migration runs again, instead of leaving it present with the backfill half done
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.execute("ALTER TABLE chats ADD COLUMN archived REAL NOT NULL DEFAULT 0")
+                for owner, cid, raw in self.db.execute("SELECT owner, id, doc FROM chats").fetchall():
+                    try:
+                        at = json.loads(raw).get("archived")
+                    except ValueError:
+                        continue
+                    if isinstance(at, (int, float)) and at > 0:
+                        self.db.execute("UPDATE chats SET archived=? WHERE owner=? AND id=?", (at, owner, cid))
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
         # Code sessions from before other agents: all Qwen Code's
         if "agent" not in [r[1] for r in self.db.execute("PRAGMA table_info(code_sessions)")]:
             self.db.execute("ALTER TABLE code_sessions ADD COLUMN agent TEXT NOT NULL DEFAULT 'qwen'")
@@ -373,13 +396,18 @@ class Store:
         archived chats, for the Archive page's cards. The snippet is the first reply (else the first
         message), with markdown marks taken out."""
         with self.lock:
-            rows = self.db.execute("SELECT doc FROM chats WHERE owner=? AND archived>0", (owner,)).fetchall()
+            ids = [r[0] for r in self.db.execute("SELECT id FROM chats WHERE owner=? AND archived>0", (owner,))]
         out = {}
-        for (raw,) in rows:
+        for cid in ids:      # one chat at a time: a chat can be megabytes and an account can have hundreds
+            with self.lock:
+                row = self.db.execute("SELECT doc FROM chats WHERE owner=? AND id=? AND archived>0", (owner, cid)).fetchone()
+            if not row:
+                continue
             try:
-                doc = json.loads(raw)
+                doc = json.loads(row[0])
             except ValueError:
                 continue
+            del row
             msgs = [m for m in (doc.get("messages") or []) if isinstance(m, dict)]
             users = [m for m in msgs if m.get("role") == "user"]
             first = next((m.get("content") for m in msgs if m.get("role") == "assistant" and isinstance(m.get("content"), str)
@@ -413,7 +441,8 @@ class Store:
 
     def put_chat(self, owner, doc, base_rev):
         """Saves a client's version of a chat. base_rev is the revision it was edited from
-        (None/0 for a new chat). Raises Conflict(current) when the stored chat has moved on."""
+        (None/0 for a new chat). Raises Conflict(current) when the stored chat has moved on, and Gone when
+        base_rev says the client had saved it but it was deleted since (it is not silently recreated)."""
         if not isinstance(doc, dict) or not CHAT_ID.match(str(doc.get("id", ""))):
             raise ValueError("bad chat id")
         if not isinstance(doc.get("messages"), list):
@@ -423,6 +452,8 @@ class Store:
         doc["updated"] = doc.get("updated") or time.time() * 1000
         with self.lock:
             cur = self.get_chat(owner, doc["id"])
+            if cur is None and (base_rev or 0) > 0:
+                raise Gone()
             if cur is not None and (base_rev or 0) != cur["rev"]:
                 raise Conflict(cur)
             return self._write(owner, doc, (cur["rev"] if cur else 0) + 1)
@@ -438,16 +469,55 @@ class Store:
             return self._write(owner, cur, cur["rev"] + 1)
 
     def delete_chat(self, owner, chat_id):
+        """Deletes a chat, and the uploads only it used (a file another chat, a profile or a routine
+        still refers to is kept)."""
         with self.lock:
+            row = self.db.execute("SELECT doc FROM chats WHERE owner=? AND id=?", (owner, chat_id)).fetchone()
+            mine = self._files_in(owner, row[0]) if row else []
             self.db.execute("DELETE FROM chats WHERE owner=? AND id=?", (owner, chat_id))
             self.db.execute("DELETE FROM chat_msgs WHERE owner=? AND chat_id=?", (owner, chat_id))
             self.db.execute("DELETE FROM chat_index WHERE owner=? AND chat_id=?", (owner, chat_id))
+            for fid in mine:
+                if not self._file_in_use(owner, fid):
+                    self.delete_file(owner, fid)
 
     def delete_all_chats(self, owner):
+        """Deletes every chat of the account and its uploads, except files a profile or routine uses."""
         with self.lock:
             self.db.execute("DELETE FROM chats WHERE owner=?", (owner,))
             self.db.execute("DELETE FROM chat_msgs WHERE owner=?", (owner,))
             self.db.execute("DELETE FROM chat_index WHERE owner=?", (owner,))
+            for (fid,) in self.db.execute("SELECT id FROM files WHERE owner=?", (owner,)).fetchall():
+                if not self._file_in_use(owner, fid):
+                    self.delete_file(owner, fid)
+
+    def _files_in(self, owner, raw):
+        """The ids of this account's uploads that the JSON text raw mentions."""
+        ids = [r[0] for r in self.db.execute("SELECT id FROM files WHERE owner=?", (owner,))]
+        return [fid for fid in ids if fid in raw]
+
+    def _file_in_use(self, owner, fid):
+        """True if a chat, the settings (profile files) or a routine of the account still names the upload."""
+        for sql in ("SELECT 1 FROM chats WHERE owner=? AND instr(doc, ?)>0 LIMIT 1",
+                    "SELECT 1 FROM settings WHERE owner=? AND instr(doc, ?)>0 LIMIT 1",
+                    "SELECT 1 FROM routines WHERE owner=? AND instr(doc, ?)>0 LIMIT 1"):
+            if self.db.execute(sql, (owner, fid)).fetchone():
+                return True
+        return False
+
+    def delete_file(self, owner, fid):
+        """Removes an upload's row and its bytes and extracted text from disk. True if it existed."""
+        if not FILE_ID.match(fid or ""):
+            return False
+        with self.lock:
+            cur = self.db.execute("DELETE FROM files WHERE owner=? AND id=?", (owner, fid))
+        d = self._owner_dir(owner)
+        for name in (fid, fid + ".txt"):
+            try:
+                os.unlink(os.path.join(d, name))
+            except OSError:
+                pass
+        return cur.rowcount > 0
 
     # ------------------------------------------------------------ cross-chat search
     def index_chat(self, owner, doc):
@@ -501,7 +571,13 @@ class Store:
             progressed = False
             for owner, cid in rows:
                 with self.lock:
-                    doc = self.get_chat(owner, cid)
+                    try:
+                        doc = self.get_chat(owner, cid)
+                    except ValueError:   # a row whose JSON can't be read: mark it and move on
+                        self.db.execute("INSERT INTO chat_index(owner, chat_id, hash) VALUES(?,?,?) ON CONFLICT(owner, chat_id) "
+                                        "DO UPDATE SET hash=excluded.hash", (owner, cid, INDEX_VERSION + ":failed"))
+                        done += 1
+                        continue
                     if doc is None:
                         continue
                     if self.index_chat(owner, doc):
@@ -728,19 +804,27 @@ class Store:
             return None
 
     # ------------------------------------------------------------ memories (per account and profile)
+    def _owner_lock(self, owner):
+        """The lock that serializes one account's reads and writes of its vault folder. Never taken
+        while waiting for self.lock inside it, so a vault on a stalled disk holds up only its own
+        account, not every request."""
+        with self._owner_locks_guard:
+            return self._owner_locks.setdefault(owner, threading.RLock())
+
     def list_memories(self, owner, profile):
-        with self.lock:
-            vault = self.vault(owner)
-            if vault:
+        vault = self.vault(owner)
+        if vault:
+            with self._owner_lock(owner):
                 return vault.memories(profile)[:MAX_MEMORIES]
+        with self.lock:
             rows = self.db.execute("SELECT id, text, created FROM memories WHERE owner=? AND profile=? ORDER BY id",
                                    (owner, profile)).fetchall()
         return [{"id": r[0], "text": r[1], "created": r[2]} for r in rows]
 
     def get_memory(self, owner, profile, mid):
+        if self.vault(owner):
+            return next((m for m in self.list_memories(owner, profile) if m["id"] == mid), None)
         with self.lock:
-            if self.vault(owner):
-                return next((m for m in self.list_memories(owner, profile) if m["id"] == mid), None)
             r = self.db.execute("SELECT id, text, created FROM memories WHERE owner=? AND profile=? AND id=?",
                                 (owner, profile, mid)).fetchone()
         return {"id": r[0], "text": r[1], "created": r[2]} if r else None
@@ -751,6 +835,21 @@ class Store:
         if not text:
             raise ValueError("the memory is empty")
         key = text.lower()
+        vault = self.vault(owner)
+        if vault:
+            with self._owner_lock(owner):
+                mems = vault.memories(profile)[:MAX_MEMORIES]
+                for m in mems:
+                    if m["text"].lower() == key:
+                        return m
+                if len(mems) >= MAX_MEMORIES:
+                    raise ValueError(f"memory is full ({MAX_MEMORIES} notes); forget something first")
+                memory = {"id": (1 << 48) + secrets.randbits(48), "text": text, "created": time.time()}
+                try:
+                    vault.save_memory(profile, memory)
+                except FileExistsError:
+                    raise obsidian.VaultError("A conflicting memory was saved. Please try again.") from None
+                return memory
         with self.lock:
             mems = self.list_memories(owner, profile)
             for m in mems:
@@ -759,31 +858,27 @@ class Store:
             if len(mems) >= MAX_MEMORIES:
                 raise ValueError(f"memory is full ({MAX_MEMORIES} notes); forget something first")
             now = time.time()
-            vault = self.vault(owner)
-            if vault:
-                memory = {"id": (1 << 48) + secrets.randbits(48), "text": text, "created": now}
-                try:
-                    vault.save_memory(profile, memory)
-                except FileExistsError:
-                    raise obsidian.VaultError("A conflicting memory was saved. Please try again.") from None
-                return memory
             cur = self.db.execute("INSERT INTO memories(owner, profile, text, created) VALUES(?,?,?,?)",
                                   (owner, profile, text, now))
         return {"id": cur.lastrowid, "text": text, "created": now}
 
     def delete_memory(self, owner, profile, mid):
+        vault = self.vault(owner)
+        removed = False
+        if vault:
+            with self._owner_lock(owner):
+                removed = vault.remove_memory(profile, mid)
         with self.lock:
-            vault = self.vault(owner)
-            removed = vault.remove_memory(profile, mid) if vault else False
             cur = self.db.execute("DELETE FROM memories WHERE owner=? AND profile=? AND id=?", (owner, profile, mid))
-            return removed or cur.rowcount > 0
+        return removed or cur.rowcount > 0
 
     def clear_memories(self, owner, profile):
-        with self.lock:
-            vault = self.vault(owner)
-            if vault:
+        vault = self.vault(owner)
+        if vault:
+            with self._owner_lock(owner):
                 for memory in vault.memories(profile):
                     vault.remove_memory(profile, memory["id"])
+        with self.lock:
             self.db.execute("DELETE FROM memories WHERE owner=? AND profile=?", (owner, profile))
 
     # ------------------------------------------------------------ proposals (waiting for the user's OK)
@@ -1218,6 +1313,19 @@ class Store:
         return d
 
     def save_file(self, owner, name, mime, kind, data, meta=None, text=None):
+        """Stores an upload. StorageFull (a ValueError with a message for the person) if it would take the
+        account past file_quota or leave the disk under MIN_FREE_BYTES."""
+        if self.file_quota:
+            with self.lock:
+                used = self.db.execute("SELECT COALESCE(SUM(size), 0) FROM files WHERE owner=?", (owner,)).fetchone()[0]
+            if used + len(data) > self.file_quota:
+                raise StorageFull("Storage full. Delete old chats to free space.")
+        try:
+            free = shutil.disk_usage(self.files_dir).free
+        except OSError:
+            free = None
+        if free is not None and free - len(data) < MIN_FREE_BYTES:
+            raise StorageFull("The server is almost out of disk space. Try again later.")
         fid = secrets.token_urlsafe(12)
         d = self._owner_dir(owner)
         with open(os.path.join(d, fid), "wb") as f:

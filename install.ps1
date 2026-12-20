@@ -33,6 +33,8 @@ if (-not $AppDir) {
     $AppDir = if ($env:SHIEL_APP_DIR) { $env:SHIEL_APP_DIR } else { Join-Path $ShielRoot "app" }
 }
 
+Write-Host "Note: Windows is not supported yet (Shiel 0.1.x supports macOS and Linux). This installer is experimental." -ForegroundColor Yellow
+
 function Say($msg)  { Write-Host "`n==> $msg" -ForegroundColor Cyan }
 function Note($msg) { Write-Host "    $msg" }
 
@@ -241,14 +243,38 @@ Say "Setting up Shiel's private Python environment"
 if ($UvCmd) {
     if (-not (Test-Path $VenvPy)) {
         & $UvCmd.Source venv --python 3.12 $VenvDir
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $VenvPy)) { throw "Creating Shiel's Python environment failed (uv exit $LASTEXITCODE)." }
     }
     & $UvCmd.Source pip install --python $VenvPy -r (Join-Path $AppDir "requirements.txt")
     if ($LASTEXITCODE -ne 0) { throw "Installing Shiel's Python packages failed (uv exit $LASTEXITCODE)." }
 } else {
-    $PyCmd = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $PyCmd) { throw "Python 3.11+ was not found and uv could not be installed. Install Python 3.12 from python.org and re-run." }
+    # Pick the first real Python 3.11+: the py launcher, then python on PATH.
+    # Skip the Microsoft Store stub (WindowsApps) and anything older than 3.11.
+    $PyExe = $null
+    $PyChecks = "import sys;sys.exit(0 if sys.version_info>=(3,11) else 1)"
+    $Candidates = @()
+    foreach ($v in @("3.12", "3.11")) {
+        $pl = Get-Command py -ErrorAction SilentlyContinue
+        if ($pl) { $Candidates += ,@($pl.Source, "-$v") }
+    }
+    $pyOnPath = Get-Command python -All -ErrorAction SilentlyContinue
+    foreach ($c in @($pyOnPath)) {
+        if ($c.Source -and $c.Source -notlike "*\WindowsApps\*") { $Candidates += ,@($c.Source) }
+    }
+    # A missing runtime (e.g. "py -3.12" with only 3.11) writes to stderr; under the
+    # script-wide Stop that would be a terminating error, so probe under Continue.
+    $ErrorActionPreference = "Continue"
+    foreach ($c in $Candidates) {
+        $extra = @($c | Select-Object -Skip 1)
+        try { & $c[0] @extra -c $PyChecks 2>$null } catch { $global:LASTEXITCODE = 1 }
+        if ($LASTEXITCODE -eq 0) { $PyExe = $c; break }
+    }
+    $ErrorActionPreference = "Stop"
+    if (-not $PyExe) { throw "Python 3.11+ was not found and uv could not be installed. Install Python 3.12 from python.org and re-run." }
     if (-not (Test-Path $VenvPy)) {
-        & $PyCmd.Source -m venv $VenvDir
+        $extra = @($PyExe | Select-Object -Skip 1)
+        & $PyExe[0] @extra -m venv $VenvDir
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $VenvPy)) { throw "Creating Shiel's Python environment failed (venv exit $LASTEXITCODE)." }
     }
     & $VenvPy -m pip install -r (Join-Path $AppDir "requirements.txt")
     if ($LASTEXITCODE -ne 0) { throw "Installing Shiel's Python packages failed (pip exit $LASTEXITCODE)." }
@@ -257,7 +283,14 @@ if ($UvCmd) {
 # 4. Install the `shiel` command wrapper
 Say "Installing the 'shiel' command in $BinDir\shiel.cmd"
 $Wrapper = "@echo off`r`n`"$VenvPy`" -I `"$AppDir\shielctl.py`" %*`r`n"
-Set-Content -Path (Join-Path $BinDir "shiel.cmd") -Value $Wrapper -Encoding ASCII
+# cmd.exe reads the wrapper in the OEM code page; ASCII turned non-ASCII profile
+# paths into "?". Never write a BOM (cmd would choke on the first line).
+$WrapEnc = New-Object System.Text.UTF8Encoding($false)
+try {
+    $oem = [Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage
+    if ($oem -ne 65001) { $WrapEnc = [Text.Encoding]::GetEncoding($oem) }
+} catch { }
+[IO.File]::WriteAllText((Join-Path $BinDir "shiel.cmd"), $Wrapper, $WrapEnc)
 
 $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (-not $UserPath -or ($UserPath -notlike "*$BinDir*")) {

@@ -477,21 +477,27 @@
 
   // ---------------------------------------------------------------- built-in auth controls (Settings -> Account)
   // signing out leaves no half-written messages on this device
+  function wipeDevice() {
+    if (window.ChatApp?.wipeLocal) window.ChatApp.wipeLocal();
+    else { window.ChatApp?.wipeDrafts(); window.Api?.wipeLocal?.(); }
+  }
   async function signOut(btn) {
     if (authMode !== "cloudflare") {
       btn.disabled = true;
       try {
+        await window.Push?.release?.();   // while the session is still valid
         await window.Api.req("POST", "/api/auth/logout", {});
-        window.ChatApp?.wipeDrafts();
+        wipeDevice();
         location.href = "/login";
       } catch (e) {
-        if (e?.signedOut) { window.ChatApp?.wipeDrafts(); location.href = "/login"; return; }
+        if (e?.signedOut) { wipeDevice(); location.href = "/login"; return; }
         window.appShell?.toast?.(e.message || "Couldn't sign out.", { error: true });
         btn.disabled = false;
       }
       return;
     }
-    window.ChatApp?.wipeDrafts();
+    await window.Push?.release?.();
+    wipeDevice();
     location.href = "/cdn-cgi/access/logout";
   }
 
@@ -1260,6 +1266,11 @@
     const btns = el("div", "btn-row"); btns.append(remove); btns.style.display = "none";
 
     function paint(st, note) {
+      if (!("hint" in st)) {   // the server only tells admins more than whether a key exists
+        row.hidden = hint.hidden = true; btns.style.display = "none";
+        status.textContent = `An admin manages the Civitai key. ${st.set ? "A key is saved." : "No key saved."}`;
+        return;
+      }
       const where = st.set ? `A key ending in ${st.hint} is saved.` : "No key saved.";
       status.textContent = note ? `${note} ${where}` : where;
       input.placeholder = st.set ? "Paste a new key to replace it" : "Paste your key";

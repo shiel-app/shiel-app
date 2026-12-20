@@ -29,6 +29,10 @@ class OAuthError(Exception):
     pass
 
 
+class OAuthTransient(OAuthError):
+    """The sign-in server couldn't be reached or answered 5xx/429: the login itself is still good, so retry later."""
+
+
 def _opener(allow_private):
     return _PLAIN if allow_private else tools._OPENER
 
@@ -57,8 +61,11 @@ def _post_form(url, form, auth=None, allow_private=False):
             d = json.loads(e.read(4000) or b"null") or {}
         except ValueError:
             d = {}
-        raise OAuthError(str(d.get("error_description") or d.get("error") or f"the sign-in server answered {e.code}"))
-    except (urllib.error.URLError, tools.ToolError, ValueError, OSError) as e:
+        msg = str(d.get("error_description") or d.get("error") or f"the sign-in server answered {e.code}")
+        raise (OAuthTransient if e.code >= 500 or e.code == 429 else OAuthError)(msg)
+    except (urllib.error.URLError, OSError) as e:
+        raise OAuthTransient(f"couldn't reach the sign-in server ({type(e).__name__})")
+    except (tools.ToolError, ValueError) as e:
         raise OAuthError(f"couldn't reach the sign-in server ({type(e).__name__})")
 
 

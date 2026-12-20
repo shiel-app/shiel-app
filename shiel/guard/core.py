@@ -231,6 +231,54 @@ class Turn:
         self.parts.insert(min(pos, len(self.parts)), part)
 
 
+MAX_TOOL_DEPTH = 48     # tool definitions nest a few levels; deeper is hostile or broken
+
+
+def _deeper_than(v, limit):
+    """True if JSON value v nests more than `limit` containers deep. Iterative: hostile nesting can't recurse."""
+    stack = [(v, 0)]
+    while stack:
+        x, d = stack.pop()
+        if isinstance(x, dict):
+            kids = x.values()
+        elif isinstance(x, list):
+            kids = x
+        else:
+            continue
+        if d >= limit:
+            return True
+        stack.extend((k, d + 1) for k in kids)
+    return False
+
+
+def limit_tool_depth(doc, limit=MAX_TOOL_DEPTH):
+    """(doc, n): `doc` with every too-deeply nested part of a tool definition (a schema, usually) replaced by
+    {"type": "object"}. Copies only what it changes. Everything downstream copies and walks the request
+    recursively, so hostile nesting would otherwise push the whole request into the neutralize-only fallback."""
+    tools = doc.get("tools") if isinstance(doc, dict) else None
+    if not isinstance(tools, list) or not _deeper_than(tools, limit):
+        return doc, 0
+    n = 0
+
+    def fix(holder, depth):
+        # cut each oversized child at the shallowest level, but descend into an OpenAI "function" body so its
+        # name and description survive and only the oversized parameters go
+        nonlocal n
+        out = dict(holder)
+        for k, v in holder.items():
+            if not _deeper_than(v, depth):
+                continue
+            if k == "function" and isinstance(v, dict):
+                out[k] = fix(v, depth - 1)
+            else:
+                out[k] = {"type": "object"}
+                n += 1
+        return out
+
+    new = [fix(t, limit - 3) if isinstance(t, dict) and _deeper_than(t, limit) else t for t in tools]
+    return {**doc, "tools": new}, n
+
+
 class Conv:
     """See the module docstring. Build with Conv.load(doc, fmt); the original doc is never changed."""
 

@@ -5,6 +5,10 @@ and again before it is deleted: it must lie inside the home folder (or %LOCALAPP
 must not be the home folder or one of the shared folders Shiel installs into (~/.config, ~/.local/bin,
 ~/Library/LaunchAgents, ...), and a symlink is removed as a link, never followed.
 
+Chats, uploads, memories and the accounts database live in <app>/data (and <app>/jobs), not in the
+config folder. `--keep-config` therefore keeps those two folders: the app folder is emptied entry by
+entry and the data folders stay. Without it, the confirmation names them.
+
 Qwen Code and ComfyUI are removed only when Shiel installed them: setup_apply writes a
 `.installed-by-shiel` marker into the folders it creates for them.
 
@@ -16,6 +20,7 @@ import shutil
 import subprocess
 import sys
 
+USER_DATA = ("data", "jobs")   # inside the app folder: chats, uploads, accounts, generated files
 MARKER = ".installed-by-shiel"   # setup_apply.INSTALL_MARKER
 SEARXNG_CONTAINER = "shiel-searxng"
 
@@ -190,7 +195,7 @@ def plan(paths, platform=None, keep_config=False, run=subprocess.run, docker=Tru
         if os.path.isdir(paths["config_dir"]):
             kept.append((paths["config_dir"], "--keep-config"))
     else:
-        add_path("dir", paths["config_dir"], "Settings, accounts, API keys and chats", warn=True)
+        add_path("dir", paths["config_dir"], "Settings and API keys", warn=True)
 
     # 6. the app itself (last: this command runs from it)
     app = paths["app_dir"]
@@ -199,7 +204,23 @@ def plan(paths, platform=None, keep_config=False, run=subprocess.run, docker=Tru
         refused.append((app, "doesn't look like a Shiel folder"))
     else:
         note = " (a git checkout: local changes go too)" if os.path.isdir(os.path.join(app, ".git")) else ""
-        add_path("dir", app, "Shiel app, its Python environment and downloaded models" + note, app=True)
+        held = [d for d in USER_DATA if os.path.lexists(os.path.join(app, d))]
+        if keep_config and held and os.path.isdir(app) and not os.path.islink(app):
+            # keep chats and uploads: remove everything in the app folder except the data folders
+            for entry in sorted(os.listdir(app)):
+                if entry in USER_DATA:
+                    continue
+                add_path("dir" if os.path.isdir(os.path.join(app, entry)) and not os.path.islink(os.path.join(app, entry))
+                         else "file", os.path.join(app, entry),
+                         "Shiel app file or folder" + note, app=True)
+            for d in held:
+                kept.append((os.path.join(app, d), "--keep-config keeps your chats, uploads and accounts"))
+        elif held:
+            names = ", ".join(os.path.join(app, d) for d in held)
+            add_path("dir", app, "Shiel app, its Python environment and downloaded models" + note, app=True,
+                     warn=f"This also deletes your chats, uploads and accounts ({names}). Use --keep-config to keep them.")
+        else:
+            add_path("dir", app, "Shiel app, its Python environment and downloaded models" + note, app=True)
         parent, name = os.path.dirname(app.rstrip(os.sep)), os.path.basename(app.rstrip(os.sep))
         for suffix in (".bootstrap.status", ".bootstrap.log", ".bootstrap.lock"):
             add_path("file", os.path.join(parent, f".{name}{suffix}"), "Installer status file")
@@ -217,7 +238,8 @@ def describe(items, refused, kept, out=print):
         where = it.get("path") or it.get("name")
         out(f"  - {it['what']}: {where}" + (f"  [{human(size)}]" if size >= 1024 * 1024 else ""))
         if it.get("warn"):
-            out("      ! This holds your API keys, sign-in accounts and chat history. Use --keep-config to keep it.")
+            out("      ! " + (it["warn"] if isinstance(it["warn"], str)
+                              else "This holds your API keys and sign-in settings. Use --keep-config to keep it."))
     if not items:
         out("  (nothing found)")
     out(f"Total: {human(total)}")

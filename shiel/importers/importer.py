@@ -92,8 +92,10 @@ HTTP (per account; admins may also read a server path and map source users to ac
   POST /api/import/start                {job, accounts?: {source user id: account email}, tz?} -> 202 {job}
   tz: the page's IANA zone (Intl...resolvedOptions().timeZone), for imported routines whose source
   didn't say which zone their times are in; an invalid one is ignored.
+  (a job with no preview, e.g. stopped or interrupted while reading, is read again to a preview, not imported)
   POST /api/import/cancel               {job} stops a running job, or discards a finished one
 """
+import errno
 import hashlib
 import importlib
 import json
@@ -132,6 +134,10 @@ KEEP_S = 86400                      # scratch folders and finished jobs are kept
 CHUNK = 1024 * 1024
 
 
+class NotAdmin(PermissionError):
+    """The caller isn't an admin (the only thing handle() answers with 403)."""
+
+
 class ImportProblem(Exception):
     """Something the person can act on, in plain words."""
 
@@ -163,10 +169,33 @@ def digest(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
-def open_sqlite(path):
+SQLITE_DEADLINE = 2 * 3600          # one connection may run this long in all (a runaway query can't hold a slot)
+_ctx = threading.local()            # the running job's stop test, so Stop reaches a query inside SQLite
+
+
+def set_stop(fn):
+    """Called by the job thread: connections opened on this thread abort their queries once fn() is true."""
+    _ctx.stop = fn
+
+
+def reraise_interrupt(e):
+    """Turn the error from an aborted query into a plain ImportProblem; any other error is returned."""
+    if isinstance(e, sqlite3.OperationalError) and "interrupt" in str(e).lower():
+        raise ImportProblem("This database took too long to read, or the import was stopped.") from None
+    return e
+
+
+def open_sqlite(path, stop=None, deadline=None):
     """An untrusted SQLite file, read-only. The file must already be a scratch copy (unpack/copy_tree
     made it): a WAL beside it is folded in first, which writes only to that copy. Views and triggers
-    can't call functions with side effects (trusted_schema off) and nothing can be written."""
+    can't call functions with side effects (trusted_schema off) and nothing can be written. A progress
+    handler aborts any query once `stop()` (default: the job thread's, see set_stop) is true or the
+    deadline passes (SQLITE_DEADLINE s); the query then raises sqlite3.OperationalError ("interrupted")."""
+    stop = stop or getattr(_ctx, "stop", None)
+    limit = time.monotonic() + (SQLITE_DEADLINE if deadline is None else deadline)
+
+    def abort():
+        return 1 if time.monotonic() > limit or (stop is not None and stop()) else 0
     try:
         con = sqlite3.connect(path, isolation_level=None)
         con.execute("PRAGMA trusted_schema=OFF")
@@ -178,6 +207,7 @@ def open_sqlite(path):
         con.execute("PRAGMA trusted_schema=OFF")
         con.execute("PRAGMA query_only=ON")
         con.row_factory = sqlite3.Row
+        con.set_progress_handler(abort, 10000)
         con.execute("SELECT count(*) FROM sqlite_master").fetchone()
         return con
     except sqlite3.DatabaseError as e:
@@ -185,7 +215,8 @@ def open_sqlite(path):
 
 
 def tables(con):
-    return {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
+    """Real tables only: a view can run any query (a recursive one never ends), so it can't stand in for one."""
+    return {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
 
 def columns(con, table):
@@ -294,7 +325,13 @@ def unpack(archive, dest, wanted=lambda rel: True, name=None, optional=lambda re
     if tf is not None:
         with tf:
             count, kept = 0, 0
+            packed, scanned = max(os.path.getsize(archive), 1), 0
             for m in tf:
+                # Skipping a member still decompresses it, so every regular member counts, wanted or not.
+                scanned += max(m.size, 0) if m.isreg() else 0
+                if scanned > MAX_UNPACKED * 4 or (scanned > 1024 * 1024 and scanned / packed > MAX_RATIO):
+                    raise ImportProblem("This archive unpacks to far more than it says it holds, so it wasn't opened. "
+                                        "Export just the app's data folder.")
                 count += 1
                 if count > MAX_MEMBERS * 10:
                     raise ImportProblem(f"This archive holds more than {MAX_MEMBERS * 10} files. Export just the app's data folder.")
@@ -468,7 +505,8 @@ class Writer:
     are what the import will do."""
 
     def __init__(self, store, connectors, owner, email=None, can_stdio=False, can_private=False, ingest=None,
-                 accounts=None, can_map=None, tz=None):
+                 accounts=None, can_map=None, tz=None, account_exists=None):
+        self.account_exists = account_exists   # optional email -> bool; None = can't tell, so no warnings
         self.st = store
         self.tz = _zone(tz)                 # the importing page's zone, for routines that don't name one
         self.cx = connectors
@@ -515,6 +553,28 @@ class Writer:
         return {str(u["id"]): self.owner for u in users
                 if len(users) == 1 or (mine and str(u.get("email") or "").strip().lower() == mine)}
 
+    def _flag_unknown_accounts(self, rep):
+        """An admin's mapping may name an account that doesn't exist (a typo, or a different email in the
+        other app). Not refused: the owner may sign up later, or Access may create accounts on first sign-in.
+        Each mapped person gets "known" (True/False) and a warning lists the targets nobody has yet."""
+        if not (self.can_map and self.route and self.account_exists):
+            return
+        seen = {}
+        for t in set(self.route.values()):
+            try:
+                seen[t] = bool(self.account_exists(t))
+            except Exception:  # noqa: BLE001
+                return
+        for u in rep["users"]:
+            t = self.route.get(str(u.get("id")))
+            if t is not None:
+                u["known"] = seen.get(t, True)
+        missing = sorted(t for t, ok in seen.items() if not ok)
+        if missing:
+            rep["warnings"].append("No account has this email yet: " + ", ".join(clip(t, 80) for t in missing[:10])
+                                   + (" and more" if len(missing) > 10 else "")
+                                   + ". Their data is kept and shows up when someone signs up with it; check for typos.")
+
     def owner_of(self, item):
         u = item.get("user") if isinstance(item, dict) else None
         if self.route is None or u is None:   # things that belong to no one person go to whoever imports
@@ -534,6 +594,7 @@ class Writer:
                "users": [{k: u.get(k) for k in ("id", "email", "name")} for u in bundle.get("users") or []
                          if isinstance(u, dict)]}
         self.rep = rep
+        self._flag_unknown_accounts(rep)
         stages = [("profiles", bundle.get("profiles"), self._profile), ("chats", bundle.get("chats"), self._chat),
                   ("notes", bundle.get("memories"), self._memory), ("skills", bundle.get("skills"), self._skill),
                   ("commands", bundle.get("commands"), self._command), ("servers", bundle.get("servers"), self._server),
@@ -542,6 +603,8 @@ class Writer:
         done, stage_end = 0, 0
         self.profile_map = {}     # (owner, source profile id) -> shiel profile id
         self.file_seen = {}       # sha -> file ref (this run)
+        self.file_dropped = set() # attachment keys already reported as left out
+        self.full_files = 0       # attachments left out because storage was full
         self.memory_seen = set()
         more = 0                  # chats past the most one run writes
         for stage, items, fn in stages:   # streamed: a lazy "chats" is never held whole
@@ -589,7 +652,9 @@ class Writer:
         rep["skipped"] = [{"kind": str(s.get("kind") or "other"), "name": clip(s.get("name") or "", 200),
                            "reason": clip(s.get("reason") or "", 400), "count": s.get("count")}
                           for s in self.bundle.get("skipped") or [] if isinstance(s, dict)] + mine
-        rep["warnings"] = ([str(w) for w in self.bundle.get("warnings") or []] + rep["warnings"])[:50]
+        full = ([f"Storage full: {self.full_files} attached file{'s were' if self.full_files != 1 else ' was'} "
+                 "skipped. Delete old chats or files, then import again."] if self.full_files else [])
+        rep["warnings"] = (full + [str(w) for w in self.bundle.get("warnings") or []] + rep["warnings"])[:50]
         c = rep["counts"]
         rep["summary"] = {
             "chats": c.get("chats", {}).get("new", 0) + c.get("chats", {}).get("updated", 0),
@@ -683,12 +748,20 @@ class Writer:
             return None
         data = att.get("data")
         if data is None and att.get("path"):
+            name = clip(os.path.basename(str(att.get("name") or att["path"] or "file")), 200)
+            why = None
             try:
                 if os.path.getsize(att["path"]) > 25 * 1024 * 1024:
-                    return None
-                with open(att["path"], "rb") as f:
-                    data = f.read()
-            except OSError:
+                    why = "Over 25 MB, so it wasn't brought over."
+                else:
+                    with open(att["path"], "rb") as f:
+                        data = f.read()
+            except OSError as e:
+                why = f"Couldn't be read: {e.strerror or type(e).__name__}"
+            if why:
+                if key not in self.file_dropped:
+                    self.file_dropped.add(key)
+                    self._count("files", "skipped", name, why)
                 return None
         if not isinstance(data, (bytes, bytearray)) or not data:
             return None
@@ -719,7 +792,13 @@ class Writer:
                     bytes(data), side, {"note": "Its text was read by the app it came from."}
             if side and not (text or "").strip() and kind == "document":
                 text = side
-            info = self.st.save_file(owner, name, mime, kind, stored, meta, text)
+            try:
+                info = self.st.save_file(owner, name, mime, kind, stored, meta, text)
+            except store_mod.StorageFull:
+                # the account's upload quota or the disk floor: keep importing the chat text, drop the file
+                self.full_files += 1
+                self._count("files", "skipped", name, "Storage full.")
+                return None
             self._remember(owner, "file", "sha256", sha, sha, info["id"])
             ref = {"id": info["id"], "name": name, "kind": kind}
             if text is not None:
@@ -1157,8 +1236,9 @@ class Job:
 class Importer:
     """Import jobs, one at a time per account, each in its own thread. Scratch under data/imports."""
 
-    def __init__(self, store, connectors, data_dir, is_admin, ingest=None):
+    def __init__(self, store, connectors, data_dir, is_admin, ingest=None, account_exists=None):
         self.st, self.cx, self.is_admin, self.ingest = store, connectors, is_admin, ingest
+        self.account_exists = account_exists   # optional email -> bool, to flag mapping targets nobody has
         self.root = os.path.join(data_dir, "imports")
         os.makedirs(self.root, mode=0o700, exist_ok=True)
         self.jobs = {}                # owner -> Job (the latest)
@@ -1203,12 +1283,25 @@ class Importer:
         os.makedirs(d, mode=0o700, exist_ok=True)
         return d
 
+    def _expire(self):
+        """Drop jobs that aren't running and haven't changed for KEEP_S, with their scratch folders (an
+        upload and its unpacked copy can be gigabytes). Runs on status checks and new imports, not just
+        at startup."""
+        now = time.time()
+        with self.lock:
+            for owner, j in list(self.jobs.items()):
+                if j.state not in ("reading", "importing") and now - j.changed > KEEP_S:
+                    self.jobs.pop(owner, None)
+                    shutil.rmtree(j.folder, ignore_errors=True)
+
     def current(self, owner):
+        self._expire()
         with self.lock:
             return self.jobs.get(owner)
 
     def _new_job(self, owner, source):
         reader(source)
+        self._expire()
         with self.lock:
             old = self.jobs.get(owner)
             if old and old.state in ("reading", "importing"):
@@ -1227,6 +1320,13 @@ class Importer:
         if length > MAX_UPLOAD:
             raise ImportProblem("That file is over 1 GB. Export just the app's data folder, or ask an admin to "
                                 "import it from the server.")
+        try:
+            free = shutil.disk_usage(self.root).free
+        except OSError:
+            free = None
+        if free is not None and free < length + min(2 * length, MAX_UNPACKED):
+            raise ImportProblem("Not enough free disk space on the server for this import. Free some space, or "
+                                "export just the app's data folder.")
         j = self._new_job(owner, source)
         j.file_name = clip(os.path.basename(str(name or "upload").replace("\\", "/")), 200) or "upload"
         j.tz = _zone(tz)
@@ -1240,17 +1340,21 @@ class Importer:
                         raise ImportProblem("The upload stopped before the whole file arrived. Try again.")
                     f.write(chunk)
                     left -= len(chunk)
-        except (ImportProblem, OSError):
+        except (ImportProblem, OSError) as e:
             with self.lock:
                 self.jobs.pop(owner, None)
             shutil.rmtree(j.folder, ignore_errors=True)
+            if isinstance(e, OSError):
+                raise ImportProblem("The server ran out of disk space, so the upload couldn't be saved."
+                                    if e.errno == errno.ENOSPC else
+                                    "The server couldn't save the upload. Check its disk and folder permissions.") from None
             raise
         self._spawn(j, email, write=False)
         return j
 
     def from_path(self, owner, email, source, path, tz=None):
         if not self.is_admin(email):
-            raise PermissionError
+            raise NotAdmin
         path = str(path or "").strip()
         if not path or not os.path.isabs(os.path.expanduser(path)):
             raise ImportProblem("Give the full path of the folder on the server, starting with / (or ~).")
@@ -1271,15 +1375,24 @@ class Importer:
                                     else "This import is already running.")
             if accounts is not None:
                 if not self.is_admin(email):
-                    raise PermissionError
+                    raise NotAdmin
                 j.accounts = {str(k): store_mod.owner_key(v) for k, v in accounts.items()
                               if isinstance(v, str) and v.strip()}
             j.tz = _zone(tz) or j.tz
             j.stop.clear()
-            j.state, j.error = "importing", None
-            j.progress = {"stage": "starting", "done": 0, "total": 0}
-            j.save()
-        self._spawn(j, email, write=True)
+            if j.preview is None and j.result is None:
+                # Interrupted or stopped while still reading: nothing was previewed or confirmed, so read
+                # again and return to the preview instead of writing with the default mapping.
+                j.state, j.error = "reading", None
+                j.progress = {"stage": "reading", "done": 0, "total": 0}
+                j.save()
+                read_only = True
+            else:
+                read_only = False
+                j.state, j.error = "importing", None
+                j.progress = {"stage": "starting", "done": 0, "total": 0}
+                j.save()
+        self._spawn(j, email, write=not read_only)
         return j
 
     def cancel(self, owner, jid):
@@ -1327,26 +1440,38 @@ class Importer:
         return Writer(self.st, self.cx, j.owner, email,
                       can_stdio=bool(self.cx and self.cx.can_stdio(email)),
                       can_private=bool(self.cx and self.cx.can_private(email)),
-                      ingest=self.ingest, accounts=j.accounts if can_admin else None, can_map=can_admin, tz=j.tz)
+                      ingest=self.ingest, accounts=j.accounts if can_admin else None, can_map=can_admin, tz=j.tz,
+                      account_exists=self.account_exists)
 
     def _run(self, j, email, write):
         with self.slots:
+            set_stop(j.stop.is_set)
+
             def progress(stage, done, total):
                 j.progress = {"stage": stage, "done": done, "total": total}
             try:
-                if j.bundle is None:
-                    j.progress = {"stage": "reading", "done": 0, "total": 0}
-                    j.bundle = self._read(j)
-                rep = self._writer(j, email).run(j.bundle, write=write, progress=progress, should_stop=j.stop.is_set)
+                try:
+                    if j.bundle is None:
+                        j.progress = {"stage": "reading", "done": 0, "total": 0}
+                        j.bundle = self._read(j)
+                    rep = self._writer(j, email).run(j.bundle, write=write, progress=progress,
+                                                     should_stop=j.stop.is_set)
+                except sqlite3.OperationalError as e:
+                    raise reraise_interrupt(e) from None
                 if write:
                     j.result = rep
                     j.state = "stopped" if rep.get("stopped") else "done"
                     j.bundle = None   # done with it; a later run reads the file again
                 else:
-                    j.preview = rep
-                    j.state = "stopped" if j.stop.is_set() else "ready"
+                    stopped = j.stop.is_set() or bool(rep.get("stopped"))
+                    if not stopped:
+                        j.preview = rep   # a partial preview is never kept: Import again would trust it
+                    j.state = "stopped" if stopped else "ready"
             except ImportProblem as e:
-                j.state, j.error = "error", str(e)
+                if j.stop.is_set() and "took too long" in str(e):
+                    j.state, j.error = "stopped", None
+                else:
+                    j.state, j.error = "error", str(e)
             except Exception as e:  # noqa: BLE001
                 sys.stderr.write(f"import {j.id}: {type(e).__name__}: {e}\n")
                 j.state, j.error = "error", ("Something went wrong while reading this file, so nothing more was "
@@ -1362,8 +1487,10 @@ class Importer:
             self._route(h, method, path, email, owner, json_body)
         except ImportProblem as e:
             h._json(400, {"error": str(e)})
-        except PermissionError:
+        except NotAdmin:
             h._json(403, {"error": "Only an admin can do that."})
+        except PermissionError:
+            h._json(400, {"error": "The server couldn't read or write a file it needs. Check its folder permissions."})
         except LookupError as e:
             h._json(404, {"error": str(e)})
         return True
@@ -1386,9 +1513,13 @@ class Importer:
             except ValueError:
                 length = 0
             name = urllib.parse.unquote(h.headers.get("X-File-Name") or "upload")
-            if length > MAX_UPLOAD:
+            if length > MAX_UPLOAD or length <= 0:
                 h.close_connection = True
-            j = self.from_upload(owner, email, source, name, h.rfile, length, (q.get("tz") or [None])[0])
+            try:
+                j = self.from_upload(owner, email, source, name, h.rfile, length, (q.get("tz") or [None])[0])
+            except ImportProblem:
+                h.close_connection = True   # the body may be unread; don't reuse the connection
+                raise
             return h._json(202, {"job": j.public()})
         body = json_body(16384)
         if body is None:

@@ -26,6 +26,8 @@ from shiel.chat import tools
 
 MAX_IMAGE_DOWNLOAD = 12 * 1024 * 1024
 MAX_UPLOAD = 25 * 1024 * 1024
+MAX_DOCX_XML = 20 * 1024 * 1024  # inflated size of word/document.xml
+MAX_DOCX_TOTAL = 200 * 1024 * 1024  # declared inflated size of the whole archive
 CACHE_MAX_AGE_S = 7 * 86400
 IMAGE_FORMATS = {"JPEG": "image/jpeg", "PNG": "image/png", "GIF": "image/gif", "WEBP": "image/webp"}
 MODEL_IMAGE_SIDE = 1536
@@ -166,7 +168,14 @@ def _ext(name):
 
 def _docx_text(data):
     with zipfile.ZipFile(io.BytesIO(data)) as z:
-        xml = z.read("word/document.xml")
+        # The upload cap covers the compressed size only, so bound what is inflated.
+        # Headers can lie, so also stop reading the real stream at the limit.
+        if sum(i.file_size for i in z.infolist()) > MAX_DOCX_TOTAL:
+            raise MediaError("this Word file is too large to read")
+        with z.open("word/document.xml") as f:
+            xml = f.read(MAX_DOCX_XML + 1)
+    if len(xml) > MAX_DOCX_XML:
+        raise MediaError("this Word file is too large to read")
     ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     root = ElementTree.fromstring(xml)
     paras = []
@@ -181,6 +190,36 @@ def _docx_text(data):
                 parts.append("\n")
         paras.append("".join(parts))
     return "\n".join(paras).strip()
+
+
+def _decode_text(data):
+    """Returns (text, fallback_encoding_or_None). Raises MediaError for binary data.
+
+    A BOM decides UTF-16/UTF-8. Without one, UTF-8 is tried, then GB18030 (only when
+    it decodes strictly to text with CJK characters, since it accepts many Latin-1
+    byte pairs), then Windows-1252 / Latin-1. UTF-16 is never guessed without a BOM.
+    """
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return data.decode("utf-16"), None
+        except UnicodeDecodeError:
+            pass
+    if b"\x00" in data[:4096]:
+        raise MediaError("this looks like a binary file, not text")
+    try:
+        return data.decode("utf-8-sig"), None
+    except UnicodeDecodeError:
+        pass
+    try:
+        text = data.decode("gb18030")
+        if any("\u4e00" <= c <= "\u9fff" for c in text):
+            return text, "GB18030"
+    except UnicodeDecodeError:
+        pass
+    try:
+        return data.decode("cp1252"), "Windows-1252"
+    except UnicodeDecodeError:
+        return data.decode("latin-1"), "Latin-1"
 
 
 def ingest(name, mime, data):
@@ -227,21 +266,19 @@ def ingest(name, mime, data):
     if ext == "docx" or mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
         try:
             text = _docx_text(data)
+        except MediaError:
+            raise
         except Exception:
             raise MediaError("this Word file can't be read")
         return "document", mime or "application/octet-stream", data, text, {}
 
     if mime.startswith("text/") or ext in TEXT_EXT or mime in ("application/json", "application/xml",
                                                                 "application/javascript", "application/x-sh"):
-        if b"\x00" in data[:4096]:
-            raise MediaError("this looks like a binary file, not text")
-        for enc in ("utf-8", "utf-16", "latin-1"):
-            try:
-                text = data.decode(enc)
-                break
-            except UnicodeDecodeError:
-                continue
-        return "document", mime or "text/plain", data, text, {"lines": text.count("\n") + 1}
+        text, enc = _decode_text(data)
+        meta = {"lines": text.count("\n") + 1}
+        if enc:
+            meta["note"] = f"Not valid UTF-8; read as {enc}, so some characters may be wrong."
+        return "document", mime or "text/plain", data, text, meta
 
     if mime.startswith("audio/"):
         raise MediaError("audio isn't supported yet: the model can't listen to sound")

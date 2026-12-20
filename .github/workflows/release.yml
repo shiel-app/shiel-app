@@ -31,8 +31,10 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - id: v
         name: Tag matches VERSION and every copy of it
+        env:
+          TAG_INPUT: ${{ inputs.tag || github.ref_name }}
         run: |
-          tag="${{ inputs.tag || github.ref_name }}"
+          tag="$TAG_INPUT"
           python3 scripts/set_version.py --check "$tag"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
@@ -64,42 +66,50 @@ jobs:
           pattern: shiel-desktop-*
           path: artifacts
       - name: Collect release files
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
           mkdir -p dist
           find artifacts -type f \( -name '*.dmg' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \
                -o -name '*.msi' -o -name '*-setup.exe' \) -exec cp {} dist/ \;
           # Updater artifacts exist only when the build had the signing key (see desktop-build.yml).
           # The mac archive is named without an arch by Tauri; the manifest script keys on the name.
-          v="${{ needs.verify.outputs.version }}"
+          v="$VERSION"
           find artifacts -type f -name '*.app.tar.gz' | head -1 | while read -r f; do
             cp "$f" "dist/Shiel_${v}_aarch64.app.tar.gz"
             if [ -f "$f.sig" ]; then cp "$f.sig" "dist/Shiel_${v}_aarch64.app.tar.gz.sig"; fi
           done
           find artifacts -type f -name '*-setup.exe.sig' -exec cp {} dist/ \;
           # the installers attached to the release install that release, not main
-          sed 's|SHIEL_REPO_BRANCH:-main|SHIEL_REPO_BRANCH:-${{ needs.verify.outputs.tag }}|' install.sh > dist/install.sh
-          sed 's|} else { "main" }|} else { "${{ needs.verify.outputs.tag }}" }|' install.ps1 > dist/install.ps1
-          grep -q 'SHIEL_REPO_BRANCH:-${{ needs.verify.outputs.tag }}' dist/install.sh
-          grep -q '"${{ needs.verify.outputs.tag }}" }' dist/install.ps1
+          sed 's|SHIEL_REPO_BRANCH:-}"|SHIEL_REPO_BRANCH:-'"$TAG"'}"|' install.sh > dist/install.sh
+          sed 's|} else { "main" }|} else { "'"$TAG"'" }|' install.ps1 > dist/install.ps1
+          test "$(grep -cF "SHIEL_REPO_BRANCH:-$TAG}\"" dist/install.sh)" = 1
+          grep -qF "\"$TAG\" }" dist/install.ps1
           (cd dist && sha256sum * > SHA256SUMS.txt)
           ls -la dist
           test -n "$(ls dist/*.dmg 2>/dev/null)" || { echo "no .dmg built"; exit 1; }
           test -n "$(ls dist/*.deb 2>/dev/null)" || { echo "no .deb built"; exit 1; }
           # no Windows installer check: the Windows build is off in desktop-build.yml for now
       - name: Release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          v="${{ needs.verify.outputs.version }}"
+          v="$VERSION"
           awk -v v="$v" '
             /^## / { if (on) exit; if (index($0, "[" v "]") || index($0, " " v)) { on = 1; next } }
             on { print }' CHANGELOG.md > notes.md
           test -s notes.md || echo "Shiel $v" > notes.md
           cat notes.md
-      # latest.json is what installed apps poll (releases/latest/download/latest.json). Only built from
+      # latest.json is what installed apps poll (releases/download/updates/latest.json). Only built from
       # signed installers; without the signing key there are none, so the release ships as before.
       - name: Update manifest (latest.json)
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
-          python3 scripts/make_update_manifest.py --dist dist --tag "${{ needs.verify.outputs.tag }}" \
-            --repo "${{ github.repository }}" --notes notes.md
+          python3 scripts/make_update_manifest.py --dist dist --tag "$TAG" \
+            --repo "$REPO" --notes notes.md
           if [ -f dist/latest.json ]; then
             cat dist/latest.json
           else
@@ -108,9 +118,11 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          tag="${{ needs.verify.outputs.tag }}"
-          v="${{ needs.verify.outputs.version }}"
+          tag="$TAG"
+          v="$VERSION"
           pre=""; case "$v" in *-*) pre="--prerelease" ;; esac
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" dist/* --clobber
@@ -118,3 +130,16 @@ jobs:
           else
             gh release create "$tag" dist/* --title "Shiel $v" --notes-file notes.md --verify-tag $pre
           fi
+      # Installed apps poll a fixed tag, because GitHub's releases/latest ignores pre-releases and
+      # every beta is one. The newest release's manifest wins.
+      - name: Publish update manifest to the rolling "updates" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -f dist/latest.json ] || exit 0
+          if ! gh release view updates >/dev/null 2>&1; then
+            gh release create updates --prerelease --title "Update manifest" \
+              --notes "Rolling release that holds latest.json for in-app updates. Do not delete." \
+              --target "$GITHUB_SHA"
+          fi
+          gh release upload updates dist/latest.json --clobber

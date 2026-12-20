@@ -75,6 +75,7 @@
     // not as a network failure (the login redirect would otherwise fail on CORS).
     const init = { method, cache: "no-store", headers: {}, redirect: "manual" };
     if (opts.signal) init.signal = opts.signal;
+    if (opts.keepalive) init.keepalive = true;
     if (body !== undefined) {
       if (body instanceof Blob) { init.body = body; Object.assign(init.headers, opts.headers || {}); }
       else { init.body = JSON.stringify(body); init.headers["Content-Type"] = "application/json"; }
@@ -133,19 +134,59 @@
   function setSettings(patch, { now = false } = {}) {
     settings = { ...settings, ...structuredClone(patch) };
     Object.assign(pendingPatch, structuredClone(patch));
+    blocked = false;
     writeCache({ settings });
     emit();
     clearTimeout(saveTimer);
     const p = new Promise((res) => { saveTimer = setTimeout(() => res(flushSettings()), now ? 0 : 600); });
     return p;
   }
-  async function flushSettings() {
+  // One PUT at a time, so a retry can't pass a newer save. A failed save keeps its patch and, when the cause
+  // is transient (no connection, a 5xx), retries on a backoff timer (5 s, doubling to 60 s), when the
+  // connection returns, and when the page comes back to view. A step-up dialog the user cancelled (403) is not
+  // retried on its own, and a patch the server rejects (other 4xx) is dropped instead of resent forever.
+  // Leaving the page sends what is pending with keepalive, right away even if a PUT is in flight.
+  let flushing = null, retryTimer = null, retryDelay = 5000, blocked = false;
+  function flushSettings(opts = {}) {
+    if (opts.keepalive) return doFlush(opts);
+    if (flushing) return flushing.then(() => flushSettings(opts));
+    return (flushing = doFlush(opts).finally(() => { flushing = null; }));
+  }
+  const transient = (e) => !!e.offline || (e.status >= 500 && e.status < 600);
+  async function doFlush(opts) {
     const patch = pendingPatch; pendingPatch = {};
     if (!Object.keys(patch).length) return;
-    status("saving");
-    try { await req("PUT", "/api/settings", patch); status("saved"); }
-    catch (e) { Object.assign(pendingPatch, patch, pendingPatch); status("error", e.message); }
+    clearTimeout(retryTimer); retryTimer = null;
+    if (!opts.keepalive) status("saving");
+    try { await req("PUT", "/api/settings", patch, opts.keepalive ? { keepalive: true } : {}); retryDelay = 5000; blocked = false; status("saved"); }
+    catch (e) {
+      status("error", e.message);
+      if (e.signedOut) { Object.assign(pendingPatch, patch, pendingPatch); return; }
+      if (e.cancelled || e.status === 403) { blocked = true; Object.assign(pendingPatch, patch, pendingPatch); return; }
+      if (e.status >= 400 && e.status < 500) return;   // rejected for good: don't resend it with every later save
+      Object.assign(pendingPatch, patch, pendingPatch);
+      if (transient(e) && !opts.keepalive) {
+        retryTimer = setTimeout(() => { retryTimer = null; retryPending(); }, retryDelay);
+        retryDelay = Math.min(retryDelay * 2, 60000);
+      }
+    }
   }
+  function retryPending() {
+    if (blocked || !Object.keys(pendingPatch).length) return;
+    clearTimeout(saveTimer);
+    flushSettings();
+  }
+  function flushOnLeave() {
+    if (blocked || !Object.keys(pendingPatch).length) return;
+    clearTimeout(saveTimer);
+    flushSettings({ keepalive: true });
+  }
+  addEventListener("online", retryPending);
+  addEventListener("pagehide", flushOnLeave);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flushOnLeave();
+    else retryPending();
+  });
   let saveState = { state: "idle" };
   function status(state, msg) { saveState = { state, msg }; emit(); }
   function emit() { for (const fn of listeners) try { fn(settings, saveState); } catch (e) { console.error(e); } }
@@ -201,7 +242,7 @@
   const deleteChat = (id) => req("DELETE", `/api/chats/${encodeURIComponent(id)}`);
   const deleteAllChats = () => req("DELETE", "/api/chats");
 
-  // Saves the chat; on a conflict the caller gets {conflict: serverDoc}.
+  // Saves the chat; on a conflict the caller gets {conflict: serverDoc}, if it was deleted elsewhere {gone: true}.
   async function putChat(chat) {
     try {
       const r = await req("PUT", `/api/chats/${encodeURIComponent(chat.id)}`, { chat: clean(chat), rev: chat.rev || 0 });
@@ -209,6 +250,7 @@
       return { ok: true };
     } catch (e) {
       if (e.status === 409 && e.data?.chat) return { conflict: e.data.chat };
+      if (e.status === 409 && e.data?.error === "gone") return { gone: true };   // deleted on another device
       throw e;
     }
   }
@@ -232,6 +274,7 @@
       return r;
     } catch (e) {
       if (e.status === 409 && e.data?.chat) return { conflict: e.data.chat };
+      if (e.status === 409 && e.data?.error === "gone") return { gone: true };   // deleted on another device
       throw e;
     }
   }
@@ -310,8 +353,20 @@
     return r;
   }
 
+  // Sign-out: removes this account's data from the device (chat cache, settings, drafts, queues, Code and
+  // image state). Only the theme survives, so the login page keeps its look.
+  const LOCAL_KEYS = ["shiel.chatDrafts.v1", "shiel.chatQueues.v1", "shiel.codeDrafts.v1", "shiel.codeQueues.v1",
+                      "shiel.image.v1", "code.project", "code.prefs"];
+  function wipeLocal() {
+    let theme;
+    try { theme = readCache().settings?.display?.theme; } catch {}
+    try { localStorage.removeItem(CACHE); } catch {}
+    for (const k of LOCAL_KEYS) { try { localStorage.removeItem(k); } catch {} }
+    if (theme) { try { localStorage.setItem(CACHE, JSON.stringify({ settings: { display: { theme } } })); } catch {} }
+  }
+
   window.Api = {
-    req, DEFAULT_SETTINGS,
+    req, DEFAULT_SETTINGS, wipeLocal,
     get settings() { return settings; },
     loadSettings, setSettings, flushSettings,
     onSettings(fn) { listeners.add(fn); fn(settings, saveState); return () => listeners.delete(fn); },

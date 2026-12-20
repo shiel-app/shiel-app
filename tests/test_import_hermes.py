@@ -78,7 +78,10 @@ class Reader(unittest.TestCase):
     def test_picture_becomes_attachment(self):
         u = self.chats["s6"]["messages"][0]
         self.assertEqual(u["text"], "What is in this picture?")
-        self.assertEqual(self.b["attachments"][u["files"][0]]["data"], hf.PNG)
+        att = self.b["attachments"][u["files"][0]]
+        self.assertNotIn("data", att)
+        with open(att["path"], "rb") as f:
+            self.assertEqual(f.read(), hf.PNG)
 
     def test_profiles_memories(self):
         self.assertEqual([p["id"] for p in self.b["profiles"]], ["default", "coder"])

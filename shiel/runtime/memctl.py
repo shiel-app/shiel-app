@@ -362,6 +362,8 @@ def can_fit(
       it only has to fit the capacity alongside the new need.
     - Unified memory (macOS): checks both `metal_fraction * metal_budget_gb` (default 0.85) minus the
       larger of wired and committed, and `avail_ram_gb + 0.8 * cached_gb - safety_margin`.
+    - No dedicated GPU detected (`vram_total_gb` is 0, non-unified): VRAM needs, extras and
+      commitments are charged to system RAM, so CPU-only hosts admit models that fit in RAM.
     - Discrete GPU (Linux/Windows): checks dedicated `vram_free_gb - vram_margin` and
       `avail_ram_gb - ram_margin`, then committed against the totals. On Windows, strictly uses
       dedicated VRAM and never counts WDDM shared system RAM as VRAM.
@@ -403,6 +405,14 @@ def can_fit(
             True,
             f"fits unified memory ({need:.2f} GB <= {min(metal_headroom, ram_headroom):.2f} GB headroom)",
         )
+
+    if snap.vram_total_gb <= 0:
+        # No dedicated GPU was detected (CPU-only host, iGPU, or unreadable GPU): the model runs
+        # from system RAM, so charge every VRAM figure against RAM instead of refusing outright.
+        need_ram += need_vram
+        extra_ram += extra_vram
+        held_ram += held_vram
+        need_vram = extra_vram = held_vram = 0.0
 
     vram_margin = float(safety_margin_gb) if safety_margin_gb is not None else 0.5
     ram_margin = float(safety_margin_gb) if safety_margin_gb is not None else 1.5

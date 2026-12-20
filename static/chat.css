@@ -1420,3 +1420,6 @@
   .write-acts .pill { min-height: 2.5rem; padding: 0 .7rem; background: var(--fill-1); box-shadow: none; font-size: var(--t-sm); }
   .write-acts .icon-btn { width: 2.5rem; height: 2.5rem; }
 }
+
+/* Right-to-left replies read right-to-left (dir="auto"); code stays left-to-right */
+.body pre, .body code { direction: ltr; unicode-bidi: isolate; text-align: left; }

@@ -219,7 +219,7 @@ impl MirrorDb {
     // ------------------------------------------------------------ KV
     pub fn set_kv(&self, key: &str, value: &Value) {
         if let Ok(raw) = serde_json::to_string(value) {
-            if let Ok(conn) = self.conn.lock() {
+            if let Ok(conn) = self.lock_conn() {
                 let _ = conn.execute(
                     "INSERT INTO kv (key, value, updated_at) VALUES (?1, ?2, ?3)
                      ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
@@ -230,7 +230,7 @@ impl MirrorDb {
     }
 
     pub fn get_kv(&self, key: &str) -> Option<Value> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.lock_conn().ok()?;
         let raw: Option<String> = conn
             .query_row("SELECT value FROM kv WHERE key=?1", params![key], |r| r.get(0))
             .optional()
@@ -241,7 +241,7 @@ impl MirrorDb {
     // ------------------------------------------------------------ Memories
     pub fn set_memories(&self, profile: &str, doc: &Value) {
         if let Ok(raw) = serde_json::to_string(doc) {
-            if let Ok(conn) = self.conn.lock() {
+            if let Ok(conn) = self.lock_conn() {
                 let _ = conn.execute(
                     "INSERT INTO memories (profile, doc_json, updated_at) VALUES (?1, ?2, ?3)
                      ON CONFLICT(profile) DO UPDATE SET doc_json=excluded.doc_json, updated_at=excluded.updated_at",
@@ -252,7 +252,7 @@ impl MirrorDb {
     }
 
     pub fn get_memories(&self, profile: &str) -> Option<Value> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.lock_conn().ok()?;
         let raw: Option<String> = conn
             .query_row("SELECT doc_json FROM memories WHERE profile=?1", params![profile], |r| r.get(0))
             .optional()
@@ -289,7 +289,7 @@ impl MirrorDb {
         let raw = serde_json::to_string(doc).map_err(|e| e.to_string())?;
         let entries = extract_chat_index_entries(doc);
 
-        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut conn = self.lock_conn().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         tx.execute(
             "INSERT INTO chats (id, title, profile, created, updated, pinned, rev, doc_json, synced_at)
@@ -317,7 +317,7 @@ impl MirrorDb {
     }
 
     pub fn list_chats(&self) -> Vec<Value> {
-        let Ok(conn) = self.conn.lock() else {
+        let Ok(conn) = self.lock_conn() else {
             return vec![];
         };
         let Ok(mut stmt) = conn.prepare(
@@ -351,7 +351,7 @@ impl MirrorDb {
 
     pub fn chat_revs(&self) -> std::collections::HashMap<String, i64> {
         let mut out = std::collections::HashMap::new();
-        let Ok(conn) = self.conn.lock() else {
+        let Ok(conn) = self.lock_conn() else {
             return out;
         };
         if let Ok(mut stmt) = conn.prepare("SELECT id, rev FROM chats") {
@@ -365,7 +365,7 @@ impl MirrorDb {
     }
 
     pub fn get_chat(&self, id: &str) -> Option<Value> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.lock_conn().ok()?;
         let raw: Option<String> = conn
             .query_row("SELECT doc_json FROM chats WHERE id=?1", params![id], |r| r.get(0))
             .optional()
@@ -374,7 +374,7 @@ impl MirrorDb {
     }
 
     pub fn delete_chat(&self, id: &str) {
-        if let Ok(mut conn) = self.conn.lock() {
+        if let Ok(mut conn) = self.lock_conn() {
             if let Ok(tx) = conn.transaction() {
                 let _ = tx.execute("DELETE FROM chat_msgs WHERE chat_id=?1", params![id]);
                 let _ = tx.execute("DELETE FROM chats WHERE id=?1", params![id]);
@@ -384,7 +384,7 @@ impl MirrorDb {
     }
 
     pub fn delete_all_chats(&self) {
-        if let Ok(mut conn) = self.conn.lock() {
+        if let Ok(mut conn) = self.lock_conn() {
             if let Ok(tx) = conn.transaction() {
                 let _ = tx.execute("DELETE FROM chat_msgs", []);
                 let _ = tx.execute("DELETE FROM chats", []);
@@ -421,7 +421,7 @@ impl MirrorDb {
         let Ok(raw) = serde_json::to_string(meta) else {
             return;
         };
-        if let Ok(conn) = self.conn.lock() {
+        if let Ok(conn) = self.lock_conn() {
             let _ = conn.execute(
                 "INSERT INTO code_sessions (id, project, agent, title, updated_at, meta_json, synced_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -438,7 +438,7 @@ impl MirrorDb {
     }
 
     pub fn list_code_sessions(&self, project_filter: Option<&str>) -> Vec<Value> {
-        let Ok(conn) = self.conn.lock() else {
+        let Ok(conn) = self.lock_conn() else {
             return vec![];
         };
         let mut out = vec![];
@@ -472,7 +472,7 @@ impl MirrorDb {
     }
 
     pub fn code_session_sync_state(&self, sid: &str) -> Option<(Option<String>, Option<String>, i64)> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.lock_conn().ok()?;
         conn.query_row(
             "SELECT updated_at, epoch, last_n FROM code_sessions WHERE id=?1",
             params![sid],
@@ -483,12 +483,40 @@ impl MirrorDb {
     }
 
     pub fn delete_code_session(&self, sid: &str) {
-        if let Ok(mut conn) = self.conn.lock() {
+        if let Ok(mut conn) = self.lock_conn() {
             if let Ok(tx) = conn.transaction() {
                 let _ = tx.execute("DELETE FROM code_frames WHERE session_id=?1", params![sid]);
                 let _ = tx.execute("DELETE FROM code_msgs WHERE session_id=?1", params![sid]);
                 let _ = tx.execute("DELETE FROM code_sessions WHERE id=?1", params![sid]);
                 let _ = tx.commit();
+            }
+        }
+    }
+
+    /// Lock the connection, recovering from a poisoned mutex: a panic in one call must not make
+    /// every later chat, outbox and search call silently do nothing.
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        Ok(self.conn.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Ids of every Code session in the mirror.
+    pub fn code_session_ids(&self) -> Vec<String> {
+        let Ok(conn) = self.lock_conn() else {
+            return vec![];
+        };
+        conn.prepare("SELECT id FROM code_sessions")
+            .and_then(|mut s| {
+                let it = s.query_map([], |r| r.get::<_, String>(0))?;
+                Ok(it.flatten().collect())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Drop mirrored Code sessions (frames, messages, search rows) the server no longer lists.
+    pub fn prune_code_sessions(&self, keep: &HashSet<String>) {
+        for id in self.code_session_ids() {
+            if !keep.contains(&id) {
+                self.delete_code_session(&id);
             }
         }
     }
@@ -505,7 +533,7 @@ impl MirrorDb {
         let project = state.get("project").and_then(Value::as_str).unwrap_or("");
         let agent = state.get("agent").and_then(Value::as_str);
 
-        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut conn = self.lock_conn().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
 
         // Ensure a code_sessions row exists even if opened before listing
@@ -575,7 +603,11 @@ impl MirrorDb {
         )
         .map_err(|e| e.to_string())?;
 
-        // Re-index code_msgs for full-text search from all frames of this session
+        // Re-index code_msgs for full-text search from all frames of this session. Skip it when
+        // nothing changed: a state-only sync would otherwise re-parse the whole session.
+        if !reset && frames.is_empty() {
+            return tx.commit().map_err(|e| e.to_string());
+        }
         let all_frames: Vec<Value> = {
             let mut stmt = tx
                 .prepare("SELECT frame_json FROM code_frames WHERE session_id=?1 ORDER BY seq ASC")
@@ -603,7 +635,7 @@ impl MirrorDb {
     }
 
     pub fn get_code_replay(&self, sid: &str) -> Option<(Value, Vec<Value>)> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.lock_conn().ok()?;
         let (state_json, meta_json, project, agent): (Option<String>, String, String, Option<String>) = conn
             .query_row(
                 "SELECT state_json, meta_json, project, agent FROM code_sessions WHERE id=?1",
@@ -647,7 +679,7 @@ impl MirrorDb {
 
     // ------------------------------------------------------------ Image Gallery
     pub fn upsert_gallery_items(&self, items: &[Value]) {
-        let Ok(mut conn) = self.conn.lock() else {
+        let Ok(mut conn) = self.lock_conn() else {
             return;
         };
         let Ok(tx) = conn.transaction() else {
@@ -674,7 +706,7 @@ impl MirrorDb {
     }
 
     pub fn list_gallery(&self, before: Option<&str>, limit: usize) -> Value {
-        let Ok(conn) = self.conn.lock() else {
+        let Ok(conn) = self.lock_conn() else {
             return json!({ "items": [], "more": false });
         };
         let lim = (limit.clamp(1, 200) + 1) as i64;
@@ -712,7 +744,7 @@ impl MirrorDb {
     }
 
     pub fn get_gallery_item(&self, id: &str) -> Option<Value> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.lock_conn().ok()?;
         let raw: Option<String> = conn
             .query_row("SELECT meta_json FROM image_gallery WHERE id=?1", params![id], |r| r.get(0))
             .optional()
@@ -720,8 +752,30 @@ impl MirrorDb {
         raw.and_then(|s| serde_json::from_str(&s).ok())
     }
 
+    /// Drop mirrored gallery rows the server no longer returns. `min_created` is the oldest
+    /// `created` in a page that was cut short (`more`): older rows are outside the fetched window
+    /// and are kept. `None` means the page was complete, so every row not in `keep` goes.
+    pub fn prune_gallery(&self, keep: &HashSet<String>, min_created: Option<f64>) {
+        let Ok(conn) = self.lock_conn() else {
+            return;
+        };
+        let rows: Vec<(String, f64)> = conn
+            .prepare("SELECT id, created FROM image_gallery")
+            .and_then(|mut s| {
+                let it = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
+                Ok(it.flatten().collect())
+            })
+            .unwrap_or_default();
+        for (id, created) in rows {
+            if keep.contains(&id) || min_created.map_or(false, |m| created < m) {
+                continue;
+            }
+            let _ = conn.execute("DELETE FROM image_gallery WHERE id=?1", params![id]);
+        }
+    }
+
     pub fn delete_gallery_item(&self, id: &str) {
-        if let Ok(conn) = self.conn.lock() {
+        if let Ok(conn) = self.lock_conn() {
             let _ = conn.execute("DELETE FROM image_gallery WHERE id=?1", params![id]);
         }
     }
@@ -751,7 +805,8 @@ impl MirrorDb {
             return;
         }
 
-        if let Ok(conn) = self.conn.lock() {
+        let mut doomed: Vec<PathBuf> = Vec::new();
+        if let Ok(conn) = self.lock_conn() {
             let _ = conn.execute(
                 "INSERT INTO blobs (cache_key, rel_path, mime, size_bytes, last_access)
                  VALUES (?1, ?2, ?3, ?4, ?5)
@@ -777,7 +832,7 @@ impl MirrorDb {
                         if k == cache_key {
                             continue;
                         }
-                        let _ = fs::remove_file(self.blobs_dir.join(&rp));
+                        doomed.push(self.blobs_dir.join(&rp));
                         let _ = conn.execute("DELETE FROM blobs WHERE cache_key=?1", params![k]);
                         let sz_u = sz.max(0) as u64;
                         if sz_u >= excess {
@@ -788,10 +843,14 @@ impl MirrorDb {
                 }
             }
         }
+        // Delete evicted files after the DB lock is released.
+        for path in doomed {
+            let _ = fs::remove_file(path);
+        }
     }
 
     pub fn has_blob(&self, cache_key: &str) -> bool {
-        let Ok(conn) = self.conn.lock() else {
+        let Ok(conn) = self.lock_conn() else {
             return false;
         };
         let rel: Option<String> = conn
@@ -803,26 +862,29 @@ impl MirrorDb {
     }
 
     pub fn get_blob(&self, cache_key: &str) -> Option<(String, Vec<u8>)> {
-        let conn = self.conn.lock().ok()?;
-        let (rel, mime): (String, String) = conn
-            .query_row(
+        let (rel, mime): (String, String) = {
+            let conn = self.lock_conn().ok()?;
+            conn.query_row(
                 "SELECT rel_path, mime FROM blobs WHERE cache_key=?1",
                 params![cache_key],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .ok()??;
-        let path = self.blobs_dir.join(&rel);
-        let data = fs::read(&path).ok()?;
-        let _ = conn.execute(
-            "UPDATE blobs SET last_access=?2 WHERE cache_key=?1",
-            params![cache_key, now_ms()],
-        );
+            .ok()??
+        };
+        // Read the file without holding the shared DB lock.
+        let data = fs::read(self.blobs_dir.join(&rel)).ok()?;
+        if let Ok(conn) = self.lock_conn() {
+            let _ = conn.execute(
+                "UPDATE blobs SET last_access=?2 WHERE cache_key=?1",
+                params![cache_key, now_ms()],
+            );
+        }
         Some((mime, data))
     }
 
     pub fn clear_blobs(&self) {
-        if let Ok(conn) = self.conn.lock() {
+        if let Ok(conn) = self.lock_conn() {
             let _ = conn.execute("DELETE FROM blobs", []);
         }
         let _ = fs::remove_dir_all(&self.blobs_dir);
@@ -831,9 +893,21 @@ impl MirrorDb {
 
     // ------------------------------------------------------------ Outbox & Drafts
     pub fn enqueue_outbox(&self, method: &str, path: &str, body_json: Option<&str>) {
-        if let Ok(conn) = self.conn.lock() {
-            // Coalesce consecutive PUTs to the same path so only the latest state replays
+        if let Ok(conn) = self.lock_conn() {
+            let mut body: Option<String> = body_json.map(str::to_string);
+            // Coalesce consecutive PUTs to the same path so only the latest state replays.
             if method == "PUT" {
+                let old: Option<String> = conn
+                    .query_row(
+                        "SELECT body_json FROM outbox WHERE method='PUT' AND path=?1 ORDER BY id ASC LIMIT 1",
+                        params![path],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .ok()
+                    .flatten();
+                if let (Some(old), Some(new)) = (old.as_deref(), body.as_deref()) {
+                    body = Some(coalesce_put_body(path, old, new));
+                }
                 let _ = conn.execute(
                     "DELETE FROM outbox WHERE method='PUT' AND path=?1",
                     params![path],
@@ -841,13 +915,13 @@ impl MirrorDb {
             }
             let _ = conn.execute(
                 "INSERT INTO outbox (method, path, body_json, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![method, path, body_json, now_ms()],
+                params![method, path, body, now_ms()],
             );
         }
     }
 
     pub fn list_outbox(&self) -> Vec<OutboxItem> {
-        let Ok(conn) = self.conn.lock() else {
+        let Ok(conn) = self.lock_conn() else {
             return vec![];
         };
         let Ok(mut stmt) = conn.prepare(
@@ -869,13 +943,13 @@ impl MirrorDb {
     }
 
     pub fn remove_outbox(&self, id: i64) {
-        if let Ok(conn) = self.conn.lock() {
+        if let Ok(conn) = self.lock_conn() {
             let _ = conn.execute("DELETE FROM outbox WHERE id=?1", params![id]);
         }
     }
 
     pub fn save_draft(&self, scope_key: &str, text: &str) {
-        if let Ok(conn) = self.conn.lock() {
+        if let Ok(conn) = self.lock_conn() {
             if text.trim().is_empty() {
                 let _ = conn.execute("DELETE FROM drafts WHERE scope_key=?1", params![scope_key]);
             } else {
@@ -889,7 +963,7 @@ impl MirrorDb {
     }
 
     pub fn get_draft(&self, scope_key: &str) -> Option<String> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.lock_conn().ok()?;
         conn.query_row("SELECT text FROM drafts WHERE scope_key=?1", params![scope_key], |r| r.get(0))
             .optional()
             .ok()
@@ -898,7 +972,7 @@ impl MirrorDb {
 
     // ------------------------------------------------------------ Stats
     pub fn stats(&self) -> MirrorStats {
-        let Ok(conn) = self.conn.lock() else {
+        let Ok(conn) = self.lock_conn() else {
             return MirrorStats {
                 chats: 0,
                 code_sessions: 0,
@@ -924,7 +998,7 @@ impl MirrorDb {
     // ------------------------------------------------------------ Unified Offline Search (Chats + Code)
     pub fn search_all(&self, raw_query: &str, limit: usize) -> Vec<SearchHit> {
         let q = raw_query.trim();
-        let Ok(conn) = self.conn.lock() else {
+        let Ok(conn) = self.lock_conn() else {
             return vec![];
         };
 
@@ -1354,13 +1428,19 @@ fn make_snippet(body: &str, terms: &[String], width: usize) -> String {
     if chars.len() <= width {
         return flat;
     }
-    let low = flat.to_lowercase();
-    let hit_byte = terms
-        .iter()
-        .filter_map(|t| low.find(t))
-        .min()
-        .unwrap_or(0);
-    let hit_char = flat[..hit_byte.min(flat.len())].chars().count();
+    // Lowercasing can change a character's byte length (and even its char count), so map each
+    // lowercased byte offset back to the char index in `flat` instead of slicing `flat` with it.
+    let mut low = String::with_capacity(flat.len());
+    let mut starts: Vec<(usize, usize)> = Vec::with_capacity(chars.len());
+    for (ci, ch) in chars.iter().enumerate() {
+        starts.push((low.len(), ci));
+        low.extend(ch.to_lowercase());
+    }
+    let hit_byte = terms.iter().filter_map(|t| low.find(t.as_str())).min().unwrap_or(0);
+    let hit_char = match starts.binary_search_by(|(b, _)| b.cmp(&hit_byte)) {
+        Ok(i) => starts[i].1,
+        Err(i) => starts[i.saturating_sub(1)].1,
+    };
     let start = hit_char.saturating_sub(width / 3);
     let end = (start + width).min(chars.len());
     let start = end.saturating_sub(width);
@@ -1383,10 +1463,105 @@ fn parse_iso_ms(s: Option<&str>) -> f64 {
     raw.parse::<f64>().unwrap_or(0.0)
 }
 
+/// Merge a newly queued PUT body into the one it replaces.
+/// `/api/settings` bodies are partial patches, so their keys are merged (newer wins, null kept: it
+/// means "delete"). `/api/chats/<id>` bodies are whole documents, but the queued body's `rev` must
+/// stay the revision the server last saw: the gateway acknowledges offline saves with rev+1, so the
+/// page's later saves carry revisions the server never issued and would replay as a conflict.
+fn coalesce_put_body(path: &str, old: &str, new: &str) -> String {
+    let (Ok(old_v), Ok(mut new_v)) = (
+        serde_json::from_str::<Value>(old),
+        serde_json::from_str::<Value>(new),
+    ) else {
+        return new.to_string();
+    };
+    if path == "/api/settings" {
+        if let (Some(o), Some(n)) = (old_v.as_object(), new_v.as_object()) {
+            let mut merged = o.clone();
+            for (k, v) in n {
+                merged.insert(k.clone(), v.clone());
+            }
+            return Value::Object(merged).to_string();
+        }
+    } else if path.starts_with("/api/chats/") {
+        if let (Some(rev), Some(n)) = (old_v.get("rev").cloned(), new_v.as_object_mut()) {
+            n.insert("rev".into(), rev);
+            return new_v.to_string();
+        }
+    }
+    new.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn make_snippet_survives_length_changing_lowercase() {
+        let body = format!("\u{130}{} \u{65e5}\u{672c}\u{8a9e}xyz tail", "a".repeat(120));
+        let out = make_snippet(&body, &["\u{65e5}\u{672c}\u{8a9e}".to_string()], 110);
+        assert!(out.contains("\u{65e5}\u{672c}\u{8a9e}"), "{out}");
+    }
+
+    #[test]
+    fn poisoned_lock_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MirrorDb::open(dir.path(), 16).unwrap();
+        let c = db.conn.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = c.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(db.lock_conn().is_ok());
+    }
+
+    #[test]
+    fn prune_code_sessions_and_gallery_drop_server_deleted_rows() {
+        let dir = tempdir().unwrap();
+        let db = MirrorDb::open(dir.path(), 16).unwrap();
+        db.upsert_code_session_meta(&json!({"id": "a", "project": "p", "title": "A", "updatedAt": "1"}));
+        db.upsert_code_session_meta(&json!({"id": "b", "project": "p", "title": "B", "updatedAt": "2"}));
+        let keep: HashSet<String> = ["a".to_string()].into_iter().collect();
+        db.prune_code_sessions(&keep);
+        let ids = db.code_session_ids();
+        assert_eq!(ids, vec!["a".to_string()]);
+
+        let items: Vec<Value> = (1..=5).map(|i| json!({"id": format!("g{i}"), "created": i as f64 * 10.0})).collect();
+        db.upsert_gallery_items(&items);
+        // Window cut at created=30: g1,g2 are older than it and survive; g3 is missing and goes.
+        let keep: HashSet<String> = ["g4", "g5"].iter().map(|s| s.to_string()).collect();
+        db.prune_gallery(&keep, Some(30.0));
+        assert!(db.get_gallery_item("g3").is_none());
+        assert!(db.get_gallery_item("g1").is_some() && db.get_gallery_item("g4").is_some());
+        // Complete page: everything not returned goes.
+        db.prune_gallery(&keep, None);
+        assert!(db.get_gallery_item("g1").is_none() && db.get_gallery_item("g5").is_some());
+    }
+
+    #[test]
+    fn outbox_coalescing_keeps_base_rev_and_merges_settings() {
+        let dir = tempdir().unwrap();
+        let db = MirrorDb::open(dir.path(), 16).unwrap();
+        db.enqueue_outbox("PUT", "/api/chats/a", Some(r#"{"chat":{"title":"one"},"rev":5}"#));
+        db.enqueue_outbox("PUT", "/api/chats/a", Some(r#"{"chat":{"title":"two"},"rev":6}"#));
+        let items = db.list_outbox();
+        assert_eq!(items.len(), 1);
+        let v: Value = serde_json::from_str(items[0].body_json.as_deref().unwrap()).unwrap();
+        assert_eq!(v["rev"], 5);
+        assert_eq!(v["chat"]["title"], "two");
+
+        db.enqueue_outbox("PUT", "/api/settings", Some(r#"{"theme":"dark"}"#));
+        db.enqueue_outbox("PUT", "/api/settings", Some(r#"{"defaults":{"x":1},"k":null}"#));
+        db.enqueue_outbox("PUT", "/api/settings", Some(r#"{"theme":"light"}"#));
+        let items: Vec<_> = db.list_outbox().into_iter().filter(|i| i.path == "/api/settings").collect();
+        assert_eq!(items.len(), 1);
+        let v: Value = serde_json::from_str(items[0].body_json.as_deref().unwrap()).unwrap();
+        assert_eq!(v["theme"], "light");
+        assert_eq!(v["defaults"]["x"], 1);
+        assert!(v["k"].is_null() && v.as_object().unwrap().contains_key("k"));
+    }
 
     #[test]
     fn chats_branches_and_cjk_fts_search() {

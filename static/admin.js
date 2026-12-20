@@ -662,6 +662,7 @@
           const b = el("button", "btn small", "Revoke");
           b.type = "button";
           b.addEventListener("click", async () => {
+            if (!await Dialog.confirm(`Sign ${s.owner} out of ${s.device || "this device"}? They will need to sign in again.`, { title: "Revoke session", ok: "Revoke", danger: true })) return;
             b.disabled = true;
             try { await authReq("DELETE", `sessions/${encodeURIComponent(s.id)}`); loadSessions(); }
             catch (e) { b.disabled = false; $("loadErrorText").textContent = e.message; setBanner(true); }
@@ -868,10 +869,6 @@
             if (u.email !== d.self_email && u.configured) {
               const clr = el("button", "btn-danger small", "Clear roles");
               clr.type = "button";
-              if (u.is_admin && adminCount <= 1) {
-                clr.disabled = true;
-                clr.title = "Keep at least one admin account.";
-              }
               clr.addEventListener("click", async () => {
                 if (!await Dialog.confirm(`Clear all configured roles for ${u.email} and revoke any personal API key? They can still sign in if Cloudflare Access allows them.`, { title: "Clear roles", ok: "Clear roles", danger: true })) return;
                 clr.disabled = true;
@@ -1089,10 +1086,11 @@
               const delBtn = el("button", "btn-danger small", "Delete");
               delBtn.type = "button";
               delBtn.addEventListener("click", async () => {
-                if (!await Dialog.confirm(`Delete account ${u.email}? Their sign-in access and sessions will be removed immediately.`, { ok: "Delete", danger: true })) return;
+                if (!await Dialog.confirm(`Delete account ${u.email}? Their sign-in access and sessions will be removed immediately. Their chats, files and memories stay under this email, and anyone who later signs up with it will see them.`, { ok: "Delete", danger: true })) return;
+                const purge = await Dialog.confirm(`Also erase ${u.email}'s chats, files, memories and settings? This cannot be undone.`, { ok: "Erase data", cancel: "Keep data", danger: true });
                 delBtn.disabled = true;
                 try {
-                  await authReq("DELETE", `users/${encodeURIComponent(u.id)}`);
+                  await authReq("DELETE", `users/${encodeURIComponent(u.id)}${purge ? "?purge_data=1" : ""}`);
                   showAuthNotice(`Deleted account ${u.email}.`);
                   await loadBuiltinUsers();
                 } catch (e) { showAuthNotice(e.message, null, true); delBtn.disabled = false; }
@@ -1631,7 +1629,10 @@
     if (mem.pressure) parts.push(`pressure ${mem.pressure}`);
     parts.push(`swaps ${full(stats.swaps || 0)}`);
     parts.push(`yields ${full(stats.gpu_yields || 0)}`);
-    $("runtimeHint").textContent = parts.join(" · ");
+    // Registry warnings (invalid models.json, skipped model rows) come first and turn the hint red.
+    const warns = (Array.isArray(rt.warnings) ? rt.warnings : []).map(String).filter(Boolean);
+    $("runtimeHint").textContent = (warns.length ? warns.concat(parts) : parts).join(" · ");
+    $("runtimeHint").classList.toggle("bad", warns.length > 0);
 
     table($("runtimeModels"), [
       {

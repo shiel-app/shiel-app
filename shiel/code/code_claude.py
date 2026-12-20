@@ -435,6 +435,23 @@ class ClaudeAdapter:
     def _mcp_path(self, owner):
         return os.path.join(self.home(owner), "mcp-servers.json")
 
+    def _managed_path(self, owner):
+        return os.path.join(self.home(owner), "mcp-managed.json")
+
+    def _read_managed(self, path):
+        """Names of the mcp-servers.json entries that came from Connectors, or None if never recorded."""
+        d = self._read_mcp_file(path)
+        m = d.get("managed")
+        return {str(x) for x in m} if isinstance(m, list) else None
+
+    @staticmethod
+    def _write_json(path, doc):
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(doc, f, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+
     def _settings_path(self, owner):
         return os.path.join(self.home(owner), "settings.json")
 
@@ -484,11 +501,26 @@ class ClaudeAdapter:
         mpath = self._mcp_path(owner)
         existing = self._read_mcp_file(mpath)
         servers = dict(existing.get("mcpServers") or {})
-        conn = self.connectors_fn(owner) if self.connectors_fn else {}
-        if isinstance(conn, dict) and isinstance(conn.get("mcp_servers"), dict):
-            for k, v in conn["mcp_servers"].items():
-                if k not in servers and isinstance(v, dict):
-                    servers[k] = v
+        try:
+            conn = self.connectors_fn(owner) if self.connectors_fn else {}
+        except Exception:
+            conn = {}   # a broken connector must not stop the session from starting
+        fresh = {k: v for k, v in ((conn.get("mcp_servers") or {}).items() if isinstance(conn, dict) and isinstance(conn.get("mcp_servers"), dict) else [])
+                 if isinstance(v, dict)}
+        # Entries the last launch wrote from Connectors are Shiel's to refresh or drop; the rest are the user's.
+        # (No record yet, from before it was kept: treat entries with a Connectors name as Shiel's.)
+        mgpath = self._managed_path(owner)
+        prev = self._read_managed(mgpath)
+        if prev is None:
+            prev = set(fresh)
+        for k in prev:
+            servers.pop(k, None)
+        managed = []
+        for k, v in fresh.items():
+            if k not in servers:
+                servers[k] = v
+                managed.append(k)
+        self._write_json(mgpath, {"managed": managed})
         servers.pop(code_web.SERVER_NAME, None)      # Shiel's own entry replaces any other of that name
         if web and web[0] and web[1]:
             servers[code_web.SERVER_NAME] = code_web.entry(web[0], web[1])
@@ -815,6 +847,12 @@ class ClaudeAdapter:
         if s and s.proc:
             s.proc.stop("delete")
         try:
+            m = self.journal.meta(sid) or {}
+            code_acp.purge_agent_files(os.path.join(self.home(m.get("owner") or "local"), "home"),
+                                       [m.get("agent_sid"), *(m.get("old_agent_sids") or [])])
+        except (OSError, ValueError):
+            pass
+        try:
             self.journal.delete(sid)
         except ValueError:
             return False
@@ -1071,6 +1109,15 @@ class ClaudeAdapter:
             kept_frames.append(f)
 
         s.user_uuids = s.user_uuids[:idx]
+        if prev_turn_uuid is None:
+            # Rewound to the first message: nothing to resume at, so start Claude's conversation over
+            old_sids = list(s.meta.get("old_agent_sids") or []) + ([s.agent_sid] if s.agent_sid else [])
+            s.agent_sid = str(uuid.uuid4())
+            s.resume_session = False
+            s.fork_from = None
+            s.meta.update(agent_sid=s.agent_sid, resume_session=False, old_agent_sids=old_sids)
+            s.meta.pop("fork_from", None)
+            self.journal.update(sid, agent_sid=s.agent_sid, resume_session=False, fork_from=None, old_agent_sids=old_sids)
         s.resume_at = prev_turn_uuid
         s.meta["user_uuids"] = s.user_uuids
         s.meta["resume_at"] = prev_turn_uuid
@@ -1147,6 +1194,8 @@ class ClaudeAdapter:
     def remove_plugin(self, name, owner="local"):
         if name == code_web.SERVER_NAME:
             return False        # Shiel's built-in web server stays
+        if name in (self._read_managed(self._managed_path(owner)) or set()):
+            return False        # from Connectors: the next launch would add it back
         mpath = self._mcp_path(owner)
         doc = self._read_mcp_file(mpath)
         servers = doc.get("mcpServers") or {}
@@ -1525,6 +1574,11 @@ class ClaudeAdapter:
         s.prompting, s.last = False, time.time()
         s.tools.clear()
         s.fork_from = None
+        if s.resume_at or s.meta.get("resume_at"):
+            # The rewound turn has been answered: the process now holds the real history, so a
+            # restart must not cut the conversation back to the old rewind point.
+            s.meta.pop("resume_at", None)
+            self.journal.update(s.sid, resume_at=None)
         s.resume_at = None
         # Usage & context window
         cost = None if s.local else msg.get("total_cost_usd")
@@ -1565,10 +1619,11 @@ class ClaudeAdapter:
         self.journal.flush(s.sid)
 
     def _exited(self, s, proc, key, code):
-        self.pool.release(key)
         self.journal.flush(s.sid)
         if s.proc is not proc:
+            # A newer process owns the pool slot now; releasing here would uncount it.
             return
+        self.pool.release(key)
         s.proc = None
         self._cleanup(s)
         why = proc.why

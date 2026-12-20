@@ -672,7 +672,9 @@ def _express_base(probe, catalog, use_ollama=False):
         "access": "local",
         "backend": "ollama" if (use_ollama and ollama_tags) else "managed",
         "engine": "auto",
-        "autoBench": probe.get("osKind") == "linux" and probe.get("accel") in ("cuda", "rocm"),
+        # Express installs one engine and never the extra native model packs a benchmark pulls
+        # (33-54 GB), which its disk check does not count. Customize can turn the benchmark on.
+        "autoBench": False,
         "benchProfile": "",
         "model": model_id,
         "quant": None,
@@ -1002,6 +1004,9 @@ def validate_choices(probe, choices, catalog):
             return "Enter your Cloudflare Access team domain."
         if len((choices.get("cfAud") or "").strip()) < 8:
             return "Enter your Cloudflare Access application AUD tag."
+        admin = (choices.get("cfAdmin") or "").strip()
+        if "@" not in admin or admin.startswith("@") or admin.endswith("@"):
+            return "Enter the email you sign in with through Cloudflare Access. It becomes the admin."
     elif access == "tailscale":
         if not probe.get("has", {}).get("tailscale"):
             return "Install and sign in to Tailscale, then click Check again."

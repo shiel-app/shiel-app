@@ -159,9 +159,10 @@ class Repos(Base):
         import subprocess
         d = os.path.join(self.home, "proj")
         subprocess.run(["git", "init", "-q", "-b", "feature/x", d], check=True)
-        subprocess.run(["git", "-C", d, "remote", "add", "origin", "git@github.com:TigerFeng37/chat.feng.works.git"], check=True)
-        self.assertEqual(codemode.repo_info(d), {"repo": "TigerFeng37/chat.feng.works", "branch": "feature/x"})
+        subprocess.run(["git", "-C", d, "remote", "add", "origin", "git@github.com:example-org/example-repo.git"], check=True)
+        self.assertEqual(codemode.repo_info(d), {"repo": "example-org/example-repo", "branch": "feature/x"})
         subprocess.run(["git", "-C", d, "remote", "set-url", "origin", "https://github.com/a/b"], check=True)
+        codemode._repo_cache.clear()   # repo_info is cached for a few seconds
         self.assertEqual(codemode.repo_info(d)["repo"], "a/b")
 
     def test_repo_info_plain_folder(self):
@@ -187,7 +188,7 @@ class SelfProject(Base):
         super().setUp()
         self.me = os.path.join(self.home, ".local", "share", "shiel-app")
         os.makedirs(self.me)
-        codemode.configure({"code_users": ["me@x.com", "dev@x.com"], "admins": ["me@x.com"],
+        codemode.configure({"code_users": ["me@x.com", "dev@x.com"], "code_project_roots": [self.home], "admins": ["me@x.com"],
                             "code_daemon": "http://127.0.0.1:9", "code_home": self.code_home,
                             "code_service": None, "require_access": True, "code_self_dir": self.me,
                             "code_containers": os.path.join(self.root, "containers")}, self.store, home=self.home)
@@ -310,7 +311,7 @@ class AgentPicker(Base):
         fake = {"id": "fake-acp", "label": "Fake", "description": "A test agent.", "verified": True,
                 "command": _sys.executable, "args": ["-I", os.path.join(os.path.dirname(__file__), "fixtures", "fake_acp_agent.py")],
                 "env": {"FAKE_KEY": "{api_key}"}}
-        codemode.configure({"code_users": ["me@x.com", "dev@x.com"], "admins": ["boss@x.com"],
+        codemode.configure({"code_users": ["me@x.com", "dev@x.com"], "code_project_roots": [self.home], "admins": ["boss@x.com"],
                             "code_daemon": "http://127.0.0.1:9", "code_home": self.code_home, "code_service": None,
                             "require_access": True, "code_agents_dir": os.path.join(self.root, "agents"),
                             "code_agents": dict({"definitions": [fake]}, **agents_cfg)}, self.store, home=self.home)
@@ -572,7 +573,7 @@ class Ownership(Base):
     def setUp(self, **cfg):
         super().setUp()
         self.proj = os.path.join(self.home, "Qwen Code")
-        codemode.configure(dict({"code_users": [A, B, BOSS], "admins": [BOSS], "code_daemon": "http://127.0.0.1:9",
+        codemode.configure(dict({"code_users": [A, B, BOSS], "code_project_roots": [self.home], "admins": [BOSS], "code_daemon": "http://127.0.0.1:9",
                                  "code_home": self.code_home, "code_service": None, "require_access": True,
                                  "code_containers": os.path.join(self.root, "containers")}, **cfg),
                            self.store, home=self.home)

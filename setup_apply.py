@@ -22,6 +22,7 @@ import re
 import secrets
 import socket
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -73,7 +74,9 @@ def default_paths(app_dir=None, config_dir=None, home=None):
         "local_bin": os.path.join(h, ".local", "bin"),
         "logs_dir": logs,
         "launch_agents": os.path.join(h, "Library", "LaunchAgents"),
-        "systemd_user": os.path.join(h, ".config", "systemd", "user"),
+        # systemd reads user units from $XDG_CONFIG_HOME (same rule as hostos), not always ~/.config
+        "systemd_user": os.path.join(hostos._xdg("XDG_CONFIG_HOME", ".config") if (sys.platform.startswith("linux") and home is None)
+                                     else os.path.join(h, ".config"), "systemd", "user"),
         "qwen_home": os.path.join(h, ".config", "qwen-code"),
         "qwen_prefix": os.path.join(h, ".local", "share", "qwen-code"),
         "comfy_dir": os.path.join(h, "ComfyUI"),
@@ -218,6 +221,26 @@ class DiskSpaceError(SetupError):
 
 class DownloadInterrupted(ConnectionError):
     """The connection closed before the whole file arrived. The .part file is kept to resume."""
+
+
+def _tailscale_text(v):
+    if isinstance(v, bytes):
+        v = v.decode("utf-8", errors="replace")
+    return v or ""
+
+
+def _tailscale_hint(out, timed_out=False):
+    """A plain next step for a failed `tailscale serve`, or None when the output says nothing known."""
+    m = re.search(r"https://login\.tailscale\.com/\S+", out)
+    if m or "not enabled" in out.lower():
+        where = m.group(0) if m else "the Tailscale admin console"
+        return f"Tailscale Serve is not enabled for your tailnet. Enable Serve and HTTPS at {where}, then press Try again."
+    low = out.lower()
+    if "access denied" in low or "permission denied" in low:
+        return "Tailscale needs permission to let this account manage Serve. Run `sudo tailscale set --operator=$USER` in a terminal, then press Try again."
+    if timed_out:
+        return "Tailscale Serve did not finish. Make sure Tailscale is running and signed in, then press Try again."
+    return None
 
 
 def _is_rate_limited(exc):
@@ -563,61 +586,85 @@ def resolve_node_release(os_kind, arch, catalog, fetch_text=None):
     if not name:
         raise RuntimeError(f"No bundled Node.js archive configured for {key}")
     url = f"{base}/{name}"
-    sha = None
+    pin = ((nc.get("sha256") or {}).get(name) or "").strip().lower()
+    if re.fullmatch(r"[0-9a-f]{64}", pin):
+        return {"version": ver, "name": name, "url": url, "sha256": pin}
+    # No catalog pin: the archive must match nodejs.org's SHASUMS256.txt. A failed or missing sums file is an
+    # error, never a silent switch to an unverified download.
     sums_url = f"{base}/SHASUMS256.txt"
     if fetch_text:
-        try:
-            sha = parse_node_shasums(fetch_text(sums_url), name)
-        except Exception:
-            sha = None
+        text = fetch_text(sums_url)
     else:
-        try:
-            if not catalog or setup_plan.check_allowed_url(sums_url, catalog):
-                req = urllib.request.Request(sums_url, headers={"User-Agent": USER_AGENT})
-                with urllib.request.urlopen(req, timeout=20) as r:
-                    sha = parse_node_shasums(r.read().decode("utf-8", errors="replace"), name)
-        except Exception:
-            sha = None
+        if catalog and not setup_plan.check_allowed_url(sums_url, catalog):
+            raise RuntimeError(f"Refusing request to non-allowlisted host: {sums_url}")
+        req = urllib.request.Request(sums_url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            text = r.read().decode("utf-8", errors="replace")
+    sha = parse_node_shasums(text, name)
+    if not sha:
+        raise RuntimeError(f"No checksum for {name} in {sums_url}")
     return {"version": ver, "name": name, "url": url, "sha256": sha}
+
+
+SMALL_SINGLE_BYTES = 1_000_000_000   # a lone GGUF under 1 GB beside a full split set is not the model
+_AUX_DIRS = {"mtp", "engram", "draft"}
+_AUX_PREFIXES = ("dflash-", "mtp-", "draft-")
+
+
+def _is_aux_gguf(path):
+    """True for draft/MTP helper GGUFs that share a quant name with the real model."""
+    parts = path.lower().split("/")
+    return any(p in _AUX_DIRS for p in parts[:-1]) or parts[-1].startswith(_AUX_PREFIXES)
 
 
 def select_gguf_files(tree_entries, quant):
     """From HF `/api/models/<repo>/tree/main` entries, pick GGUF file(s) matching `quant`.
 
     Handles both single-file GGUFs and split GGUFs (`*-00001-of-00002.gguf`).
+    Returns [] when the repo has no file for exactly `quant`: a different quant has another size and
+    quality than the plan and the memory fit assumed, so it is never substituted.
     """
     ggufs = [
         e for e in (tree_entries or [])
         if e.get("type") == "file"
         and str(e.get("path") or "").lower().endswith(".gguf")
         and "mmproj" not in str(e.get("path") or "").lower()
+        and not _is_aux_gguf(str(e.get("path") or ""))
     ]
     q_norm = re.escape(quant).replace("_", "[_-]?")
     rx = re.compile(rf"(?:^|[-_.]){q_norm}(?:[-_.]|\.gguf$)", re.I)
     matched = [e for e in ggufs if rx.search(os.path.basename(e["path"]))]
-    if not matched:
-        # Fallback: loose substring match (e.g., Q4_K_M -> q4_k)
-        short = quant.split("_")[0].lower()
-        matched = [e for e in ggufs if short in os.path.basename(e["path"]).lower()]
     if not matched:
         return []
 
     # Check if matched contains split shards vs single files
     split_rx = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.I)
     singles = [e for e in matched if not split_rx.match(os.path.basename(e["path"]))]
-    if singles:
-        # Prefer exact case-insensitive quant token, smallest path depth
-        singles.sort(key=lambda e: (e["path"].count("/"), len(e["path"])))
+    # Group split shards by directory + stem; a set is usable only when all N of M shards are present
+    groups, totals = {}, {}
+    for e in matched:
+        m = split_rx.match(os.path.basename(e["path"]))
+        if m:
+            key = (os.path.dirname(e["path"]), m.group(1))
+            groups.setdefault(key, []).append(e)
+            totals[key] = int(m.group(3))
+    complete = {k: v for k, v in groups.items() if len({x["path"] for x in v}) == totals[k]}
+    if not complete:
+        complete = groups   # incomplete sets are still better than nothing when no single file matches
+
+    def _size(e):
+        lfs = e.get("lfs") or {}
+        return int(lfs.get("size") or e.get("size") or 0)
+
+    singles.sort(key=lambda e: (e["path"].count("/"), len(e["path"])))
+    use_single = bool(singles)
+    if singles and complete and 0 < _size(singles[0]) < SMALL_SINGLE_BYTES:
+        use_single = False   # a lone small file next to a full split set is a helper file, not the model
+    if use_single:
         chosen = [singles[0]]
     else:
-        # Group split shards by stem and take the first complete stem
-        groups = {}
-        for e in matched:
-            m = split_rx.match(os.path.basename(e["path"]))
-            if m:
-                groups.setdefault(m.group(1), []).append(e)
-        best_stem = sorted(groups.keys(), key=len)[0]
-        chosen = sorted(groups[best_stem], key=lambda e: e["path"])
+        best = sorted(complete, key=lambda k: (len(k[1]), k[0]))[0]
+        chosen = sorted(complete[best], key=lambda e: e["path"])
 
     out = []
     for e in chosen:
@@ -1271,6 +1318,45 @@ def _pid_alive(pid):
     except OSError:
         return False
     return True
+
+
+def pid_command(pid):
+    """The command line of a running process ("" when it cannot be read). `ps` on macOS and Linux, with
+    /proc as the Linux fallback. Windows is not read (see pid_is_shiel)."""
+    try:
+        r = subprocess.run(["ps", "-p", str(int(pid)), "-o", "command="], capture_output=True, text=True,
+                           timeout=5, check=False)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            return f.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def command_is_shiel(command, paths=None):
+    """Whether a process command line looks like one of Shiel's own: the web app (server.py), the API proxy
+    (api_proxy.py), llama-server, or any process that names Shiel's app or config folder."""
+    if not command:
+        return False
+    tokens = command.replace("\\", "/").split()
+    names = {t.rsplit("/", 1)[-1] for t in tokens}
+    if names & {"server.py", "api_proxy.py"} or any(n.startswith("llama-server") for n in names):
+        return True
+    return any(d and d in command for d in ((paths or {}).get("config_dir"), (paths or {}).get("app_dir"),
+                                           (paths or {}).get("bin_dir")))
+
+
+def pid_is_shiel(pid, paths=None):
+    """Whether `pid` is a Shiel process, not an unrelated one that reused a pid recorded in pids.json (after a
+    reboot or crash). False when the command line cannot be read, so the caller leaves the process alone.
+    Windows is not checked (the command line needs WMI) and counts as Shiel's."""
+    if sys.platform == "win32":
+        return True
+    return command_is_shiel(pid_command(pid), paths)
 
 
 def bootstrap_in_progress(app_dir, now=None):
@@ -2433,9 +2519,19 @@ class InstallJob:
         headers = {"Authorization": f"Bearer {p['api_key']}"} if p.get("api_key") else {}
         req = urllib.request.Request(url, headers=headers)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=5) as r:
-            if r.status >= 400:
-                raise RuntimeError(f"Model server returned HTTP {r.status}")
+        base = p["url"].rstrip("/")
+        try:
+            with opener.open(req, timeout=5):
+                pass
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise SetupError(f"HTTP {e.code} from {url}",
+                                 plain=f"The server rejected the API key ({e.code}). Check the key, then press Try again.") from e
+            raise SetupError(f"HTTP {e.code} from {url}",
+                             plain=f"The server at {base} answered with an error ({e.code}). Check the address, then press Try again.") from e
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            raise SetupError(f"No answer from {url}: {e}",
+                             plain=f"Nothing answered at {base}. If this is Ollama, start it. Otherwise check the address and port, then press Try again.") from e
 
     def _do_drawthings_install(self, idx, p):
         ver = p.get("version", "v26.1128.0")
@@ -2443,8 +2539,11 @@ class InstallJob:
         asset = self.catalog["draw_things"]["asset"]
         url = f"https://github.com/{repo}/releases/download/{ver}/{asset}"
         dest = os.path.join(self.paths["local_bin"], asset)
+        # The catalog's checksum pin (version -> sha256) applies when it has this version; verified on mismatch.
+        pin = ((self.catalog["draw_things"].get("sha256") or {}).get(ver) or "").strip().lower()
         self.downloader(
             url, dest,
+            expected_sha256=pin if re.fullmatch(r"[0-9a-f]{64}", pin) else None,
             on_progress=lambda frac: self._update_item(idx, p=round(frac, 3)),
             catalog=self.catalog,
         )
@@ -2773,9 +2872,16 @@ class InstallJob:
 
     def _do_tailscale_serve(self, idx, p):
         ts = shutil.which("tailscale") or "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-        r = self.run_cmd([ts, "serve", "--bg", f"http://127.0.0.1:{p.get('port', 8090)}"], capture_output=True, text=True, check=False)
+        try:
+            r = self.run_cmd([ts, "serve", "--bg", f"http://127.0.0.1:{p.get('port', 8090)}"],
+                             capture_output=True, text=True, check=False, timeout=20)
+        except subprocess.TimeoutExpired as e:
+            out = _tailscale_text(e.stdout) + "\n" + _tailscale_text(e.stderr)
+            raise SetupError("tailscale serve did not finish within 20 s: " + out.strip()[-300:],
+                             plain=_tailscale_hint(out, timed_out=True))
         if r.returncode != 0:
-            raise RuntimeError((r.stderr or r.stdout or "tailscale serve failed").strip()[-300:])
+            out = _tailscale_text(r.stderr) + "\n" + _tailscale_text(r.stdout)
+            raise SetupError((out.strip() or "tailscale serve failed")[-300:], plain=_tailscale_hint(out))
 
     def _do_write_config(self, idx, p):
         cfg_dir = self.paths["config_dir"]
@@ -2881,7 +2987,8 @@ class InstallJob:
             if searx:
                 webui["searxng_url"] = searx
 
-        _write_json(webui_path, webui)
+        # webui.json can hold the Anthropic key, so it is owner-only like the other secret files
+        _write_secret_file(webui_path, json.dumps(webui, indent=2, ensure_ascii=False) + "\n")
 
         if c.get("search") == "brave" and (c.get("braveKey") or "").strip():
             _write_secret_file(os.path.join(cfg_dir, "brave-api-key"), c["braveKey"].strip() + "\n")
@@ -2900,20 +3007,20 @@ class InstallJob:
 
         if wants_api:
             proxy_path = os.path.join(cfg_dir, "api-proxy.json")
+            lora_info = self.state_ctx.get("lora_info") or {}
+            proxy_models = {p["model_id"]: {"lora": []}}
+            if lora_info.get("protocol") == "radiance":
+                aname = lora_info.get("adapter_name", "unfiltered")
+                proxy_models = {
+                    p["model_id"]: {},
+                    f"{p['model_id']}-unfiltered": {"model": f"{p['model_id']}:{aname}"},
+                }
+            elif self.state_ctx.get("lora_path"):
+                proxy_models = {
+                    p["model_id"]: {"lora": [{"id": 0, "scale": 0.0}]},
+                    f"{p['model_id']}-unfiltered": {"model": p["model_id"], "lora": [{"id": 0, "scale": 1.0}]},
+                }
             if not os.path.exists(proxy_path):
-                lora_info = self.state_ctx.get("lora_info") or {}
-                proxy_models = {p["model_id"]: {"lora": []}}
-                if lora_info.get("protocol") == "radiance":
-                    aname = lora_info.get("adapter_name", "unfiltered")
-                    proxy_models = {
-                        p["model_id"]: {},
-                        f"{p['model_id']}-unfiltered": {"model": f"{p['model_id']}:{aname}"},
-                    }
-                elif self.state_ctx.get("lora_path"):
-                    proxy_models = {
-                        p["model_id"]: {"lora": [{"id": 0, "scale": 0.0}]},
-                        f"{p['model_id']}-unfiltered": {"model": p["model_id"], "lora": [{"id": 0, "scale": 1.0}]},
-                    }
                 _write_json(proxy_path, {
                     "listen": "127.0.0.1",
                     "port": 8081,
@@ -2921,6 +3028,19 @@ class InstallJob:
                     "upstream": "http://127.0.0.1:8080" if omlx_run else p["upstream"],
                     "models": {} if omlx_run else proxy_models,
                 })
+            else:
+                # A re-run: refresh what setup owns (upstream, this model and its alias); keep user edits
+                proxy = _read_json(proxy_path, {})
+                if not isinstance(proxy, dict):
+                    proxy = {}
+                before = json.dumps(proxy, sort_keys=True)
+                proxy["upstream"] = p["upstream"]
+                models = proxy.get("models") if isinstance(proxy.get("models"), dict) else {}
+                for k, v in proxy_models.items():
+                    models.setdefault(k, v)
+                proxy["models"] = models
+                if json.dumps(proxy, sort_keys=True) != before:
+                    _write_json(proxy_path, proxy)
 
         active_engine = self.state_ctx.get("omlx_engine") if omlx_run else self.state_ctx.get("active_engine")
         llama_bin = self.state_ctx.get("llama_bin", "")
@@ -3114,6 +3234,10 @@ class InstallJob:
             r0 = systemctl("daemon-reload")
             r1 = systemctl("enable", "--now", *unit_names) if _rc_ok(r0) else r0
             if _rc_ok(r0) and _rc_ok(r1):
+                # `enable --now` leaves a running unit alone, so a re-run would keep serving the old model and config
+                r2 = systemctl("try-restart", *unit_names)
+                if not _rc_ok(r2):
+                    self._log(f"  couldn't restart the running Shiel services: {_cmd_text(r2)}")
                 self._enable_linger(idx, sd_env)
                 return
             autostart_failed = True
@@ -3129,6 +3253,7 @@ class InstallJob:
 
         # Windows, autostart=False, or autostart registration failed: start directly via detached background processes
         pid_file = os.path.join(self.paths["config_dir"], "pids.json")
+        self._stop_recorded(pid_file)
         pids = {}
         for role, _, _, _, argv, logf, extra_env, wdir in services:
             with open(logf, "ab") as lf:
@@ -3157,6 +3282,39 @@ class InstallJob:
         if autostart_failed:
             self._log("  Shiel is running now but will not start by itself when you turn on the computer")
             self._update_item(idx, note="Shiel will not start by itself when you turn on the computer")
+
+    def _stop_recorded(self, pid_file):
+        """Stop the processes a previous direct start recorded in pids.json (only those), so a re-run
+        does not start a second copy and lose track of the first. Dead or bad entries are ignored."""
+        old = _read_json(pid_file, {})
+        pids = []
+        for v in (old.values() if isinstance(old, dict) else []):
+            try:
+                pids.append(int(v))
+            except (TypeError, ValueError):
+                pass
+        live = [p for p in pids if p > 0 and p != os.getpid() and _pid_alive(p) and pid_is_shiel(p, getattr(self, "paths", None))]
+        for p in live:
+            try:
+                if sys.platform == "win32":
+                    subprocess.run(["taskkill", "/PID", str(p), "/T"], capture_output=True, check=False)
+                else:
+                    os.kill(p, 15)
+            except OSError:
+                pass
+        deadline = time.monotonic() + 10
+        while live and time.monotonic() < deadline:
+            live = [p for p in live if _pid_alive(p)]
+            if live:
+                time.sleep(0.2)
+        for p in live:
+            try:
+                if sys.platform == "win32":
+                    subprocess.run(["taskkill", "/PID", str(p), "/T", "/F"], capture_output=True, check=False)
+                else:
+                    os.kill(p, getattr(signal, "SIGKILL", 15))
+            except OSError:
+                pass
 
     def _enable_linger(self, idx, env):
         """Keep the user's services running after logout and start them at boot (loginctl enable-linger).
@@ -3189,6 +3347,8 @@ class InstallJob:
         if runs_model_service(stack):
             up = (stack.get("upstream") or health.get("upstream") or "http://127.0.0.1:8080").rstrip("/")
             checks.append(("model", up, "/v1/models", self._port_of(up, 8080)))
+        if stack.get("api"):
+            checks.append(("model API", "http://127.0.0.1:8081", "/v1/models", 8081))
         for label, base, probe_path, port in checks:
             host = urllib.parse.urlsplit(base).hostname or "127.0.0.1"
             if host not in ("127.0.0.1", "localhost", "::1"):
@@ -3198,7 +3358,9 @@ class InstallJob:
             if _answers_json(base + probe_path):
                 continue   # already Shiel's own (an earlier install or a restart)
             raise SetupError(f"Port {port} ({label}) is already used by another program on this computer",
-                             kind="port")
+                             kind="port",
+                             plain=f"Another program is using port {port}, which Shiel needs for its {label}. "
+                                   "Close that program, then press Try again.")
 
     HEALTH_WEB_SECONDS = 45
     HEALTH_MODEL_SECONDS = 180

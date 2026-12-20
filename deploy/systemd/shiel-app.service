@@ -1,5 +1,5 @@
 # Shiel (server.py) on 127.0.0.1:8090. Assumes the repo is at ~/.local/share/shiel-app with its
-# venv in venv/, and config/key files in ~/.config/shiel. Install: see docs/linux.md.
+# venv in venv/, and config/key files in ~/.config/shiel. Install: see the Linux guide at https://docs.shiel.app.
 [Unit]
 Description=Shiel
 After=shiel-server.service

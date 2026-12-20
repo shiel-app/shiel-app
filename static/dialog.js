@@ -28,11 +28,21 @@
     return new Promise((resolve) => {
       const d = el("dialog", "dlg");
       const form = el("form", "dlg-card"); form.method = "dialog"; form.noValidate = true;
-      const head = el("h2", "dlg-title", title || ""); head.id = `dlgT${++uid}`;
-      d.setAttribute("aria-labelledby", head.id);
+      const n = ++uid;
       d.setAttribute("role", confirmOnly ? "alertdialog" : "dialog");
-      if (title) form.append(head);
-      if (message) form.append(el("p", "dlg-msg", message));
+      // name the dialog by its heading; a title-less one is named by its message or field label, never a dangling id
+      if (title) {
+        const head = el("h2", "dlg-title", title); head.id = `dlgT${n}`;
+        form.append(head);
+        d.setAttribute("aria-labelledby", head.id);
+      } else {
+        d.setAttribute("aria-label", message || field?.label || "Dialog");
+      }
+      if (message) {
+        const msg = el("p", "dlg-msg", message); msg.id = `dlgM${n}`;
+        form.append(msg);
+        d.setAttribute("aria-describedby", msg.id);
+      }
 
       let input = null, err = null;
       if (field) {

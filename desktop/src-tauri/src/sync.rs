@@ -255,10 +255,57 @@ async fn flush_outbox(state: &AppState, server_url: &str, cookie: Option<&str>) 
                     }
                     db.remove_outbox(item.id);
                 } else if status == reqwest::StatusCode::CONFLICT {
-                    // Server has a newer revision; adopt server doc so we don't loop forever
-                    if let Ok(val) = resp.json::<Value>().await {
-                        if let Some(server_chat) = val.get("chat") {
-                            let _ = db.upsert_chat(server_chat);
+                    // The server moved on while we were offline. Offline edits win: retry once on
+                    // top of the server's revision. Only if that fails too, adopt the server doc
+                    // so we don't loop forever.
+                    let val = resp.json::<Value>().await.ok();
+                    let server_chat = val.as_ref().and_then(|v| v.get("chat")).cloned();
+                    let mut retried = false;
+                    if item.method == "PUT" && item.path.starts_with("/api/chats/") {
+                        if let (Some(sc), Some(body)) = (&server_chat, &item.body_json) {
+                            if let (Some(srev), Ok(mut bv)) =
+                                (sc.get("rev").and_then(Value::as_i64), serde_json::from_str::<Value>(body))
+                            {
+                                if let Some(o) = bv.as_object_mut() {
+                                    o.insert("rev".into(), json!(srev));
+                                    let mut r2 = state
+                                        .http
+                                        .put(&url)
+                                        .header("Sec-Fetch-Site", "same-origin")
+                                        .header("Content-Type", "application/json")
+                                        .body(bv.to_string());
+                                    if let Some(c) = cookie.filter(|s| !s.is_empty()) {
+                                        r2 = r2.header("Cookie", c);
+                                    }
+                                    if let Ok(resp2) = r2.send().await {
+                                        if resp2.status().is_success() {
+                                            if let Ok(v2) = resp2.json::<Value>().await {
+                                                if let (Some(cid), Some(rev)) = (
+                                                    item.path.strip_prefix("/api/chats/"),
+                                                    v2.get("rev").and_then(Value::as_i64),
+                                                ) {
+                                                    if let Some(mut chat) = db.get_chat(cid) {
+                                                        if let Some(obj) = chat.as_object_mut() {
+                                                            obj.insert("rev".into(), json!(rev));
+                                                            let _ = db.upsert_chat(&chat);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            retried = true;
+                                        } else if resp2.status().is_server_error() {
+                                            return;
+                                        }
+                                    } else {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !retried {
+                        if let Some(sc) = &server_chat {
+                            let _ = db.upsert_chat(sc);
                         }
                     }
                     db.remove_outbox(item.id);
@@ -421,6 +468,14 @@ pub async fn sync_once(state: Arc<AppState>) {
             get_json(&state, &server_url, cookie_ref, "/api/code/sessions?project=all").await
         {
             if let Some(sessions) = sess_resp.get("sessions").and_then(Value::as_array) {
+                let mut keep_sessions: HashSet<String> = HashSet::new();
+                for s in sessions {
+                    if let Some(sid) = s.get("id").and_then(Value::as_str) {
+                        keep_sessions.insert(sid.to_string());
+                    }
+                }
+                // Sessions deleted on the server (another device, an admin) leave the mirror too.
+                db.prune_code_sessions(&keep_sessions);
                 for s in sessions {
                     let Some(sid) = s.get("id").and_then(Value::as_str) else {
                         continue;
@@ -471,6 +526,21 @@ pub async fn sync_once(state: Arc<AppState>) {
         if let Ok(Some(gal)) = get_json(&state, &server_url, cookie_ref, "/api/image/gallery?limit=120").await {
             if let Some(items) = gal.get("items").and_then(Value::as_array) {
                 db.upsert_gallery_items(items);
+                let keep_gallery: HashSet<String> = items
+                    .iter()
+                    .filter_map(|i| i.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect();
+                let more = gal.get("more").and_then(Value::as_bool).unwrap_or(false);
+                let min_created = items
+                    .iter()
+                    .filter_map(|i| i.get("created").and_then(Value::as_f64))
+                    .fold(None, |m: Option<f64>, c| Some(m.map_or(c, |x| x.min(c))));
+                // A cut-short page only covers rows as new as its oldest item.
+                if !more {
+                    db.prune_gallery(&keep_gallery, None);
+                } else if min_created.is_some() {
+                    db.prune_gallery(&keep_gallery, min_created);
+                }
                 for it in items.iter().take(PREFETCH_GALLERY_THUMBS) {
                     if let Some(id) = it.get("id").and_then(Value::as_str) {
                         let thumb_path = format!("/api/image/files/{}.webp", urlencoding_seg(id));

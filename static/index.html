@@ -94,7 +94,7 @@
     </button>
     <label class="chat-search chat-part">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg>
-      <input id="chatSearch" type="search" placeholder="Search chats" aria-label="Search chats" autocomplete="off">
+      <input id="chatSearch" dir="auto" type="search" placeholder="Search chats" aria-label="Search chats" autocomplete="off">
     </label>
     <div class="profile-modes chat-part" id="profileModes" role="radiogroup" aria-label="Profile" hidden></div>
     <nav class="chat-list chat-part" id="chatList" aria-label="Chats"></nav>
@@ -129,7 +129,8 @@
 
   <main class="main">
     <section class="view" data-view="chat" id="view-chat">
-      <section class="thread" id="thread" aria-live="polite">
+      <section class="thread" id="thread">
+        <p class="sr-only" role="status" aria-live="polite" id="threadLive"></p>
         <header class="chat-title" id="chatTitle" aria-live="off" hidden>
           <div class="chat-title-in">
             <div class="chat-title-name" id="chatTitleName"></div>
@@ -193,7 +194,7 @@
             <input type="file" id="fileInput" multiple hidden>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 11.5l-8.2 8.2a5 5 0 01-7.1-7.1l8.5-8.5a3.3 3.3 0 014.7 4.7l-8.5 8.5a1.7 1.7 0 01-2.4-2.4l7.8-7.8"/></svg>
           </label>
-          <textarea id="input" rows="1" placeholder="Ask anything, or type / for more" enterkeyhint="send" aria-label="Message"></textarea>
+          <textarea id="input" dir="auto" rows="1" placeholder="Ask anything, or type / for more" enterkeyhint="send" aria-label="Message"></textarea>
           <div class="box-actions">
             <button type="button" class="icon-btn stop-inline" id="stopReply" aria-label="Stop" data-tooltip="Stop" hidden>
               <svg class="i-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>

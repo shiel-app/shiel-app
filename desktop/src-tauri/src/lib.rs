@@ -275,6 +275,16 @@ fn toggle_main_window(app: &AppHandle) {
     }
 }
 
+/// Delay before the `tick`-th cookie check of the sign-in window: 800 ms for the first minute,
+/// then 2 s. The poller runs until the window closes, so there is no end to the schedule.
+pub(crate) fn auth_poll_delay(tick: u32) -> Duration {
+    if tick < 75 {
+        Duration::from_millis(800)
+    } else {
+        Duration::from_secs(2)
+    }
+}
+
 /// Opens a native WebviewWindow to complete Cloudflare Access (or remote SSO) login,
 /// extracts the resulting HttpOnly cookies via Tauri's WKHTTPCookieStore / WebKitGTK bridge,
 /// persists them to DesktopConfig, and triggers an immediate background sync.
@@ -302,24 +312,35 @@ pub fn open_auth_window(state: Arc<AppState>, server_url: &str) -> Result<(), St
     let target_url = parsed.clone();
     let server_origin = parsed.origin().ascii_serialization();
     tauri::async_runtime::spawn(async move {
-        let mut ticks = 0u32;
-        while ticks < 300 {
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            ticks += 1;
-            let Some(win) = app_clone.get_webview_window("auth") else {
-                break;
-            };
-            let Ok(cookies) = win.cookies_for_url(target_url.clone()) else {
-                continue;
-            };
-            if cookies.is_empty() {
-                continue;
+        let mut tick = 0u32;
+        let mut last_header: Option<String> = None;
+        // Poll for as long as the sign-in window is open: a slow code from a phone or an
+        // email can take far longer than a fixed deadline.
+        loop {
+            tokio::time::sleep(auth_poll_delay(tick)).await;
+            tick = tick.saturating_add(1);
+            let win = app_clone.get_webview_window("auth");
+            let closed = win.is_none();
+            if let Some(w) = &win {
+                if let Ok(cookies) = w.cookies_for_url(target_url.clone()) {
+                    if !cookies.is_empty() {
+                        last_header = Some(
+                            cookies
+                                .iter()
+                                .map(|c| format!("{}={}", c.name(), c.value()))
+                                .collect::<Vec<_>>()
+                                .join("; "),
+                        );
+                    }
+                }
             }
-            let cookie_header = cookies
-                .iter()
-                .map(|c| format!("{}={}", c.name(), c.value()))
-                .collect::<Vec<_>>()
-                .join("; ");
+            // The cookies may only authenticate once the window is gone, so try once more then.
+            let Some(cookie_header) = last_header.clone() else {
+                if closed {
+                    break;
+                }
+                continue;
+            };
 
             // Verify whether these cookies now authenticate /api/config
             if let ProbeOutcome::Online {
@@ -341,11 +362,16 @@ pub fn open_auth_window(state: Arc<AppState>, server_url: &str) -> Result<(), St
                     rt.model_name = model_name;
                 }
                 state.trigger_sync();
-                let _ = win.close();
+                if let Some(w) = &win {
+                    let _ = w.close();
+                }
                 if let Some(main_win) = app_clone.get_webview_window("main") {
                     let _ = main_win.eval("window.ShielDesktop?.onSignedIn?.()");
                     let _ = main_win.set_focus();
                 }
+                break;
+            }
+            if closed {
                 break;
             }
         }
@@ -775,5 +801,12 @@ mod tests {
         assert!(auth
             .resolve_access("plugin:opener|open_url", "main", "main", &gateway_root)
             .is_none());
+    }
+
+    #[test]
+    fn auth_poll_never_gives_up() {
+        assert_eq!(auth_poll_delay(0), Duration::from_millis(800));
+        assert_eq!(auth_poll_delay(1000), Duration::from_secs(2));
+        assert_eq!(auth_poll_delay(u32::MAX), Duration::from_secs(2));
     }
 }

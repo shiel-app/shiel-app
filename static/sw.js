@@ -1,7 +1,8 @@
 // Service worker: shows push notifications and opens the right chat or session when one is tapped, and
 // shows offline.html instead of the browser's error page when the server can't be reached at all.
 // The app itself is never cached: every page and file loads fresh from the server. The only copies kept
-// are the offline page and what it needs, refreshed each time this worker installs.
+// are the offline page and what it needs, refreshed each time this worker installs. server.py appends a hash
+// of those files to this script when serving it, so a release that changes them reinstalls the worker.
 "use strict";
 
 const OFFLINE_CACHE = "shiel-offline-1";

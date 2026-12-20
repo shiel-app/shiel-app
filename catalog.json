@@ -24,6 +24,7 @@
   "llama_cpp": {
     "repo": "ggml-org/llama.cpp",
     "fallback_tag": "b13043",
+    "sha256": {},
     "min_external_build": 12977,
     "min_external_build_note": "Oldest llama.cpp build Shiel uses from outside its own folder: b12977 is the build this deployment runs Qwen4 on with every flag Shiel passes (--jinja, --api-key-file, -fa on, --n-cpu-moe, --mmproj, --lora-scaled, --alias, --list-devices). The flags are older than that; the model's architecture support is the binding limit, so the floor is the oldest build verified to run it. engine_scan also reads --help and rejects a build missing any flag. --spec-type ngram-mod is optional (setup_apply.llama_spec_type asks the binary).",
     "targets": {
@@ -31,28 +32,28 @@
         "label": "macOS arm64, Metal",
         "support": "supported",
         "mb": 34,
-        "patterns": ["llama-.*-bin-macos-arm64\\.(tar\\.gz|zip)$"]
+        "patterns": ["^llama-.*-bin-macos-arm64\\.(tar\\.gz|zip)$"]
       },
       "mac-x64": {
         "label": "macOS x64",
         "support": "experimental",
         "mb": 32,
-        "patterns": ["llama-.*-bin-macos-x64\\.(tar\\.gz|zip)$"]
+        "patterns": ["^llama-.*-bin-macos-x64\\.(tar\\.gz|zip)$"]
       },
       "linux-cuda": {
         "label": "Linux x64, CUDA 12 (bundled runtime)",
         "support": "supported",
         "mb": 612,
         "patterns": [
-          "llama-.*-bin-ubuntu-cuda-12\\..*-x64\\.(tar\\.gz|zip)$",
-          "llama-.*-bin-ubuntu-cuda-.*-x64\\.(tar\\.gz|zip)$",
-          "llama-.*-bin-ubuntu-x64-cuda.*\\.(tar\\.gz|zip)$",
-          "llama-.*-bin-ubuntu-vulkan-x64\\.(tar\\.gz|zip)$",
-          "llama-.*-bin-ubuntu-x64\\.(tar\\.gz|zip)$"
+          "^llama-.*-bin-ubuntu-cuda-12\\..*-x64\\.(tar\\.gz|zip)$",
+          "^llama-.*-bin-ubuntu-cuda-.*-x64\\.(tar\\.gz|zip)$",
+          "^llama-.*-bin-ubuntu-x64-cuda.*\\.(tar\\.gz|zip)$",
+          "^llama-.*-bin-ubuntu-vulkan-x64\\.(tar\\.gz|zip)$",
+          "^llama-.*-bin-ubuntu-x64\\.(tar\\.gz|zip)$"
         ],
         "cudart_patterns": [
-          "cudart-llama-.*-bin-ubuntu-cuda-12\\..*-x64\\.(tar\\.gz|zip)$",
-          "cudart-llama-.*-bin-ubuntu-cuda-.*-x64\\.(tar\\.gz|zip)$"
+          "^cudart-llama-.*-bin-ubuntu-cuda-12\\..*-x64\\.(tar\\.gz|zip)$",
+          "^cudart-llama-.*-bin-ubuntu-cuda-.*-x64\\.(tar\\.gz|zip)$"
         ]
       },
       "linux-cuda13": {
@@ -60,14 +61,14 @@
         "support": "supported",
         "mb": 640,
         "patterns": [
-          "llama-.*-bin-ubuntu-cuda-13\\..*-x64\\.(tar\\.gz|zip)$",
-          "llama-.*-bin-ubuntu-cuda-12\\..*-x64\\.(tar\\.gz|zip)$",
-          "llama-.*-bin-ubuntu-cuda-.*-x64\\.(tar\\.gz|zip)$",
-          "llama-.*-bin-ubuntu-vulkan-x64\\.(tar\\.gz|zip)$"
+          "^llama-.*-bin-ubuntu-cuda-13\\..*-x64\\.(tar\\.gz|zip)$",
+          "^llama-.*-bin-ubuntu-cuda-12\\..*-x64\\.(tar\\.gz|zip)$",
+          "^llama-.*-bin-ubuntu-cuda-.*-x64\\.(tar\\.gz|zip)$",
+          "^llama-.*-bin-ubuntu-vulkan-x64\\.(tar\\.gz|zip)$"
         ],
         "cudart_patterns": [
-          "cudart-llama-.*-bin-ubuntu-cuda-13\\..*-x64\\.(tar\\.gz|zip)$",
-          "cudart-llama-.*-bin-ubuntu-cuda-12\\..*-x64\\.(tar\\.gz|zip)$"
+          "^cudart-llama-.*-bin-ubuntu-cuda-13\\..*-x64\\.(tar\\.gz|zip)$",
+          "^cudart-llama-.*-bin-ubuntu-cuda-12\\..*-x64\\.(tar\\.gz|zip)$"
         ]
       },
       "linux-arm64-cuda13": {
@@ -75,12 +76,12 @@
         "support": "experimental",
         "mb": 590,
         "patterns": [
-          "llama-.*-bin-ubuntu-cuda-13\\..*-arm64\\.(tar\\.gz|zip)$",
-          "llama-.*-bin-ubuntu-vulkan-arm64\\.(tar\\.gz|zip)$",
-          "llama-.*-bin-ubuntu-arm64\\.(tar\\.gz|zip)$"
+          "^llama-.*-bin-ubuntu-cuda-13\\..*-arm64\\.(tar\\.gz|zip)$",
+          "^llama-.*-bin-ubuntu-vulkan-arm64\\.(tar\\.gz|zip)$",
+          "^llama-.*-bin-ubuntu-arm64\\.(tar\\.gz|zip)$"
         ],
         "cudart_patterns": [
-          "cudart-llama-.*-bin-ubuntu-cuda-13\\..*-arm64\\.(tar\\.gz|zip)$"
+          "^cudart-llama-.*-bin-ubuntu-cuda-13\\..*-arm64\\.(tar\\.gz|zip)$"
         ]
       },
       "linux-rocm": {
@@ -88,8 +89,8 @@
         "support": "experimental",
         "mb": 292,
         "patterns": [
-          "llama-.*-bin-ubuntu-rocm-.*-x64\\.(tar\\.gz|zip)$",
-          "llama-.*-bin-ubuntu-hip-.*-x64\\.(tar\\.gz|zip)$"
+          "^llama-.*-bin-ubuntu-rocm-.*-x64\\.(tar\\.gz|zip)$",
+          "^llama-.*-bin-ubuntu-hip-.*-x64\\.(tar\\.gz|zip)$"
         ]
       },
       "linux-vulkan": {
@@ -97,36 +98,36 @@
         "support": "supported",
         "mb": 41,
         "patterns": [
-          "llama-.*-bin-ubuntu-vulkan-x64\\.(tar\\.gz|zip)$",
-          "llama-.*-bin-ubuntu-x64-vulkan\\.(tar\\.gz|zip)$",
-          "llama-.*-bin-ubuntu-x64\\.(tar\\.gz|zip)$"
+          "^llama-.*-bin-ubuntu-vulkan-x64\\.(tar\\.gz|zip)$",
+          "^llama-.*-bin-ubuntu-x64-vulkan\\.(tar\\.gz|zip)$",
+          "^llama-.*-bin-ubuntu-x64\\.(tar\\.gz|zip)$"
         ]
       },
       "linux-arm64": {
         "label": "Linux arm64, CPU",
         "support": "experimental",
         "mb": 25,
-        "patterns": ["llama-.*-bin-ubuntu-arm64\\.(tar\\.gz|zip)$"]
+        "patterns": ["^llama-.*-bin-ubuntu-arm64\\.(tar\\.gz|zip)$"]
       },
       "linux-cpu": {
         "label": "Linux x64, CPU",
         "support": "supported",
         "mb": 28,
-        "patterns": ["llama-.*-bin-ubuntu-x64\\.(tar\\.gz|zip)$"]
+        "patterns": ["^llama-.*-bin-ubuntu-x64\\.(tar\\.gz|zip)$"]
       },
       "win-cuda": {
         "label": "Windows x64, CUDA 12",
         "support": "supported",
         "mb": 580,
         "patterns": [
-          "llama-.*-bin-win-cuda-12.*-x64\\.zip$",
-          "llama-.*-bin-win-cuda-cu12.*-x64\\.zip$",
-          "llama-.*-bin-win-vulkan-x64\\.zip$"
+          "^llama-.*-bin-win-cuda-12.*-x64\\.zip$",
+          "^llama-.*-bin-win-cuda-cu12.*-x64\\.zip$",
+          "^llama-.*-bin-win-vulkan-x64\\.zip$"
         ],
         "cudart_patterns": [
-          "cudart-llama-bin-win-cuda-12.*-x64\\.zip$",
-          "cudart-llama-.*-bin-win-cuda-12.*-x64\\.zip$",
-          "cudart-llama-.*win-cuda.*-x64\\.zip$"
+          "^cudart-llama-bin-win-cuda-12.*-x64\\.zip$",
+          "^cudart-llama-.*-bin-win-cuda-12.*-x64\\.zip$",
+          "^cudart-llama-.*win-cuda.*-x64\\.zip$"
         ],
         "fallback_target": "win-vulkan"
       },
@@ -134,15 +135,15 @@
         "label": "Windows x64, Vulkan",
         "support": "supported",
         "mb": 44,
-        "patterns": ["llama-.*-bin-win-vulkan-x64\\.zip$"]
+        "patterns": ["^llama-.*-bin-win-vulkan-x64\\.zip$"]
       },
       "win-cpu": {
         "label": "Windows x64, CPU",
         "support": "supported",
         "mb": 30,
         "patterns": [
-          "llama-.*-bin-win-cpu-x64\\.zip$",
-          "llama-.*-bin-win-avx2-x64\\.zip$"
+          "^llama-.*-bin-win-cpu-x64\\.zip$",
+          "^llama-.*-bin-win-avx2-x64\\.zip$"
         ]
       }
     }
@@ -165,6 +166,7 @@
   },
   "node": {
     "version": "22.14.0",
+    "sha256": {},
     "base_url": "https://nodejs.org/dist/v22.14.0",
     "mb": 26,
     "targets": {
@@ -306,6 +308,7 @@
   },
   "draw_things": {
     "support": "supported",
+    "sha256": {},
     "repo": "drawthingsai/draw-things-community",
     "version": "v26.1128.0",
     "asset": "draw-things-cli",
@@ -507,8 +510,8 @@
       "display_name": "Qwen4 35B",
       "rank": 1,
       "bench": {"chat": 91, "code": 97, "agent": 100, "tok_s": 39.2, "ref_gbs": 400},
-      "repo": "Qwen/Qwen4-35B-A3B-GGUF",
-      "fallback_repos": ["unsloth/Qwen4-35B-A3B-GGUF"],
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "fallback_repos": [],
       "params": 35,
       "sizeParams": 55.4,
       "moe": true,
@@ -559,6 +562,13 @@
       },
       "kvKB": 20,
       "kv": {"kvBytesPerToken": 20480, "swaBytesPerToken": 0, "swaWindow": 0, "moe": {"experts": 256, "used": 8, "expertFrac": 0.555, "moeLayers": 41, "leadingDense": 0}, "from": "GGUF header, Qwen4-35B-A3B-UD-Q5_K_M (10 of 41 layers use attention)", "omlxExtraBytesPerToken": 3440},
+      "files": {
+      "Q8_0": {"gb": 55.87, "bytes": 59993231392, "files": [{"path": "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"}, {"path": "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"}]},
+      "Q6_K": {"gb": 47.45, "bytes": 50947469600, "files": [{"path": "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf"}, {"path": "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf"}]},
+      "Q5_K_M": {"gb": 39.47, "bytes": 42378167072, "files": [{"path": "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf"}, {"path": "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf"}]},
+      "Q4_K_M": {"gb": 32.77, "bytes": 35184587040, "files": [{"path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"}, {"path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"}]},
+      "IQ2_M": {"gb": 24.79, "bytes": 26612994336, "files": [{"path": "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf"}, {"path": "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf"}]}
+      },
       "desc": "A mixture of experts, so it's quick for its size. Reads images."
     },
     {

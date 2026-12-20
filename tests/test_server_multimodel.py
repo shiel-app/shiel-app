@@ -590,6 +590,7 @@ class HandlerMultiModelEndpointsTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertIn("memory", status_doc)
         self.assertEqual(status_doc["queued_turns"], 0)
+        self.assertEqual(status_doc["warnings"], list(self.reg.warnings))
         self.assertEqual(len(status_doc["models"]), 2)
 
         fake_spec = registry.ModelSpec(id="found-gguf", name="Found GGUF", path="/tmp/found.gguf", ctx=8192)

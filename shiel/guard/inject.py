@@ -592,16 +592,20 @@ def _flag_echoes(part, special):
 
 
 def _strings(v, path=""):
-    """(path, string) for every 'description' string in a tool definition (nested too)."""
-    if isinstance(v, dict):
-        for k, x in v.items():
-            if k == "description" and isinstance(x, str):
-                yield path + "/description", x
-            else:
-                yield from _strings(x, path + "/" + str(k))
-    elif isinstance(v, list):
-        for i, x in enumerate(v):
-            yield from _strings(x, path + f"/{i}")
+    """(path, string) for every 'description' string in a tool definition (nested too). Iterative, so hostile
+    nesting can't exhaust the stack."""
+    stack = [(v, path)]
+    while stack:
+        x, p = stack.pop()
+        if isinstance(x, dict):
+            for k, y in reversed(list(x.items())):
+                if k == "description" and isinstance(y, str):
+                    yield p + "/description", y
+                else:
+                    stack.append((y, p + "/" + str(k)))
+        elif isinstance(x, list):
+            for i in range(len(x) - 1, -1, -1):
+                stack.append((x[i], p + f"/{i}"))
 
 
 def _flag_tool(tool, special):

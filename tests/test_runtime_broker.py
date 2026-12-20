@@ -917,6 +917,13 @@ class TestEvictSettle(unittest.TestCase):
 
 
 class TestEnginePolicyKwargs(unittest.TestCase):
+    def setUp(self):
+        # no default master-key file: these tests cover only what the policy sets
+        from unittest import mock
+        p = mock.patch.object(broker_mod.os.path, "isfile", return_value=False)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_policy_engine_settings_become_worker_kwargs(self):
         kw = broker_mod._engine_kwargs_from_policy({
             "llama_bin": "~/llama/llama-server",

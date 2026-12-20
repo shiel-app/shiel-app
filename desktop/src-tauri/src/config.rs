@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopConfig {
-    /// Configured Shiel server origin (e.g. "http://127.0.0.1:8090" or "https://chat.feng.works").
+    /// Configured Shiel server origin (e.g. "http://127.0.0.1:8090" or "https://chat.example.com").
     #[serde(default)]
     pub server_url: String,
     /// Last known authenticated account email ("local" when Cloudflare Access is off).
@@ -54,6 +54,26 @@ impl Default for DesktopConfig {
     }
 }
 
+/// True when a scheme-less server address names the loopback host itself (`localhost`, `127.x.x.x`,
+/// `[::1]`), judged on the whole host and not a prefix, so `localhost.example.com` stays https.
+fn bare_host_is_loopback(input: &str) -> bool {
+    let authority = input.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, tail)) if tail.is_empty() || tail.starts_with(':') => h,
+            _ => return false,
+        }
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.to_ascii_lowercase();
+    if host == "localhost" || host == "::1" {
+        return true;
+    }
+    host.parse::<std::net::Ipv4Addr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
 impl DesktopConfig {
     pub fn normalize_url(raw: &str) -> Result<String, String> {
         let trimmed = raw.trim();
@@ -62,7 +82,7 @@ impl DesktopConfig {
         }
         let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             trimmed.to_string()
-        } else if trimmed.starts_with("127.0.0.1") || trimmed.starts_with("localhost") {
+        } else if bare_host_is_loopback(trimmed) {
             format!("http://{trimmed}")
         } else {
             format!("https://{trimmed}")
@@ -150,6 +170,23 @@ impl DesktopConfig {
 #[cfg(test)]
 mod tests {
     use super::DesktopConfig;
+
+    #[test]
+    fn bare_addresses_use_http_only_for_real_loopback() {
+        for (input, want) in [
+            ("localhost:8090", "http://localhost:8090"),
+            ("127.0.0.1:8090", "http://127.0.0.1:8090"),
+            ("127.0.0.1", "http://127.0.0.1"),
+            ("[::1]:8090", "http://[::1]:8090"),
+            ("localhost.example.com", "https://localhost.example.com"),
+            ("localhost-nas.example.org", "https://localhost-nas.example.org"),
+            ("127.0.0.1.nip.io", "https://127.0.0.1.nip.io"),
+            ("localhost@evil.example.com", "https://evil.example.com"),
+            ("example.com", "https://example.com"),
+        ] {
+            assert_eq!(DesktopConfig::normalize_url(input).unwrap(), want, "{input}");
+        }
+    }
 
     #[test]
     fn loopback_servers_are_local() {

@@ -176,6 +176,12 @@ def eligible_engines(probe, model_id, catalog, choices=None, run_cmd=subprocess.
 
     want_lora = bool(choices.get("lora"))
     explicit_engine = str(choices.get("engine") or "auto").strip()
+    # Strata and Basalt are third-party engines with no pinned release: they are never part of an automatic
+    # (Express) benchmark, only when the user names one or turns on `allowExperimental`.
+    allow_third_party = bool(choices.get("allowExperimental"))
+
+    def third_party_ok(eid):
+        return allow_third_party or explicit_engine == eid
     filter_lora = want_lora and (not explicit_engine or explicit_engine == "auto")
 
     if accel == "cuda":
@@ -197,7 +203,8 @@ def eligible_engines(probe, model_id, catalog, choices=None, run_cmd=subprocess.
         strata_spec = engines_cat.get("strata") or {}
         strata_models = set(strata_spec.get("models") or [])
         if (
-            not filter_lora
+            third_party_ok("strata")
+            and not filter_lora
             and (not strata_models or model_id in strata_models)
             and (arch == "x64" or (arch == "arm64" and supports_cuda13))
         ):
@@ -209,7 +216,8 @@ def eligible_engines(probe, model_id, catalog, choices=None, run_cmd=subprocess.
         basalt_spec = engines_cat.get("basalt") or {}
         basalt_models = set(basalt_spec.get("models") or [])
         if (
-            not filter_lora
+            third_party_ok("basalt")
+            and not filter_lora
             and is_blackwell
             and supports_cuda13
             and _glibc_ok(probe, basalt_spec.get("min_glibc"))
@@ -218,6 +226,10 @@ def eligible_engines(probe, model_id, catalog, choices=None, run_cmd=subprocess.
         ):
             add("basalt")
 
+        return out
+
+    # The AMD llama.cpp builds (Vulkan, ROCm) and Radiance are x64-only
+    if arch != "x64":
         return out
 
     # AMD Linux (`accel == "rocm"`): always benchmark Vulkan vs ROCm (+ Radiance when supported)
@@ -508,10 +520,17 @@ def prepare_engine_model(engine_meta, model_plan, model_id, paths, *, gguf_path=
 # ------------------------------------------------------------------ Release resolution & installation
 
 def _match_asset(assets, patterns):
+    """First asset matching the first pattern that matches any. Names starting `cudart-` are the CUDA
+    runtime bundles, not the engine: they are skipped unless the pattern itself targets `cudart`, so an
+    unanchored `llama-.*-bin-ubuntu-cuda-...` can't pick `cudart-llama-...` (which sorts first)."""
     for pat in patterns or []:
         rx = re.compile(pat, re.I)
+        want_cudart = pat.lstrip("^").lower().startswith("cudart")
         for a in assets or []:
-            if rx.search(a.get("name") or ""):
+            name = a.get("name") or ""
+            if name.lower().startswith("cudart") and not want_cudart:
+                continue
+            if rx.search(name):
                 return a
     return None
 
@@ -536,10 +555,13 @@ def _http_text(url, catalog=None, timeout=20):
         return r.read().decode("utf-8", errors="replace")
 
 
-def _release_from_pinned_tag(repo, tag, patterns, extra_patterns, catalog, fetch_text):
+def _release_from_pinned_tag(repo, tag, patterns, extra_patterns, catalog, fetch_text, pins=None):
     """Build release info for `tag` from github.com's asset listing, with no API call (the API
     allows only 60 requests an hour per address). Asset links are then the direct
-    github.com/<repo>/releases/download/<tag>/<asset> URLs. No checksum is available this way."""
+    github.com/<repo>/releases/download/<tag>/<asset> URLs. The listing carries no checksum, so `sha256`
+    comes from `pins` (asset name -> sha256, the catalog's pin map) when it has the asset, else it is None
+    and `resolve_github_release` asks the API for the digest."""
+    pins = pins or {}
     html = fetch_text(f"https://github.com/{repo}/releases/expanded_assets/{tag}", catalog=catalog)
     prefix = f"/{repo}/releases/download/{tag}/"
     names = []
@@ -553,15 +575,42 @@ def _release_from_pinned_tag(repo, tag, patterns, extra_patterns, catalog, fetch
     if not asset:
         return None
     info = _asset_info(asset, tag=tag)
+    info["sha256"] = _pin(pins, info["name"]) or info["sha256"]
     if extra_patterns:
         extra = _match_asset(assets, extra_patterns)
         if extra:
             info["extra"] = _asset_info(extra, tag=tag)
+            info["extra"]["sha256"] = _pin(pins, info["extra"]["name"]) or info["extra"]["sha256"]
     return info
 
 
+def _pin(pins, name):
+    v = (pins or {}).get(name)
+    return v.lower() if isinstance(v, str) and re.fullmatch(r"[0-9a-fA-F]{64}", v) else None
+
+
+def _fill_digests(info, repo, tag, catalog, fetch_json):
+    """Best effort: when a pinned-tag release came without checksums, read the API's per-asset `digest`
+    (one request) so the download is verified. Silent when the API is rate limited or unreachable."""
+    wanted = [i for i in (info, info.get("extra")) if i and not i.get("sha256")]
+    if not wanted:
+        return
+    try:
+        rel = fetch_json(f"https://api.github.com/repos/{repo}/releases/tags/{tag}", catalog=catalog)
+    except Exception:
+        return
+    if not isinstance(rel, dict):
+        return
+    by_name = {a.get("name"): _asset_info(a, tag=tag) for a in rel.get("assets") or []
+               if isinstance(a, dict) and a.get("name") and a.get("browser_download_url")}
+    for i in wanted:
+        got = by_name.get(i["name"])
+        if got and got.get("sha256"):
+            i["sha256"] = got["sha256"]
+
+
 def resolve_github_release(repo, patterns, catalog, fetch_json, fallback_tag=None, extra_patterns=None,
-                           fetch_text=None):
+                           fetch_text=None, pins=None, tag=None):
     """Find a GitHub release in `repo` that carries an asset matching `patterns`.
 
     With `fallback_tag` the pinned release is tried first through github.com's direct download
@@ -570,14 +619,24 @@ def resolve_github_release(repo, patterns, catalog, fetch_json, fallback_tag=Non
     a fake `fetch_json` never touch the network). Then `/releases/latest` and
     `/releases?per_page=10` (needed for repos like ggml-org/llama.cpp where build releases are
     prereleases and `latest` may be a source tag), then the API entry for `fallback_tag`.
+    `pins` maps asset names to sha256 (the catalog's pin map) for the pinned-tag path, which otherwise has
+    its digests read from the API on a best-effort basis. With `tag`, only that release's API entry is used.
     """
     last_err = None
+    if tag:
+        rel = fetch_json(f"https://api.github.com/repos/{repo}/releases/tags/{tag}", catalog=catalog)
+        asset = _match_asset((rel or {}).get("assets") or [], patterns)
+        if not asset or not asset.get("browser_download_url"):
+            raise RuntimeError(f"No matching release archive in {repo} {tag}")
+        return _asset_info(asset, tag=rel.get("tag_name") or tag)
     if fetch_text is None and getattr(fetch_json, "_shiel_real", False):
         fetch_text = _http_text
     if fallback_tag and fetch_text is not None:
         try:
-            info = _release_from_pinned_tag(repo, fallback_tag, patterns, extra_patterns, catalog, fetch_text)
+            info = _release_from_pinned_tag(repo, fallback_tag, patterns, extra_patterns, catalog, fetch_text,
+                                            pins=pins)
             if info:
+                _fill_digests(info, repo, fallback_tag, catalog, fetch_json)
                 return info
         except Exception as e:
             last_err = e
@@ -643,8 +702,10 @@ def resolve_strata_packages(probe, catalog, fetch_json):
     if not eng_pats:
         raise RuntimeError(f"No Strata engine pattern configured for {variant}")
 
-    # Prefer latest GitHub release assets directly (includes SHA-256 digests when present).
-    rel = fetch_json(f"https://api.github.com/repos/{repo}/releases/latest", catalog=catalog)
+    # A catalog `pinned_tag` wins over the newest release; assets carry SHA-256 digests when GitHub has them.
+    pinned = spec.get("pinned_tag")
+    rel = fetch_json(f"https://api.github.com/repos/{repo}/releases/" + (f"tags/{pinned}" if pinned else "latest"),
+                     catalog=catalog)
     assets = rel.get("assets") or []
     tag = rel.get("tag_name") or ""
     eng_asset = _match_asset(assets, eng_pats)
@@ -665,7 +726,13 @@ def resolve_basalt_package(probe, catalog, fetch_json):
     pats = (spec.get("patterns") or {}).get(arch) or []
     if not pats:
         raise RuntimeError(f"No Basalt release pattern configured for {arch}")
-    return resolve_github_release(repo, pats, catalog, fetch_json)
+    return resolve_github_release(repo, pats, catalog, fetch_json, tag=spec.get("pinned_tag"))
+
+
+def _require_sha(info, what):
+    """Third-party engines run as the user, so refuse an archive that has no checksum to verify."""
+    if not (info or {}).get("sha256"):
+        raise RuntimeError(f"Refusing to install {what}: the release publishes no SHA-256 checksum to verify it against.")
 
 
 def _find_binary_in_tree(root, names):
@@ -710,7 +777,7 @@ def llama_gpu_check(exe, backend, env, run_cmd=subprocess.run, access=None, lib_
     sentence to show. llama.cpp loads GPU backends as plugins and carries on with the processor when one
     fails to load, so without this a missing Vulkan driver or ROCm library only shows as a model that
     answers very slowly. Asks `llama-server --list-devices`, which lists the devices each backend found."""
-    if backend not in ("vulkan", "rocm"):
+    if backend not in ("vulkan", "rocm", "cuda"):
         return ""
     try:
         r = run_cmd([exe, "--list-devices"], capture_output=True, text=True, check=False, timeout=60, env=env)
@@ -724,7 +791,7 @@ def llama_gpu_check(exe, backend, env, run_cmd=subprocess.run, access=None, lib_
         return (lib_error(out) if lib_error else "") or "The AI engine needs a system library this computer doesn't have."
     if "invalid argument" in low or "unknown argument" in low or "unrecognized" in low:
         return ""   # a build too old to list devices
-    want = {"vulkan": ("vulkan",), "rocm": ("rocm", "hip")}[backend]
+    want = {"vulkan": ("vulkan",), "rocm": ("rocm", "hip"), "cuda": ("cuda",)}[backend]
     kinds = {m.group(1).lower() for m in _LLAMA_DEVICE_RE.finditer(out)}
     if kinds & set(want):
         return ""
@@ -736,6 +803,9 @@ def llama_gpu_check(exe, backend, env, run_cmd=subprocess.run, access=None, lib_
         return ("The Vulkan engine started but found no graphics card. Run: sudo apt install -y "
                 "mesa-vulkan-drivers libvulkan1" + ("." if access_hint else " (if they are already installed, check the "
                 "graphics card's device permission).") + access_hint)
+    if backend == "cuda":
+        return ("The CUDA engine started but found no NVIDIA graphics card it can use. The driver may be too old "
+                "for this build (CUDA 13 needs driver 580 or newer): update the NVIDIA driver, or pick the CUDA 12 engine.")
     return ("The ROCm engine started but found no graphics card it can use (the ROCm libraries are missing, "
             "or this card isn't supported by the prebuilt kernels)." + access_hint)
 
@@ -777,6 +847,7 @@ def install_engine(engine_id, probe, catalog, paths, *, fetch_json, downloader, 
             lc["repo"], t_info["patterns"], catalog, fetch_json,
             fallback_tag=lc.get("fallback_tag"),
             extra_patterns=t_info.get("cudart_patterns"),
+            pins=lc.get("sha256"),
         )
         log(f"  {engine_id}: release {rel['tag']} ({rel['name']})")
         archive = os.path.join(edir, rel["name"])
@@ -847,6 +918,16 @@ def install_engine(engine_id, probe, catalog, paths, *, fetch_json, downloader, 
             except OSError:
                 pass
 
+        # A CUDA build whose driver is too old falls back to the processor without a word. Check it only now,
+        # once the bundled CUDA runtime libraries are in place.
+        if sys.platform.startswith("linux") and backend == "cuda":
+            genv = dict(os.environ)
+            genv["LD_LIBRARY_PATH"] = _merge_ld_library_path(paths, extra_dirs=[edir])
+            problem = llama_gpu_check(found_exe, backend, genv, run_cmd=run_cmd, lib_error=lib_error)
+            if problem:
+                shutil.rmtree(edir, ignore_errors=True)
+                raise GpuBackendError(problem)
+
         return {
             "id": engine_id, "name": spec.get("name", engine_id), "family": "llama",
             "backend": backend, "target": target, "dir": edir, "bin": found_exe,
@@ -856,6 +937,9 @@ def install_engine(engine_id, probe, catalog, paths, *, fetch_json, downloader, 
     if family == "strata":
         pkgs = resolve_strata_packages(probe, catalog, fetch_json)
         eng = pkgs["engine"]
+        _require_sha(eng, f"Strata ({eng['name']})")
+        if pkgs.get("control"):
+            _require_sha(pkgs["control"], f"Strata control ({pkgs['control']['name']})")
         log(f"  strata: release {pkgs['tag']} ({eng['name']})")
         eng_archive = os.path.join(edir, eng["name"])
         downloader(
@@ -900,6 +984,7 @@ def install_engine(engine_id, probe, catalog, paths, *, fetch_json, downloader, 
 
     if family == "basalt":
         pkg = resolve_basalt_package(probe, catalog, fetch_json)
+        _require_sha(pkg, f"Basalt ({pkg['name']})")
         log(f"  basalt: release {pkg['tag']} ({pkg['name']})")
         archive = os.path.join(edir, pkg["name"])
         downloader(

@@ -6,7 +6,9 @@ and every reply through OutputFilter on the way back. Coding agents like Claude 
 prompt with tool output, their own reminders and long histories; a 3B-active model is far more easily
 steered, distracted or overflowed by that than the frontier models those harnesses were written for.
 
-Stages, in order (each module documents its own):
+Stages, in order (each module documents its own). Before them, tool definitions nested deeper than
+core.MAX_TOOL_DEPTH are cut to {"type": "object"} (note "tools_pruned"), so hostile nesting can't push a
+request into the neutralize-only fallback:
   tokens    literal special tokens in any text ("<|im_end|>", "<think>", ...) can't become real ones
   repeat    an earlier assistant reply that looped is collapsed to one copy (and proxy.ReplyFilter ends a
             streaming reply that starts looping)
@@ -46,7 +48,7 @@ Standard library only.
 import logging
 import time
 
-from shiel.guard.core import ANTHROPIC, OPENAI, Conv  # noqa: F401  (re-exported)
+from shiel.guard.core import ANTHROPIC, OPENAI, Conv, limit_tool_depth  # noqa: F401  (re-exported)
 
 log = logging.getLogger("shiel.guard")
 
@@ -206,9 +208,11 @@ def apply(doc, fmt, ctx):
             return None
 
     try:
+        doc, pruned = limit_tool_depth(doc)
         conv = Conv.load(doc, fmt)
     except Exception as e:  # noqa: BLE001
         return _fallback(doc, ctx, t0, f"view: {e.__class__.__name__}: {e}")
+    conv.note("tools_pruned", pruned)
     free = ctx.profile == "freehand"
     if free:   # no masking or early summary: only the last-resort one when the window would overflow
         ctx.s = {**ctx.s, "mask_at": 99.0, "compact_at": 99.0}
@@ -221,10 +225,10 @@ def apply(doc, fmt, ctx):
     if ctx.level == "full":
         if s.get("repeat_guard", True):
             run("repeat", repeat.clean, conv, ctx)
-        if s.get("harness_cleanup", True):
-            run("harness", harness.clean, conv, ctx)
         run("cap", budget.cap_results, conv, ctx)
         run("substitute", compact.substitute, conv, ctx)
+        if s.get("harness_cleanup", True):    # after substitute: "Same note as earlier" must point at a surviving turn
+            run("harness", harness.clean, conv, ctx)
         if free and s.get("self_manage", True) and ctx.session:
             run("adopt", freehand.adopt, conv, ctx)      # the model's edits to its context file become overlays
             run("self", freehand.substitute, conv, ctx)

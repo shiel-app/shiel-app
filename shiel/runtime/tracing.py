@@ -1,6 +1,8 @@
 """Opt-in trace recorder for the model proxy (api_proxy.py).
 
-Off unless the environment variable SHIEL_TRACE_DIR names a folder. When on, every model exchange on
+Off unless the environment variable SHIEL_TRACE_DIR names a folder. Traces contain the full text of every account's
+prompts, replies and tool arguments and are never rotated, so the folder is created 0700 and files 0600; delete old
+files yourself. When on, every model exchange on
 /v1/chat/completions, /chat/completions and /v1/messages (not count_tokens) is appended as one JSON line to
 `<dir>/traces-<YYYY-MM-DD>.jsonl` (local date of ts_start): local or remote model, streamed or not, errors included.
 Lines are written by a background thread from a bounded queue, so recording never delays or fails a request; a full
@@ -476,9 +478,10 @@ def _enqueue(rec, t0):
 
 def _write(folder, t0, rec):
     day = time.strftime("%Y-%m-%d", time.localtime(t0))
-    os.makedirs(folder, exist_ok=True)
+    os.makedirs(folder, mode=0o700, exist_ok=True)   # records hold every prompt: owner-only (POSIX; no-op on Windows)
     line = json.dumps(rec, ensure_ascii=False, default=str) + "\n"
-    with open(os.path.join(folder, f"traces-{day}.jsonl"), "a", encoding="utf-8") as f:
+    fd = os.open(os.path.join(folder, f"traces-{day}.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
         f.write(line)
 
 

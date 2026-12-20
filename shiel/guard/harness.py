@@ -24,6 +24,9 @@ that turn and the ones before it (so the model server's prompt cache survives fr
    Claude Code's compaction instruction ("CRITICAL: Respond with TEXT ONLY ...") and its suggestion-mode
    prompt ("[SUGGESTION MODE ...").
 
+Runs after compact.substitute, so `earlier` means a turn still in the request: a note whose first copy a stored
+summary replaced stays in full.
+
 Idempotent. conv.note("harness", n) counts every change.
 
 Linear time: the guard re-runs on the whole history of every request inside a threaded proxy, and Python's re

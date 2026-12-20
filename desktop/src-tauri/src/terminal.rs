@@ -26,6 +26,11 @@ const LIMIT: usize = 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
 /// How long an output request waits for new bytes before returning empty.
 const LONG_POLL: Duration = Duration::from_secs(25);
+/// A session nobody has touched for this long lost its page (reload, crash) and is reaped. A live page
+/// re-polls within a moment of each long-poll returning, so this is several poll cycles.
+const STALE_AFTER: Duration = Duration::from_secs(90);
+/// Most terminals open at once.
+const MAX_SESSIONS: usize = 4;
 #[derive(Default)]
 struct Output {
     bytes: VecDeque<u8>,
@@ -108,12 +113,22 @@ struct Session {
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
     shell_pid: Option<u32>,
     buf: Arc<Buffer>,
+    /// Last request that touched this session; see `STALE_AFTER`.
+    last_seen: Mutex<Instant>,
 }
 /// True when something other than the shell owns the terminal's foreground.
 fn is_busy(foreground: Option<i64>, shell: Option<u32>) -> bool {
     matches!((foreground, shell), (Some(f), Some(s)) if f > 0 && f != s as i64)
 }
 impl Session {
+    fn touch(&self) {
+        if let Ok(mut t) = self.last_seen.lock() {
+            *t = Instant::now();
+        }
+    }
+    fn idle_for(&self) -> Duration {
+        self.last_seen.lock().map(|t| t.elapsed()).unwrap_or_default()
+    }
     fn stop(&self) {
         self.buf.close();
         if let Ok(mut slot) = self.child.lock() {
@@ -135,6 +150,35 @@ impl Drop for Session {
 pub struct TerminalManager {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
+/// Arguments and extra environment for the interactive shell (not Windows). The shell runs as a login
+/// shell so an app opened from Finder or the Dock still gets the PATH from ~/.zprofile (Homebrew and
+/// friends), and always gets a UTF-8 locale because launchd starts GUI apps without LANG.
+#[cfg(not(windows))]
+fn shell_launch(lang: Option<&str>, lc_all: Option<&str>, lc_ctype: Option<&str>) -> (Vec<String>, Vec<(String, String)>) {
+    let utf8 = |v: Option<&str>| v.map_or(false, |v| {
+        let v = v.to_ascii_uppercase();
+        v.contains("UTF-8") || v.contains("UTF8")
+    });
+    let set = |v: Option<&str>| v.map_or(false, |v| !v.is_empty());
+    let mut env = vec![
+        ("TERM".to_string(), "xterm-256color".to_string()),
+        ("COLORTERM".to_string(), "truecolor".to_string()),
+    ];
+    // The first non-empty of LC_ALL, LC_CTYPE, LANG decides the character set.
+    let effective = [lc_all, lc_ctype, lang].into_iter().find(|v| set(*v)).flatten();
+    if !utf8(effective) {
+        // Only override the variable that is in charge; keep the user's language when they set one.
+        if set(lc_all) {
+            env.push(("LC_ALL".into(), "en_US.UTF-8".into()));
+        } else if set(lc_ctype) {
+            env.push(("LC_CTYPE".into(), "en_US.UTF-8".into()));
+        } else {
+            env.push(("LANG".into(), "en_US.UTF-8".into()));
+        }
+    }
+    (vec!["-l".to_string()], env)
+}
+
 fn size(cols: u16, rows: u16) -> PtySize {
     PtySize {
         rows: rows.clamp(2, 500),
@@ -146,7 +190,8 @@ fn size(cols: u16, rows: u16) -> PtySize {
 impl TerminalManager {
     fn start(&self, cwd: Option<String>, cols: u16, rows: u16) -> Result<String, String> {
         let mut sessions = self.sessions.lock().map_err(|_| "Terminal unavailable")?;
-        if sessions.len() >= 4 {
+        reap_stale(&mut sessions, STALE_AFTER);
+        if sessions.len() >= MAX_SESSIONS {
             return Err("Close a terminal before opening another".into());
         }
         let cwd = cwd
@@ -165,7 +210,17 @@ impl TerminalManager {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
         let mut cmd = CommandBuilder::new(shell);
         cmd.cwd(cwd);
+        #[cfg(windows)]
         cmd.env("TERM", "xterm-256color");
+        #[cfg(not(windows))]
+        {
+            let var = |k: &str| std::env::var(k).ok();
+            let (args, env) = shell_launch(var("LANG").as_deref(), var("LC_ALL").as_deref(), var("LC_CTYPE").as_deref());
+            cmd.args(args);
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+        }
         let mut reader = pty.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer = pty.master.take_writer().map_err(|e| e.to_string())?;
         let child = pty.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
@@ -198,12 +253,15 @@ impl TerminalManager {
                 child: Mutex::new(Some(child)),
                 shell_pid,
                 buf,
+                last_seen: Mutex::new(Instant::now()),
             }),
         );
         Ok(id)
     }
     fn get(&self, id: &str) -> Option<Arc<Session>> {
-        self.sessions.lock().ok()?.get(id).cloned()
+        let session = self.sessions.lock().ok()?.get(id).cloned()?;
+        session.touch();
+        Some(session)
     }
     fn close(&self, id: &str) -> bool {
         let session = self.sessions.lock().ok().and_then(|mut s| s.remove(id));
@@ -215,6 +273,20 @@ impl TerminalManager {
         }
     }
 }
+/// Stops and removes every session untouched for `max_age`: its page is gone, so nobody can close it.
+fn reap_stale(sessions: &mut HashMap<String, Arc<Session>>, max_age: Duration) {
+    let stale: Vec<String> = sessions
+        .iter()
+        .filter(|(_, s)| s.idle_for() >= max_age)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in stale {
+        if let Some(s) = sessions.remove(&id) {
+            s.stop();
+        }
+    }
+}
+
 // A non-simple header prevents cross-origin browser requests; POSTs additionally validate Origin.
 fn authorized(s: &AppState, h: &HeaderMap) -> bool {
     if !is_authorized(s, h) || h.get("x-shiel-terminal").and_then(|v| v.to_str().ok()) != Some("1")
@@ -326,6 +398,7 @@ async fn output(State(s): State<Arc<AppState>>, h: HeaderMap, Query(q): Query<Po
     let Some((data, next, truncated, finished)) = t.buf.wait(q.from, LONG_POLL).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    t.touch();
     if finished {
         s.terminal.close(&q.id);
     }
@@ -439,6 +512,46 @@ mod tests {
             assert!(r.3, "exit/close must end the wait");
         }
     }
+    #[cfg(not(windows))]
+    #[test]
+    fn shell_is_a_login_shell_with_utf8_locale() {
+        let (args, env) = shell_launch(None, None, None);
+        assert_eq!(args, vec!["-l"]);
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("LANG"), Some("en_US.UTF-8"));
+        assert_eq!(get("TERM"), Some("xterm-256color"));
+        assert_eq!(get("COLORTERM"), Some("truecolor"));
+        assert_eq!(shell_launch(Some("C"), None, None).1.iter().find(|(n, _)| n == "LANG").unwrap().1, "en_US.UTF-8");
+        // a UTF-8 locale the user already has is left alone
+        assert!(!shell_launch(Some("zh_CN.UTF-8"), None, None).1.iter().any(|(n, _)| n == "LANG"));
+        // LC_ALL wins over LANG, so a non-UTF-8 LC_ALL is what gets replaced
+        let env = shell_launch(Some("en_US.UTF-8"), Some("C"), None).1;
+        assert!(env.iter().any(|(n, v)| n == "LC_ALL" && v == "en_US.UTF-8"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_sessions_are_reaped_so_the_cap_frees_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = || Some(dir.path().to_string_lossy().into_owned());
+        let m = TerminalManager::default();
+        let ids: Vec<String> = (0..MAX_SESSIONS).map(|_| m.start(cwd(), 80, 24).unwrap()).collect();
+        // all fresh: the cap holds
+        assert!(m.start(cwd(), 80, 24).is_err());
+        // three go quiet, one is still polled
+        for id in &ids[1..] {
+            *m.get(id).unwrap().last_seen.lock().unwrap() = Instant::now() - STALE_AFTER - Duration::from_secs(1);
+        }
+        m.get(&ids[0]).unwrap().touch();
+        let fresh = m.start(cwd(), 80, 24).unwrap();
+        assert!(m.get(&ids[0]).is_some(), "a polled session must survive");
+        assert!(m.get(&ids[1]).is_none() && m.get(&ids[3]).is_none());
+        assert!(m.get(&fresh).is_some());
+        for id in std::iter::once(&ids[0]).chain(std::iter::once(&fresh)) {
+            m.close(id);
+        }
+    }
+
     #[test]
     fn busy_means_foreground_is_not_the_shell() {
         assert!(!is_busy(Some(100), Some(100)));

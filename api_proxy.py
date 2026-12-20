@@ -78,6 +78,7 @@ import json
 import os
 import secrets
 import select
+import signal
 import socket
 import ssl
 import sys
@@ -109,6 +110,8 @@ from shiel.runtime import registry as registry_mod  # noqa: E402  (lora_adapters
 
 CONFIG_PATH = hostos.env("API_PROXY_CONFIG") or hostos.config_path("api-proxy.json")
 MAX_BODY = 64 * 1024 * 1024  # images arrive inline as base64
+UNAUTH_BODY_MAX = 1024 * 1024  # a larger body is read only from a caller who sent the master key or an account key
+BODY_READ_TIMEOUT = 60.0       # seconds a client may stall while sending its request body
 # Hop-by-hop headers, and ones this proxy sets itself.
 SKIP_REQUEST = {"connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer",
                 "upgrade", "expect", "host", "content-length"}
@@ -315,15 +318,24 @@ def _stat_sig(path):
         return None
 
 
+_LAST_MASTER = {}   # key file path -> the last non-empty key read from it
+
+
 def _try_read_master_key(cfg):
+    """The master key, or None when no api_key_path is configured. A configured file that reads empty or
+    fails to read keeps the last good key (or, with none yet, the unusable marker ""), so a bad file
+    never turns authentication off: callers treat "" as a key nothing can match."""
     key_path = (cfg or {}).get("api_key_path")
     if not key_path:
         return None
     try:
         val = read_master_key(key_path)
-        return val or None
     except OSError:
-        return None
+        val = ""
+    if val:
+        _LAST_MASTER[key_path] = val
+        return val
+    return _LAST_MASTER.get(key_path, "")
 
 
 def _constant_time_eq(a, b):
@@ -374,6 +386,21 @@ def _open_http_connection(url, timeout=10):
         conn = http.client.HTTPConnection(up.hostname, up.port or 80, timeout=timeout)
     base_path = up.path.rstrip("/") if up.path and up.path != "/" else ""
     return conn, base_path
+
+
+def _upstream_key(endpoint, own_key, master, engine=""):
+    """The key to send to a model server: the model's own key if it has one, else the master key only for a
+    loopback server Shiel runs itself. Never the master key to an "external" engine (Ollama, LM Studio, a
+    LAN or third-party server) or to any non-loopback host: those use their own key or none."""
+    if own_key:
+        return own_key
+    if engine == "external":
+        return None
+    try:
+        host = urllib.parse.urlsplit(endpoint or "").hostname
+    except ValueError:
+        host = None
+    return master if host and _is_loopback_addr(host) else None
 
 
 _ADMINS = {"stamp": None, "emails": frozenset()}
@@ -537,7 +564,32 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, "Bad Content-Length.")
         if length < 0 or length > MAX_BODY:
             return self._error(413, "Request too large.")
-        body = self.rfile.read(length) if length else b""
+        if length > UNAUTH_BODY_MAX:
+            # A big body is only buffered for a caller who could be allowed: the master key or an account key.
+            # The key is fully checked later; this keeps anonymous callers from filling memory first.
+            k0 = caller_key(self.headers)
+            m0 = _try_read_master_key(cfg)
+            if m0 is not None and not (k0 and (_constant_time_eq(k0, m0) or k0.startswith(api_keys.PREFIX))):
+                self.close_connection = True   # the body stays unread
+                return self._error(401, "Invalid API Key.", kind="authentication_error")
+        body = b""
+        if length:
+            # A client that promises a body and stalls would pin this thread: bound only the body read
+            # (the reply may stream for as long as the model runs).
+            try:
+                self.connection.settimeout(BODY_READ_TIMEOUT)
+                body = self.rfile.read(length)
+            except OSError:
+                self.close_connection = True
+                return self._error(408, "Timed out reading the request body.")
+            finally:
+                try:
+                    self.connection.settimeout(None)
+                except OSError:
+                    pass
+            if len(body) < length:
+                self.close_connection = True
+                return self._error(400, "Request body ended early.")
         path = urllib.parse.urlsplit(self.path).path
         anthropic = path.startswith("/v1/messages")
         self._meter = None
@@ -559,6 +611,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._account:
                 return self._error(401, "This API key isn't valid any more. Copy the current one from "
                                         "Settings → Coding agents.", anthropic=anthropic, kind="authentication_error")
+            if keys.is_internal(key) and not self._keyless_ok():
+                return self._error(403, "This key only works from the machine Shiel runs on.",
+                                   anthropic=anthropic, kind="permission_error")
             if not api_keys.account_route(self.command, path):
                 return self._error(403, "This API key can only reach the model endpoints.",
                                    anthropic=anthropic, kind="permission_error")
@@ -623,7 +678,9 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_mcp(self, body, key, keys, master):
         """POST /mcp: the web search MCP server. An account key or the master key; nothing is forwarded."""
         ok = bool(key) and (_constant_time_eq(key, master) or bool(keys and key.startswith(api_keys.PREFIX)
-                                                                   and keys.lookup(key)))
+                                                                   and keys.lookup(key)
+                                                                   and (not keys.is_internal(key)
+                                                                        or self._keyless_ok())))
         if not ok:
             data = json.dumps({"error": {"message": "A valid API key is required.", "code": 401}}).encode()
             self.send_response(401)
@@ -730,17 +787,26 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
             self._record_usage()
 
+    def _keyless_ok(self):
+        """With no master key configured (test mode) only a direct loopback client may use the model
+        endpoints, never one that came through the Cloudflare tunnel."""
+        client_ip = self.client_address[0] if getattr(self, "client_address", None) else ""
+        return bool(_is_loopback_addr(client_ip)
+                    and not self.headers.get("Cf-Ray") and not self.headers.get("Cf-Connecting-Ip"))
+
     def _proxy_with_broker(self, path, body, doc, cfg, key, master, broker, anthropic):
         if self.command in ("GET", "HEAD") and path in ("/health", "/v1/health"):
             return self._json_response(200, {"status": "ok"})
 
         if self.command in ("GET", "HEAD") and path == "/v1/models":
-            if master is not None and not self._account and not _constant_time_eq(key, master):
+            if not self._account and (not _constant_time_eq(key, master) if master is not None
+                                      else not self._keyless_ok()):
                 return self._error(401, "Invalid API Key.", anthropic=anthropic, kind="authentication_error")
             return self._handle_v1_models(broker, cfg, master)
 
         if self.command == "POST" and path in MODEL_ENDPOINTS:
-            if master is not None and not self._account and not _constant_time_eq(key, master):
+            if not self._account and (not _constant_time_eq(key, master) if master is not None
+                                      else not self._keyless_ok()):
                 return self._error(401, "Invalid API Key.", anthropic=anthropic, kind="authentication_error")
             if not isinstance(doc, dict):
                 return self._error(400, "Request body must be a JSON object.", anthropic=anthropic)
@@ -798,7 +864,7 @@ class Handler(BaseHTTPRequestHandler):
             spec = broker.registry.get_model(m.get("model_id"))
             if spec is not None and spec.provider:
                 continue   # a provider's own model list is not Shiel's: the admin chose which of its models to offer
-            ep_key = (spec.api_key if spec and spec.api_key else master)
+            ep_key = _upstream_key(ep, spec.api_key if spec else "", master, spec.engine if spec else "")
             try:
                 conn, base_path = _open_http_connection(ep, timeout=2)
                 try:
@@ -881,9 +947,11 @@ class Handler(BaseHTTPRequestHandler):
         if (
             getattr(self.server, "_single_upstream_fallback", False)
             and not os.path.exists(broker.registry.config_path)
-            and spec_pre is None
+            and (spec_pre is None or broker.registry.is_stack_local(spec_pre))
         ):
-            fallback_id = broker.registry.default_model_id()
+            fallback_id = broker.registry.default_model_id() if spec_pre is None else ""
+            if fallback_id and broker.registry.is_stack_local(broker.registry.get_model(fallback_id)):
+                fallback_id = ""   # setup already runs that server: use it, don't launch a second copy
             if fallback_id:
                 turn_target = fallback_id
                 preserve_client_model = True
@@ -921,7 +989,7 @@ class Handler(BaseHTTPRequestHandler):
         job_id = (self.headers.get("X-Shiel-Job-Id") or "").strip()[:128] or None
 
         policy = broker.registry.policy()
-        turn_timeout_s = float(cfg.get("acquire_timeout_s") or policy.get("acquire_timeout_s") or 300.0)
+        turn_timeout_s = _num(cfg.get("acquire_timeout_s") or policy.get("acquire_timeout_s"), 300.0)
         keepalive_s = max(0.01, float(policy.get("keepalive_s", 5.0) or 5.0))
         is_stream = bool(new_doc.get("stream"))
 
@@ -988,6 +1056,9 @@ class Handler(BaseHTTPRequestHandler):
                 if box["exc"] is not None:
                     raise box["exc"]
                 if cancel_event.is_set():
+                    # The client left as the model finished loading: give the turn back.
+                    if lease is not None:
+                        lease.release()
                     return
             else:
                 lease = broker.acquire_turn(
@@ -1010,6 +1081,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             endpoint = lease.endpoint_url or cfg["upstream"]
             engine = str(getattr(lease.spec, "engine", "") or "")
+            lease_key = _upstream_key(endpoint, lease.api_key, master, engine)   # never the master key to external servers
             remote = str(getattr(lease.spec, "provider", "") or "")   # a model at a provider: its key is added below
             tracing.route(self._trace, remote)
             if not remote:
@@ -1033,7 +1105,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._ctx_size = int(getattr(lease.spec, "ctx", 0) or 0)
             if ghost is not None:
                 self._ctx_size = ghost.context_size(path, cfg, lease.endpoint_url or cfg["upstream"],
-                                                    lease.api_key or master)
+                                                    lease_key)
 
                 def _guard_keepalive(msg):
                     # A summary can take a minute: keep a streaming client's connection alive meanwhile.
@@ -1058,7 +1130,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.close_connection = True
 
                 gp = ghost.prepare(path, fwd_doc, self.headers, cfg, lease.endpoint_url or cfg["upstream"],
-                                   lease.api_key or master, _guard_keepalive)
+                                   lease_key, _guard_keepalive)
                 if cancel_event.is_set():
                     return
                 if gp.error:
@@ -1081,7 +1153,7 @@ class Handler(BaseHTTPRequestHandler):
             elif engine == "omlx" and path in CHAT_PATHS:
                 fwd_doc = compat.adapt_chat(fwd_doc, "omlx")   # keeps "lora", drops llama-server's other fields
             elif engine == "external":
-                fwd_doc, err = self._engine_adapt(path, fwd_doc, endpoint, lease.api_key or master)
+                fwd_doc, err = self._engine_adapt(path, fwd_doc, endpoint, lease_key)
                 if err:
                     if sse_started:
                         self._write_sse_error_and_close(err, 400, anthropic)
@@ -1098,6 +1170,10 @@ class Handler(BaseHTTPRequestHandler):
                 headers = {k: v for k, v in headers.items() if k.lower() != "x-shiel-guard"}
                 headers["X-Shiel-Guard"] = "off"   # already guarded: a second Shiel proxy upstream leaves it
             req_path = self.path
+            if engine == "external" and not remote:
+                # A server Shiel doesn't run gets none of the caller's credentials: its own key (below) or none.
+                headers = {k: v for k, v in headers.items()
+                           if k.lower() not in ("authorization", "x-api-key", "cookie") and not k.lower().startswith("cf-")}
             if remote:
                 # Only what the provider needs: no account tokens, Shiel headers or cookies leave this computer.
                 headers = {k: v for k, v in headers.items() if k.lower() in PROVIDER_HEADERS}
@@ -1111,7 +1187,7 @@ class Handler(BaseHTTPRequestHandler):
                     req_path = req_path[3:]   # the provider's base URL already ends in its version
             elif self._account:
                 headers = {k: v for k, v in headers.items() if k.lower() not in ("authorization", "x-api-key")}
-                up_key = lease.api_key or master
+                up_key = lease_key
                 if up_key:
                     headers["Authorization"] = f"Bearer {up_key}"
             elif lease.api_key:
@@ -1135,6 +1211,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.close_connection = True
                     return
                 msg = f"The model server isn't answering ({e.__class__.__name__})."
+                try:   # tell the broker: if the engine process is gone it restarts it on the next turn
+                    broker.report_engine_failure(lease.model_id)
+                except Exception:
+                    pass
                 if sse_started:
                     self._write_sse_error_and_close(msg, 502)
                     return
@@ -1229,7 +1309,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(400, "Invalid JSON body.")
 
         if self.command in ("GET", "HEAD") and path == "/api/runtime/status":
-            return self._json_response(200, broker.status())
+            out = broker.status()
+            # Registry problems (an invalid models.json, a skipped model row) reach the Admin page here.
+            out["warnings"] = list(broker.registry.warnings)
+            return self._json_response(200, out)
 
         if self.command in ("GET", "HEAD") and path == "/api/runtime/models":
             st = broker.status()
@@ -1302,7 +1385,9 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(doc, dict) or not isinstance(doc.get("model"), str) or not doc["model"].strip():
                 return self._error(400, "Missing 'model' field.")
             try:
-                timeout_s = float(doc.get("timeout_s", 120.0))
+                timeout_s = _num(doc.get("timeout_s", 120.0), None)
+                if timeout_s is None:
+                    return self._error(400, "'timeout_s' must be a number.")
                 res = broker.load_model(doc["model"].strip(), timeout_s=timeout_s)
                 return self._json_response(200, res)
             except ModelNotFoundError as exc:
@@ -1314,7 +1399,9 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(doc, dict) or not isinstance(doc.get("model"), str) or not doc["model"].strip():
                 return self._error(400, "Missing 'model' field.")
             try:
-                wait_drain_s = float(doc.get("wait_drain_s", 30.0))
+                wait_drain_s = _num(doc.get("wait_drain_s", 30.0), None)
+                if wait_drain_s is None:
+                    return self._error(400, "'wait_drain_s' must be a number.")
                 ok = broker.unload_model(doc["model"].strip(), wait_drain_s=wait_drain_s)
                 return self._json_response(200, {"ok": bool(ok)})
             except ModelNotFoundError as exc:
@@ -1326,7 +1413,9 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(doc, dict) or not isinstance(doc.get("model"), str) or not doc["model"].strip():
                 return self._error(400, "Missing 'model' field.")
             try:
-                wait_drain_s = float(doc.get("wait_drain_s", 30.0))
+                wait_drain_s = _num(doc.get("wait_drain_s", 30.0), None)
+                if wait_drain_s is None:
+                    return self._error(400, "'wait_drain_s' must be a number.")
                 ok = broker.sleep_model(doc["model"].strip(), wait_drain_s=wait_drain_s)
                 return self._json_response(200, {"ok": bool(ok)})
             except ModelNotFoundError as exc:
@@ -1358,6 +1447,7 @@ class Handler(BaseHTTPRequestHandler):
                 engine = str(doc.get("engine") or "comfy")
                 timeout_s = float(doc.get("timeout_s") or 300.0)
                 yield_policy = doc.get("yield_policy")
+                heartbeat = bool(doc.get("heartbeat", False))
             except (TypeError, ValueError):
                 return self._error(400, "Invalid GPU acquire parameters.")
             try:
@@ -1367,10 +1457,13 @@ class Handler(BaseHTTPRequestHandler):
                     engine=engine,
                     timeout_s=timeout_s,
                     yield_policy=yield_policy,
+                    heartbeat=heartbeat,
                 )
             except (LeaseTimeoutError, BrokerError) as exc:
                 return self._error(503, str(exc))
             with self.server._gpu_leases_lock:
+                for lid in [k for k, v in self.server._gpu_leases.items() if getattr(v, "_released", False)]:
+                    del self.server._gpu_leases[lid]   # leases the broker already dropped (expired)
                 self.server._gpu_leases[lease.lease_id] = lease
             return self._json_response(200, {
                 "lease_id": lease.lease_id,
@@ -1378,6 +1471,16 @@ class Handler(BaseHTTPRequestHandler):
                 "yielded_models": list(lease.yielded_models),
                 "waited_s": lease.waited_s,
             })
+
+        if self.command == "POST" and path == "/api/runtime/gpu/renew":
+            if not isinstance(doc, dict) or not isinstance(doc.get("lease_id"), str) or not doc["lease_id"].strip():
+                return self._error(400, "Missing 'lease_id' field.")
+            lease_id = doc["lease_id"].strip()
+            if not broker.renew_gpu(lease_id):
+                with self.server._gpu_leases_lock:
+                    self.server._gpu_leases.pop(lease_id, None)
+                return self._error(404, f"Unknown GPU lease {lease_id!r}.")
+            return self._json_response(200, {"renewed": True})
 
         if self.command == "POST" and path == "/api/runtime/gpu/release":
             if not isinstance(doc, dict) or not isinstance(doc.get("lease_id"), str) or not doc["lease_id"].strip():
@@ -1554,18 +1657,30 @@ def make_server(host, port, cfg, broker=None, cfg_path=None):
     return httpd
 
 
+def _num(value, default):
+    """float(value), or `default` when it is not a finite number."""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    return out if out == out and out not in (float("inf"), float("-inf")) else default
+
+
 def main():
     cfg_path = CONFIG_PATH
     cfg = load_config(cfg_path)
     key_path = os.path.expanduser(cfg["api_key_path"])
     try:
-        read_master_key(key_path)
+        empty = not read_master_key(key_path)
     except OSError:
         d = os.path.dirname(key_path) or "~/.config/shiel"
         sys.exit(f"Missing llama-server API key at {key_path}. "
                  f"Create one with: mkdir -p {d} && openssl rand -hex 32 > {key_path} && chmod 600 {key_path}")
+    if empty:
+        sys.exit(f"The llama-server API key file {key_path} is empty. "
+                 f"Re-create it with: openssl rand -hex 32 > {key_path} && chmod 600 {key_path}")
     reg = RegistryStore(api_proxy_path=cfg_path)
-    broker = ModelBroker(reg, start_reaper=True)
+    broker = ModelBroker(reg, start_reaper=True, api_key_file=key_path)
     httpd = make_server(cfg["listen"], cfg["port"], cfg, broker=broker, cfg_path=cfg_path)
     httpd._single_upstream_fallback = not os.path.exists(reg.config_path)
     httpd.tele = telemetry.get(cfg.get("telemetry_db"))
@@ -1574,6 +1689,10 @@ def main():
     models_desc = ", ".join(m.id for m in reg.list_models()) or ", ".join(cfg["models"]) or "no model names"
     print(f"shiel-api-proxy on http://{cfg['listen']}:{cfg['port']} -> {cfg['upstream']} "
           f"[{models_desc}]", flush=True)
+    try:   # SIGTERM raises SystemExit here so the finally below stops the engines
+        signal.signal(signal.SIGTERM, lambda _sig, _frm: sys.exit(0))
+    except (ValueError, OSError):
+        pass
     try:
         httpd.serve_forever()
     finally:

@@ -33,6 +33,10 @@ _SIZE = {t: struct.calcsize(f) for t, f in _SCALAR.items()}
 MAX_KEPT_ARRAY = 4096
 
 
+MAX_DEPTH = 8  # real headers nest arrays at most 1 deep
+MAX_LAYERS = 1024  # real models have well under 300 layers
+
+
 class NeedMore(Exception):
     """The buffer ended before the metadata needed was read. `.need` is a lower bound on bytes."""
 
@@ -84,7 +88,9 @@ class _Reader:
         self._need(n)
         self.pos += n
 
-    def value(self, t, keep=True):
+    def value(self, t, keep=True, depth=0):
+        if depth > MAX_DEPTH:
+            raise NotGGUF("arrays nested too deeply")
         if t in _SCALAR:
             return self.scalar(t)
         if t == T_STRING:
@@ -98,7 +104,7 @@ class _Reader:
             self.pos += 4
             count = self.length()
             if keep and count <= MAX_KEPT_ARRAY:
-                return [self.value(et, keep=True) for _ in range(count)]
+                return [self.value(et, keep=True, depth=depth + 1) for _ in range(count)]
             # Skip without materializing.
             if et in _SIZE:
                 n = _SIZE[et] * count
@@ -109,7 +115,7 @@ class _Reader:
                     self.skip_string()
             elif et == T_ARRAY:
                 for _ in range(count):
-                    self.value(T_ARRAY, keep=False)
+                    self.value(T_ARRAY, keep=False, depth=depth + 1)
             else:
                 raise NotGGUF(f"bad array element type {et}")
             return None
@@ -222,8 +228,11 @@ def model_facts(kv, file_bytes=0, bpw=None):
     if not arch:
         return None
     g = lambda k, d=None: kv.get(f"{arch}.{k}", d)  # noqa: E731
-    layers = int(g("block_count") or 0)
-    if layers <= 0:
+    try:
+        layers = int(g("block_count") or 0)
+    except (TypeError, ValueError):
+        return None
+    if layers <= 0 or layers > MAX_LAYERS:
         return None
     embd = int(g("embedding_length") or 0)
     heads = _per_layer(g("attention.head_count"), layers, 0)
@@ -352,7 +361,7 @@ def read_local_facts(path, bpw=None):
                 if is_split_shard(path):
                     total = _split_total(path) or size
                 return model_facts(res["kv"], file_bytes=total, bpw=bpw)
-    except (OSError, NotGGUF, ValueError, struct.error):
+    except (OSError, ValueError, struct.error, RecursionError, MemoryError, TypeError, OverflowError):
         return None
     return None
 

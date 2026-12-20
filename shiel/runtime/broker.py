@@ -33,6 +33,7 @@ import time
 from typing import Any, Callable
 import uuid
 
+import hostos
 from shiel.runtime import engines, memctl, registry
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,10 @@ class LeaseTimeoutError(BrokerError):
 
 class MemoryLimitError(BrokerError):
     """Raised when a model cannot fit in host RAM/VRAM even after reclaiming/evicting."""
+
+
+# How long the broker waits for a worker to report whether its engine is alive.
+_LIVENESS_PROBE_TIMEOUT_S = 0.5
 
 
 @dataclass
@@ -122,6 +127,8 @@ class GpuLease:
     acquired_at: float
     waited_s: float
     yielded_models: list[str] = field(default_factory=list)
+    heartbeat: bool = False       # holder renews the lease; a silent one expires after `gpu_lease_ttl_s`
+    last_seen: float = 0.0        # broker clock of the grant or the latest renewal
     _broker: ModelBroker | None = field(default=None, repr=False, compare=False)
     _released: bool = False
 
@@ -388,13 +395,14 @@ def _is_worker_checkpointed(worker: Any, model_id: str) -> bool:
     return False
 
 
-def _engine_kwargs_from_policy(pol: dict[str, Any]) -> dict[str, Any]:
+def _engine_kwargs_from_policy(pol: dict[str, Any], default_key_file: str = "") -> dict[str, Any]:
     """Worker settings a host sets in `models.json` policy: `llama_bin` (a service's PATH rarely
     has llama-server), `omlx_bin` (the `omlx` executable for engine "omlx", default `omlx`), `omlx_dir`
     (where the broker keeps each oMLX model's settings and SSD cache, default `<user cache>/Shiel/omlx`;
     never `~/.omlx`), `omlx_memory_guard` (the fork's memory guard tier for every oMLX model: `safe`,
     `balanced`, `aggressive` (default), `off` or a ceiling in GB; a model's `pack_meta` `omlx_memory_guard` wins),
-    `api_key_file` (spawned servers require the master key), and
+    `api_key_file` (spawned servers require the master key; defaults to the config dir's `api-key`
+    when that file exists, and `none` turns the key off), and
     `engine_log_dir` (each spawned engine logs to `<dir>/<model id>.log`), and `cache_ram_mib`
     (int llama-server `--cache-ram` override in MiB; -1 = no limit, 0 = off; missing or non-int
     keeps the cap sized to the host's RAM)."""
@@ -410,6 +418,14 @@ def _engine_kwargs_from_policy(pol: dict[str, Any]) -> dict[str, Any]:
             val = str(raw or "").strip()
         if val:
             out[kw] = os.path.expanduser(val)
+    if str(out.get("api_key_file", "")).lower() == "none":
+        del out["api_key_file"]   # explicit opt-out: spawned engines take no key
+    elif "api_key_file" not in out:
+        # The proxy sends the master key to loopback engines it spawned, so by default they require it
+        # too: otherwise any local process could call an engine's port directly.
+        default_key = os.path.expanduser(default_key_file) if default_key_file else hostos.config_path("api-key")
+        if os.path.isfile(default_key):
+            out["api_key_file"] = default_key
     raw = pol.get("cache_ram_mib")
     if isinstance(raw, (int, str)) and not isinstance(raw, bool) and str(raw).strip():
         try:
@@ -446,7 +462,10 @@ class ModelBroker:
         memctl_mod: Any = None,
         slot_save_dir: str = "",
         start_reaper: bool = False,
+        api_key_file: str = "",
     ) -> None:
+        # api_key_file: the proxy's master key path (its `api_key_path`), the default key spawned
+        # engines require when models.json policy sets none.
         self.registry = registry_store if registry_store is not None else registry.RegistryStore()
         self._memctl = memctl_mod if memctl_mod is not None else memctl
         self._snapshot_fn = snapshot_fn
@@ -468,7 +487,7 @@ class ModelBroker:
                 slot_save_dir=self._slot_save_dir,
                 sleep_idle_s=int(pol.get("sleep_idle_s", -1) or -1),
                 memctl=self._memctl,
-                **_engine_kwargs_from_policy(pol),
+                **_engine_kwargs_from_policy(pol, api_key_file),
             )
 
         self._lock = threading.RLock()
@@ -563,6 +582,59 @@ class ModelBroker:
             raise BrokerError("Invalid worker_factory configured")
         self._workers[spec.id] = worker
         return worker
+
+    def _mark_dead_engine_locked(self, model_id: str, rt: ModelRuntimeState) -> bool:
+        """If `rt` says loaded but its worker no longer has a live endpoint (the engine process
+        exited), mark the model unloaded so the next turn respawns it and memory stops counting it.
+        Returns True when the model was marked dead. A worker that raises, lacks `endpoint_url`, or
+        reports a live endpoint (or the model never had one: an external server named by the proxy
+        config) counts as alive."""
+        if rt.state != "loaded" or not rt.endpoint_url:
+            return False
+        worker = self._workers.get(model_id)
+        fn = getattr(worker, "endpoint_url", None) if worker is not None else None
+        if not callable(fn):
+            return False
+        # A worker holds its own lock through a whole model load (minutes), and endpoint_url takes
+        # that lock. Ask from a short-lived helper thread with a deadline instead of touching the
+        # worker's private lock: a busy worker (still loading) counts as alive and is checked
+        # again later, and no worker lock type can deadlock against the broker lock.
+        box: dict[str, Any] = {}
+
+        def _probe() -> None:
+            try:
+                box["live"] = fn(model_id)
+            except Exception:
+                box["error"] = True
+
+        t = threading.Thread(target=_probe, name="broker-liveness", daemon=True)
+        t.start()
+        t.join(_LIVENESS_PROBE_TIMEOUT_S)
+        if t.is_alive() or box.get("error") or "live" not in box:
+            return False
+        live = box["live"]
+        if live:
+            if live != rt.endpoint_url:
+                rt.endpoint_url = live
+            return False
+        if _is_worker_checkpointed(worker, model_id):
+            return False
+        logger.warning("Engine for %s exited while marked loaded; it will be restarted on the next turn", model_id)
+        rt.state = "unloaded"
+        rt.endpoint_url = ""
+        rt.last_error = "engine process exited"
+        self._cond.notify_all()
+        return True
+
+    def report_engine_failure(self, model_id: str) -> bool:
+        """The proxy could not reach `model_id`'s engine: re-check the worker and, only if the
+        process is really gone, mark the model unloaded. A live engine is left alone (a transient
+        connect error must not unload it). Returns True when the model was marked unloaded."""
+        with self._lock:
+            rt = self._states.get(model_id)
+            if rt is None:
+                return False
+            return self._mark_dead_engine_locked(model_id, rt)
 
     def _committed_footprint_locked(self, exclude_id: str | None = None) -> tuple[float, float]:
         vram = 0.0
@@ -1140,6 +1212,7 @@ class ModelBroker:
             deadline = now + float(timeout_s)
             wall_deadline = time.monotonic() + float(timeout_s)
             rt = self._ensure_state_locked(spec)
+            self._mark_dead_engine_locked(spec.id, rt)
             self._refresh_draining_locked(now, policy)
 
             # Fast path when already loaded, no GPU yield gating, and not draining (or this job holds it).
@@ -1482,8 +1555,14 @@ class ModelBroker:
         engine: str = "comfy",
         timeout_s: float = 300.0,
         yield_policy: str | None = None,
+        heartbeat: bool = False,
     ) -> GpuLease:
-        """Acquire a GPU lease for an external workload (co-resident or exclusive after LLM yield)."""
+        """Acquire a GPU lease for an external workload (co-resident or exclusive after LLM yield).
+
+        `heartbeat=True` says the holder calls `renew_gpu` (about once a minute) while it works: the
+        broker then drops the lease `gpu_lease_ttl_s` (policy, default 300) after the last renewal,
+        so a holder that died cannot block LLM turns forever. Any other lease is dropped after
+        `gpu_lease_max_s` (policy, default 21600)."""
         policy = self._read_policy()
         eff_policy = str(yield_policy or policy.get("yield_policy") or "auto").strip().lower()
         if eff_policy not in ("auto", "always", "never"):
@@ -1521,6 +1600,8 @@ class ModelBroker:
                     acquired_at=now,
                     waited_s=0.0,
                     yielded_models=[],
+                    heartbeat=bool(heartbeat),
+                    last_seen=now,
                     _broker=self,
                 )
                 self._gpu_leases[lease.lease_id] = lease
@@ -1536,6 +1617,8 @@ class ModelBroker:
                     acquired_at=now,
                     waited_s=0.0,
                     yielded_models=[],
+                    heartbeat=bool(heartbeat),
+                    last_seen=now,
                     _broker=self,
                 )
                 self._gpu_yield_active = True
@@ -1620,6 +1703,8 @@ class ModelBroker:
                                 acquired_at=done_now,
                                 waited_s=max(0.0, done_now - gpu_waiter.enqueued_at),
                                 yielded_models=list(yielded),
+                                heartbeat=bool(heartbeat),
+                                last_seen=done_now,
                                 _broker=self,
                             )
                             self._gpu_leases[lease.lease_id] = lease
@@ -1676,10 +1761,57 @@ class ModelBroker:
             self._cond.notify_all()
         return {"llm_waiting": llm_waiting, "released": True}
 
+    def renew_gpu(self, lease_id: str) -> bool:
+        """Record a heartbeat for a live GPU lease. False when the lease is unknown or already gone."""
+        with self._lock:
+            lease = self._gpu_leases.get(str(lease_id))
+            if lease is None or lease._released:
+                return False
+            lease.last_seen = self._clock()
+            return True
+
+    def reap_expired_gpu_leases(self) -> list[str]:
+        """Drop GPU leases whose holder went silent (see `acquire_gpu`); returns their ids.
+        An exclusive lease no longer blocks LLM turns once it is dropped."""
+        policy = self._read_policy()
+
+        def _num(key: str, default: float) -> float:
+            try:
+                v = float(policy.get(key, default))
+            except (TypeError, ValueError):
+                return default
+            return v if v > 0 else default
+
+        ttl = _num("gpu_lease_ttl_s", 300.0)
+        max_s = _num("gpu_lease_max_s", 21600.0)
+        dropped: list[str] = []
+        with self._lock:
+            now = self._clock()
+            for lid, lease in list(self._gpu_leases.items()):
+                limit = ttl if lease.heartbeat else max_s
+                if now - (lease.last_seen or lease.acquired_at) < limit:
+                    continue
+                lease._released = True
+                self._gpu_leases.pop(lid, None)
+                self._reclaimable_gpu.pop(lease.engine, None)
+                dropped.append(lid)
+                logger.warning("GPU lease %s (%s) expired without a release; dropped", lid, lease.requester)
+            if dropped:
+                self._gpu_yield_active = (
+                    any(g.exclusive for g in self._gpu_leases.values())
+                    or bool(self._gpu_waiters)
+                )
+                self._cond.notify_all()
+        return dropped
+
     # ------------------------------------------------------------------ Idle Reaper
 
     def reap_idle_once(self) -> list[str]:
-        """Sleep/unload any unpinned loaded model idle longer than `sleep_idle_s`."""
+        """Sleep/unload any unpinned loaded model idle longer than `sleep_idle_s`.
+        Also marks loaded models whose engine process has exited as unloaded."""
+        with self._lock:
+            for mid, rt in self._states.items():
+                self._mark_dead_engine_locked(mid, rt)
         policy = self._read_policy()
         sleep_idle_s = float(policy.get("sleep_idle_s", 300) or 0.0)
         if sleep_idle_s <= 0:
@@ -1712,6 +1844,7 @@ class ModelBroker:
             if self._stop_event.wait(interval):
                 break
             try:
+                self.reap_expired_gpu_leases()
                 self.reap_idle_once()
             except Exception as exc:
                 logger.warning("Broker reaper error: %s", exc)

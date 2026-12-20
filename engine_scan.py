@@ -1023,7 +1023,7 @@ def _check_runs(exe, folder, backend, run_cmd, access, lib_error):
         return (lib_error(out) if lib_error else "") or "It needs a system library this computer doesn't have."
     if rc != 0 and not parse_llama_version(out)["build"]:
         return f"It didn't start ({_short_err(out)})."
-    if backend in ("vulkan", "rocm"):
+    if backend in ("vulkan", "rocm", "cuda"):
         try:
             import engine_bench   # noqa: PLC0415
             return engine_bench.llama_gpu_check(exe, backend, env, run_cmd=run_cmd, access=access, lib_error=lib_error)

@@ -41,13 +41,16 @@ What the agent is told (note) and how its temp files are steered (temp_env, inst
   sandbox hides), so install_shims() writes a small mktemp in front of it on PATH that adds
   "-p $TMPDIR" when no template is given.
 
-Admin settings (webui.json, see docs/linux.md §7 and this docstring):
+Admin settings (webui.json, see the Linux guide at docs.shiel.app and this docstring):
   "code_sandbox": {"mode": "on",            off | on (sandbox when this computer can) | required
                    "network": "model",      off | model | all, or {"tier": ..., "domains": [...],
                                             "proxy": "http://127.0.0.1:PORT"} (domains and proxy are
                                             reserved for an egress proxy that isn't built yet)
                    "read": [paths],         extra read-only paths
                    "write": [paths],        extra writable paths
+                   "allow_user_disable": false,  true lets accounts that aren't admins turn the sandbox
+                                            off for their own sessions (admins always may, unless
+                                            mode is "required")
                    "daemon": false}         deploy/shiel-code.sh: run the shared qwen serve in a
                                             Seatbelt profile too (macOS, off by default)
 """
@@ -66,14 +69,17 @@ import urllib.parse
 
 MODES = ("off", "on", "required")
 NETWORK = ("off", "model", "all")
-DEFAULTS = {"mode": "on", "network": "model", "read": [], "write": [], "daemon": False}
+DEFAULTS = {"mode": "on", "network": "model", "read": [], "write": [], "daemon": False,
+            "allow_user_disable": False}
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
 # Never readable or writable inside the sandbox, relative to the home folder.
 SENSITIVE = (".ssh", ".gnupg", ".aws", ".azure", ".config/gcloud", ".kube", ".docker", ".netrc",
              ".git-credentials", ".npmrc", ".pypirc", ".config/gh", ".config/hub", ".config/git/credentials",
              ".config/shiel", ".config/qwen4", ".config/qwen-code", ".qwen", ".claude", ".claude.json", ".codex", ".gemini",
-             ".config/opencode", ".local/share/opencode", ".password-store", ".1password",
+             ".config/opencode", ".local/share/opencode",
+             ".cargo/credentials", ".cargo/credentials.toml", ".bun/install/cache/.npmrc", ".deno/auth.json",
+             ".config/composer/auth.json", ".gem/credentials", ".password-store", ".1password",
              "Library/Keychains", "Library/Cookies", "Library/Safari", "Library/Mail", "Library/Messages",
              "Library/Application Support/Google/Chrome", "Library/Application Support/Firefox",
              "Library/Application Support/BraveSoftware", "Library/Application Support/Microsoft Edge",
@@ -105,6 +111,7 @@ def settings(cfg):
         v = raw.get(k)
         out[k] = [p for p in v if isinstance(p, str) and p.strip()] if isinstance(v, list) else []
     out["daemon"] = raw.get("daemon") is True
+    out["allow_user_disable"] = raw.get("allow_user_disable") is True
     return out
 
 

@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import time
 
 from shiel.chat import routines
@@ -41,6 +42,8 @@ from shiel.importers.importer import ImportProblem, clip, columns, ms, open_sqli
 
 SOURCE = "hermes"
 LABEL = "Hermes Agent"
+MAX_IMAGE = 25 * 1024 * 1024          # one inline image; the importer refuses larger files anyway
+MAX_IMAGES_TOTAL = 256 * 1024 * 1024  # all inline images of one read
 JSON_PREFIX = "\x00json:"          # hermes-agent persistence: list/dict content is stored with this prefix
 ENTRY_DELIMITER = "\n§\n"
 TEXT_EXT = {".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".tsv", ".xml", ".html", ".css", ".toml", ".ini",
@@ -118,6 +121,9 @@ def _content(c):
                 url = url.get("url") if isinstance(url, dict) else url or p.get("url") or ""
                 m = re.match(r"^data:([\w/+.-]+);base64,(.+)$", str(url), re.S)
                 if m:
+                    if len(m.group(2)) * 3 // 4 > MAX_IMAGE:   # don't decode what the writer would refuse anyway
+                        notes.append("[an image that couldn't be brought over]")
+                        continue
                     try:
                         atts.append((f"image-{len(atts) + 1}.{m.group(1).split('/')[-1][:5]}", m.group(1),
                                      base64.b64decode(m.group(2), validate=False)))
@@ -159,12 +165,28 @@ class _Turns:
         self.b, self.cid, self.out, self.asst = bundle, cid, [], None
 
     def _attach(self, atts):
-        keys = []
+        """Writes each image to a scratch file and refers to it by path, so decoded bytes never pile up in
+        memory. Returns (keys, dropped): dropped counts images left out once the total passes MAX_IMAGES_TOTAL."""
+        keys, dropped = [], 0
+        st = self.b.setdefault("_hermes", {})
         for name, mime, data in atts:
             key = "sha256:" + hashlib.sha256(data).hexdigest()
-            self.b["attachments"].setdefault(key, {"name": name, "mime": mime, "data": data})
+            if key not in self.b["attachments"]:
+                if st.get("bytes", 0) + len(data) > MAX_IMAGES_TOTAL:
+                    dropped += 1
+                    if not st.get("warned"):
+                        st["warned"] = True
+                        self.b["warnings"].append("Some pictures in the chats were left out to keep the import small.")
+                    continue
+                if "dir" not in st:
+                    st["dir"] = tempfile.mkdtemp(prefix="hermes-images-")
+                path = os.path.join(st["dir"], key.split(":")[1])
+                with open(path, "wb") as f:
+                    f.write(data)
+                st["bytes"] = st.get("bytes", 0) + len(data)
+                self.b["attachments"][key] = {"name": name, "mime": mime, "path": path}
             keys.append(key)
-        return keys
+        return keys, dropped
 
     def add(self, r):
         role = r.get("role")
@@ -173,7 +195,9 @@ class _Turns:
         if role == "user":
             self.asst = None
             m = {"id": str(r.get("id")), "role": "user", "text": "\n".join([text] + notes).strip(), "at": at}
-            keys = self._attach(atts)
+            keys, dropped = self._attach(atts)
+            if dropped:
+                m["text"] = "\n".join([m["text"]] + ["[an image that couldn't be brought over]"] * dropped).strip()
             if keys:
                 m["files"] = keys
             self.out.append(m)
@@ -934,9 +958,13 @@ def _read_other(bundle, home, profile):
 
 def read(root, limits=None):
     limits = limits or {}
+    scratch = os.path.join(root, ".shiel-images") if os.path.isdir(root) else None
     bundle = {"source": SOURCE, "label": LABEL, "users": [], "profiles": [], "chats": [], "memories": [],
               "skills": [], "commands": [], "servers": [], "routines": [], "attachments": {}, "skipped": [],
               "warnings": []}
+    if scratch:   # inside the import's own folder, so it is deleted with the job
+        os.makedirs(scratch, exist_ok=True)
+        bundle["_hermes"] = {"dir": scratch}
     stats = {"helpers": 0, "hidden": 0, "empty": 0, "system": 0, "undone_tail": 0}
     homes = _homes(root)
     found = False
@@ -969,6 +997,7 @@ def read(root, limits=None):
     if not found:
         raise ImportProblem("This doesn't look like Hermes data: no chats, memories or skills were found in it. "
                             "Choose the zip of your .hermes folder or the .jsonl file from hermes sessions export.")
+    bundle.pop("_hermes", None)
     if stats["helpers"]:
         bundle["skipped"].append({"kind": "chat", "name": _n(stats["helpers"], "helper run") + " (sub-agents)",
                                   "reason": "Work Hermes handed to helpers; what they found is already in the chat "

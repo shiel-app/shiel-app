@@ -51,16 +51,20 @@ def _one_line(text, limit):
 
 
 def default_factory(name, cfg):
-    """A client for one connectors_fn "mcp_servers" entry, via the Chat mode MCP client."""
+    """A client for one connectors_fn "mcp_servers" entry, via the Chat mode MCP client. An entry that carries
+    allow_private / cwd attributes (connectors.ServerEntry) gets the owner's private-network permission and the
+    stdio working folder, as in Chat mode."""
     from shiel.mcp import mcp_client
     kind = str(cfg.get("type") or "http")
     if kind == "stdio":
         spec = {"transport": "stdio", "command": cfg.get("command"), "args": list(cfg.get("args") or []),
                 "env": cfg.get("env") or None}
+        if getattr(cfg, "cwd", None):
+            spec["cwd"] = cfg.cwd
     else:
         spec = {"transport": "sse" if kind == "sse" else "http", "url": cfg.get("url"),
                 "headers": dict(cfg.get("headers") or {}), "fixed": True}
-    session, _ = mcp_client.open_any(spec)
+    session, _ = mcp_client.open_any(spec, bool(getattr(cfg, "allow_private", False)))
     return session
 
 

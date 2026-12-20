@@ -119,6 +119,12 @@ MAX_OUTPUT_CHARS = 48000
 DEFAULT_CMD_TIMEOUT = 120
 MAX_CMD_TIMEOUT = 1800
 MAX_AGENTS_MD_CHARS = 4000
+# Environment names a command may inherit from the server. Everything else (API keys, tokens, SHIEL_*) stays out;
+# the session's HOME, temp folder and PATH shims are added on top.
+_CMD_ENV_PASS = frozenset({
+    "PATH", "USER", "LOGNAME", "LANG", "LANGUAGE", "SHELL", "TERM", "TZ",
+    "SystemRoot", "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR",
+})
 MAX_READ_BYTES = 2 * 1024 * 1024       # most text one read_file call returns
 MAX_COUNT_LINES = 200000               # read_file stops counting a file's lines here ("of 200000+")
 MAX_COUNT_BYTES = 50 * 1024 * 1024     # ... or after scanning this much text
@@ -444,19 +450,56 @@ def _clip(text, limit=MAX_OUTPUT_CHARS):
 def _load_agents_md(cwd):
     """Read repo AGENTS.md once at session creation (capped for KV-cache stability)."""
     path = os.path.join(cwd, "AGENTS.md")
-    if not os.path.isfile(path):
-        return ""
+    # The server reads this outside the sandbox, so a symlink (made by the agent or shipped in a cloned repo)
+    # must never lead it to a file the project cannot reach. Refuse links, and refuse non-regular files.
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read(MAX_AGENTS_MD_CHARS + 1)
+        if os.path.islink(path):
+            return ""
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except OSError:
         return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
+            fd = None
+            text = f.read(MAX_AGENTS_MD_CHARS + 1)
+    except (OSError, ValueError):
+        return ""
+    finally:
+        if fd is not None:
+            os.close(fd)
     text = text.strip()
     if not text:
         return ""
     if len(text) > MAX_AGENTS_MD_CHARS:
         return text[:MAX_AGENTS_MD_CHARS].rstrip() + "\n... [AGENTS.md truncated]"
     return text
+
+
+def _close_dangling_tool_calls(st):
+    """Answers every tool call in the last assistant message that has no tool message after it (a Stop or an
+    error mid-round), so the history never holds unanswered ids; strict upstreams reject those with a 400.
+    Idempotent. Returns True when it added messages."""
+    msgs = st.messages
+    last = None
+    for i in range(len(msgs) - 1, -1, -1):
+        if isinstance(msgs[i], dict) and msgs[i].get("role") == "assistant":
+            last = i
+            break
+    if last is None or not msgs[last].get("tool_calls"):
+        return False
+    answered = {m.get("tool_call_id") for m in msgs[last + 1:] if isinstance(m, dict) and m.get("role") == "tool"}
+    added = False
+    for tc in msgs[last]["tool_calls"]:
+        tid = tc.get("id") if isinstance(tc, dict) else None
+        if not tid or tid in answered:
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        msgs.append({"role": "tool", "tool_call_id": tid, "name": str(fn.get("name") or ""),
+                     "content": "Cancelled by user."})
+        added = True
+    return added
 
 
 def _format_questions(raw_qs):
@@ -624,6 +667,8 @@ class NativeAdapter:
         return os.path.join(self.journal.root, f"{safe}.messages.json")
 
     def _save_messages(self, st):
+        if st.closed:  # a deleted session must not be written back by its still-running turn
+            return
         path = self._msg_path(st.id)
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         data = {
@@ -919,7 +964,8 @@ class NativeAdapter:
             to_save = dict(frame)
             if isinstance(to_save.get("intent"), code_policy.Intent):
                 to_save["intent"] = to_save["intent"].as_dict()
-            self.journal.append(st.id, to_save)
+            if not st.closed:
+                self.journal.append(st.id, to_save)
         st.last_active = time.time()
         st.events.put(frame)
 
@@ -1074,6 +1120,7 @@ class NativeAdapter:
                     title = " ".join(display_text.split())[:80]
                     self.journal.update(st.id, title=title or "New session", updated=time.time())
             self._system_prompt(st)  # fixes the sandbox note before the first save
+            _close_dangling_tool_calls(st)  # heals sessions saved before an abort left calls unanswered
             st.messages.append(self._with_note(user_msg, self._state_notes(st)))
             self._save_messages(st)
 
@@ -1143,6 +1190,12 @@ class NativeAdapter:
             reason = "error"
             err_msg = str(e) or e.__class__.__name__
         finally:
+            if reason in ("cancelled", "error"):
+                try:
+                    if _close_dangling_tool_calls(st):
+                        self._save_messages(st)
+                except Exception:  # noqa: BLE001
+                    pass
             with st.lock:
                 st.busy = False
                 st.last_active = time.time()
@@ -1156,9 +1209,10 @@ class NativeAdapter:
                 end_frame["stop_reason"] = stop_reason
             if err_msg:
                 end_frame["error"] = err_msg
-            self.journal.append(st.id, dict(end_frame))
-            self.journal.update(st.id, updated=time.time())
-            self.journal.flush(st.id)
+            if not st.closed:
+                self.journal.append(st.id, dict(end_frame))
+                self.journal.update(st.id, updated=time.time())
+                self.journal.flush(st.id)
             st.events.put(end_frame)
 
     def _final_answer_after_limit(self, st):
@@ -1432,7 +1486,7 @@ class NativeAdapter:
         """Saves real's current content before the running turn's first tool edit of it (see the module docstring
         for the format). Best effort: a failure here never stops the edit."""
         pid = getattr(st, "cur_pid", None)
-        if not pid or real in st.ckpt_seen:
+        if not pid or real in st.ckpt_seen or st.closed:
             return
         st.ckpt_seen.add(real)
         try:
@@ -2306,7 +2360,7 @@ class NativeAdapter:
         timeout = max(1, min(MAX_CMD_TIMEOUT, int(raw_timeout or DEFAULT_CMD_TIMEOUT)))
         argv = hostos.shell_argv(cmd_str)
 
-        env = dict(os.environ)
+        env = {k: v for k, v in os.environ.items() if k in _CMD_ENV_PASS or k.startswith("LC_")}
         env["HOME"] = st.home_dir
         env.update(code_sandbox.temp_env(st.tmp))
         shim_dir = code_sandbox.install_shims(self.shims_dir)

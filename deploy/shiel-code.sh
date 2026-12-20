@@ -74,7 +74,19 @@ except Exception:
 print("1" if isinstance(s, dict) and s.get("daemon") is True else "0")
 ' "$cfg")
 if [[ $want == 1 ]]; then
-  while IFS= read -r -d '' a; do sandbox+=("$a"); done < <(python3 -I "$here/../shiel/code/code_sandbox.py" daemon "$QWEN_HOME" "${QWEN_CODE_PORT:-4170}" "${projects[@]}")
+  # Shiel's venv python when there is one (the system python3 may be older than 3.11). The helper's
+  # output goes to a file first: a failure inside `< <(...)` is invisible to set -e, and a crash must
+  # not read as "this computer has no sandbox" and start the daemon unsandboxed.
+  py=python3
+  [[ -x $here/../venv/bin/python ]] && py=$here/../venv/bin/python
+  sbout=$(mktemp "${TMPDIR:-/tmp}/shiel-sandbox.XXXXXX")
+  if ! "$py" -I "$here/../shiel/code/code_sandbox.py" daemon "$QWEN_HOME" "${QWEN_CODE_PORT:-4170}" "${projects[@]}" >"$sbout"; then
+    rm -f "$sbout"
+    echo "code_sandbox.daemon is on, but the sandbox helper failed: not starting the daemon without a sandbox" >&2
+    exit 1
+  fi
+  while IFS= read -r -d '' a; do sandbox+=("$a"); done <"$sbout"
+  rm -f "$sbout"
   if (( ${#sandbox[@]} )); then export TMPDIR=$QWEN_HOME/tmp; else
     echo "code_sandbox.daemon is on, but this computer has no sandbox: starting without one" >&2; fi
 fi

@@ -154,8 +154,11 @@ class Session:
         return self.since(n)
 
 
-def clean_prefs(raw, base=None, ceiling=None):
-    """Valid session settings from a page's request, on top of base, the mode no higher than ceiling."""
+def clean_prefs(raw, base=None, ceiling=None, sandbox_off=True):
+    """Valid session settings from a page's request, on top of base, the mode no higher than ceiling.
+
+    sandbox_off False: the owner may not turn the sandbox off, so `sandbox: false` (asked now or already
+    in base) comes out as True."""
     out = _renamed(dict(base or DEFAULT_PREFS))
     if isinstance(raw, dict):
         raw = _renamed(dict(raw))
@@ -177,6 +180,8 @@ def clean_prefs(raw, base=None, ceiling=None):
                 out.pop("model", None)
     if ceiling:
         out["mode"] = code_policy.clamp_mode(out.get("mode"), ceiling)
+    if not sandbox_off and out.get("sandbox") is False:
+        out["sandbox"] = True
     return out
 
 
@@ -216,10 +221,14 @@ class Hub:
     """Live Code sessions of every agent: frames, approvals, settings and activity reports.
 
     agents: {name: adapter} (or one adapter); the first is the default for new sessions.
-    agent_of: session id -> the agent recorded for it (None: the default)."""
+    agent_of: session id -> the agent recorded for it (None: the default).
+    sandbox_off: session id -> whether its owner may turn the sandbox off (None: anyone may). Where it says
+    no, a `sandbox: false` preference is stored and applied as true (open_new's own sandbox_off=False does
+    the same for a session not yet on record)."""
 
     def __init__(self, agents, on_install=None, prefs=None, models=None, on_activity=None, ceiling=None,
-                 agent_of=None, cwd_of=None, prepare_cwd=None, summaries=None, unfiltered_of=None):
+                 agent_of=None, cwd_of=None, prepare_cwd=None, summaries=None, unfiltered_of=None,
+                 sandbox_off=None):
         self.agents = dict(agents) if isinstance(agents, dict) else {agents.name: agents}
         self.default = next(iter(self.agents))
         self.agent_of = agent_of
@@ -228,6 +237,7 @@ class Hub:
         self.on_install = on_install
         self.on_activity = on_activity   # (session, state, detail): "running" | "waiting" | "done" | "error" | None
         self.ceiling = ceiling           # session id -> highest permission mode its owner may use (None: no cap)
+        self.sandbox_off = sandbox_off   # session id -> may its owner turn the sandbox off (None: anyone may)
         self.prefs = prefs or MemoryPrefs()
         self.summaries = summaries or MemorySummaries()
         self.unfiltered_of = unfiltered_of   # model -> its "-unfiltered" name, or None when it has no adapters
@@ -252,7 +262,10 @@ class Hub:
     def _cap(self, sid):
         return self.ceiling(sid) if self.ceiling else None
 
-    def open_new(self, project, prefs=None, ceiling=None, agent=None, owner=None, cwd=None):
+    def _sandbox_ok(self, sid):
+        return True if self.sandbox_off is None else bool(self.sandbox_off(sid))
+
+    def open_new(self, project, prefs=None, ceiling=None, agent=None, owner=None, cwd=None, sandbox_off=None):
         """A new session; ceiling is its creator's highest permission mode (it has no owner on record yet),
         owner its creator's account (agents that run per user need it). cwd: the folder the agent works in
         when that isn't the project (a worktree); the session stays filed under project."""
@@ -264,7 +277,8 @@ class Hub:
             got = project
         else:
             sid, got = a.open(project, prefs, owner=owner) if owner is not None else a.open(project, prefs)
-        self.prefs.put(sid, clean_prefs(prefs, ceiling=ceiling))
+        self.prefs.put(sid, clean_prefs(prefs, ceiling=ceiling,
+                                        sandbox_off=self._sandbox_ok(sid) if sandbox_off is None else sandbox_off))
         return self._start(a, sid, got, ceiling=ceiling, cwd=cwd)
 
     def open(self, sid, project):
@@ -292,7 +306,8 @@ class Hub:
     def _start(self, a, sid, project, history=(), ceiling=None, cwd=None):
         s = Session(sid, project, a.name, cwd=cwd)
         # a mode saved before its owner's cap was lowered doesn't outlive the cap
-        s.prefs = clean_prefs(self.prefs.get(sid), ceiling=ceiling or self._cap(sid))
+        s.prefs = clean_prefs(self.prefs.get(sid), ceiling=ceiling or self._cap(sid),
+                            sandbox_off=self._sandbox_ok(sid))
         with self.lock:
             old = self.sessions.get(sid)
         if old:
@@ -367,7 +382,8 @@ class Hub:
         """Changes a session's permission mode, effort or unfiltered switch. Requests already
         waiting that the new mode allows go ahead now."""
         s = self.get(sid)
-        prefs = clean_prefs(raw, (s.prefs if s else self.prefs.get(sid)) or DEFAULT_PREFS, self._cap(sid))
+        prefs = clean_prefs(raw, (s.prefs if s else self.prefs.get(sid)) or DEFAULT_PREFS, self._cap(sid),
+                            self._sandbox_ok(sid))
         self.prefs.put(sid, prefs)
         if not s:
             return prefs
@@ -752,7 +768,7 @@ class Hub:
                                  daemon=True, name=f"code-compact-{s.id[:8]}").start()
                 return
         if t == "mode":                # the agent entered or left plan mode by itself
-            prefs = clean_prefs({"mode": f.get("mode")}, s.prefs, self._cap(s.id))
+            prefs = clean_prefs({"mode": f.get("mode")}, s.prefs, self._cap(s.id), self._sandbox_ok(s.id))
             if prefs != s.prefs:
                 s.prefs = prefs
                 self.prefs.put(s.id, prefs)

@@ -463,12 +463,6 @@ class InstallScript(unittest.TestCase):
         r = subprocess.run(["bash", "-n", os.path.join(ROOT, "install.sh")], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_release_pinning_sed_still_matches(self):
-        with open(os.path.join(ROOT, "install.sh"), encoding="utf-8") as f:
-            self.assertEqual(f.read().count("SHIEL_REPO_BRANCH:-main"), 1)
-        with open(os.path.join(ROOT, "install.ps1"), encoding="utf-8") as f:
-            self.assertEqual(f.read().count('} else { "main" }'), 1)
-
     def _sandbox(self):
         td = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, td, True)

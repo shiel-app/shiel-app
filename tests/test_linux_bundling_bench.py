@@ -275,11 +275,11 @@ class TestBundledDependencies(unittest.TestCase):
 class TestEngineEligibilityAndPlan(unittest.TestCase):
     def test_eligibility_matrix(self):
         # 1. NVIDIA Blackwell (RTX 5090, CUDA 13) -> llama-cuda13 + Strata + Basalt
-        c_bw = engine_bench.eligible_engines(_probe_linux_blackwell(), "qwen4-35b-a3b", CATALOG)
+        c_bw = engine_bench.eligible_engines(_probe_linux_blackwell(), "qwen4-35b-a3b", CATALOG, choices={"allowExperimental": True})
         self.assertEqual([e["id"] for e in c_bw], ["llama-cuda13", "strata", "basalt"])
 
         # 2. NVIDIA Ada (RTX 4090, CUDA 12) -> llama-cuda + Strata (no Basalt)
-        c_ada = engine_bench.eligible_engines(_probe_linux_ada(), "qwen4-35b-a3b", CATALOG)
+        c_ada = engine_bench.eligible_engines(_probe_linux_ada(), "qwen4-35b-a3b", CATALOG, choices={"allowExperimental": True})
         self.assertEqual([e["id"] for e in c_ada], ["llama-cuda", "strata"])
 
         # 3. Unsupported model for Strata/Basalt -> llama-cuda13 only
@@ -305,7 +305,7 @@ class TestEngineEligibilityAndPlan(unittest.TestCase):
     def test_plans_include_bundling_and_autobench(self):
         # Blackwell Express plan
         bw = _probe_linux_blackwell()
-        ex_bw = setup_plan.express_choices(bw, CATALOG)
+        ex_bw = {**setup_plan.express_choices(bw, CATALOG), "autoBench": True, "allowExperimental": True}
         plan_bw = setup_plan.build_plan(bw, ex_bw, CATALOG)
         self.assertTrue(plan_bw["auto_bench"])
         self.assertEqual(plan_bw["engines"], ["llama-cuda13", "strata", "basalt"])
@@ -315,7 +315,7 @@ class TestEngineEligibilityAndPlan(unittest.TestCase):
 
         # AMD without /opt/rocm + Code mode without Node.js
         amd = _probe_linux_amd_rdna4(has_rocm=False, has_docker=True)
-        ch_amd = {**setup_plan.express_choices(amd, CATALOG), "code": True, "codeHarness": "qwen", "radianceVulkan": True}
+        ch_amd = {**setup_plan.express_choices(amd, CATALOG), "autoBench": True, "code": True, "codeHarness": "qwen", "radianceVulkan": True}
         with mock.patch("shutil.which", return_value=None):
             plan_amd = setup_plan.build_plan(amd, ch_amd, CATALOG)
         kinds_amd = [a["kind"] for a in plan_amd["actions"]]
@@ -413,22 +413,22 @@ class TestAutoBenchmarkAndPruning(unittest.TestCase):
                     return {
                         "tag_name": "b13043",
                         "assets": [
-                            {"name": "llama-b13043-bin-ubuntu-cuda-13.5-x64.tar.gz", "browser_download_url": "https://github.com/llama.tar.gz"},
-                            {"name": "cudart-llama-b13043-bin-ubuntu-cuda-13.5-x64.tar.gz", "browser_download_url": "https://github.com/cudart.tar.gz"},
+                            {"name": "llama-b13043-bin-ubuntu-cuda-13.5-x64.tar.gz", "digest": "sha256:" + "a" * 64, "browser_download_url": "https://github.com/llama.tar.gz"},
+                            {"name": "cudart-llama-b13043-bin-ubuntu-cuda-13.5-x64.tar.gz", "digest": "sha256:" + "a" * 64, "browser_download_url": "https://github.com/cudart.tar.gz"},
                         ],
                     }
                 if "Niko1221/Strata" in url:
                     return {
                         "tag_name": "v0.2.28",
                         "assets": [
-                            {"name": "strata-q4-lite-0.1.75.1-linux-x86_64-cuda-cuda13.tar.gz", "browser_download_url": "https://github.com/strata.tar.gz"},
+                            {"name": "strata-q4-lite-0.1.75.1-linux-x86_64-cuda-cuda13.tar.gz", "digest": "sha256:" + "a" * 64, "browser_download_url": "https://github.com/strata.tar.gz"},
                         ],
                     }
                 if "jesdga95/basalt" in url:
                     return {
                         "tag_name": "v0.7.1",
                         "assets": [
-                            {"name": "basalt-v0.7.1-linux-x64.tar.gz", "browser_download_url": "https://github.com/basalt.tar.gz"},
+                            {"name": "basalt-v0.7.1-linux-x64.tar.gz", "digest": "sha256:" + "a" * 64, "browser_download_url": "https://github.com/basalt.tar.gz"},
                         ],
                     }
                 raise RuntimeError("unexpected url: " + url)
@@ -457,7 +457,8 @@ class TestAutoBenchmarkAndPruning(unittest.TestCase):
                 return {"id": eid, "name": eng["name"], "family": eng["family"], "backend": eng["backend"],
                         "ok": True, "prefill_tok_s": 2400.0, "decode_tok_s": 102.0, "ttft_ms": 140.0}
 
-            choices = {**setup_plan.express_choices(probe, CATALOG), "autostart": False, "vision": False}
+            choices = {**setup_plan.express_choices(probe, CATALOG), "autoBench": True, "autostart": False, "vision": False,
+                       "allowExperimental": True}
             plan = setup_plan.build_plan(probe, choices, CATALOG)
             # Point model step at local fixture and omit install_services/health_check for hermetic run
             actions = []

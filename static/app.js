@@ -822,7 +822,7 @@
   window.actMark = actMark;
 
   function startRename(row, c) {
-    const input = el("input", "rename");
+    const input = el("input", "rename"); input.setAttribute("dir", "auto");
     input.value = c.title || ""; input.setAttribute("aria-label", "Chat name"); input.maxLength = 120;
     row.replaceChildren(input);
     input.focus(); input.select();
@@ -949,6 +949,7 @@
         if (attempt === 0) { upsertMeta(chat); renderList(); }
         const r = await window.Api.putChat(chat);
         if (r.ok) { upsertMeta(chat); renderList(); return; }
+        if (r.gone) { chatGone(chat); return; }
         chat = adopt(r.conflict);
         if (chat === current) { renderThread(); followAll(chat); updateBusy(); }
       }
@@ -974,6 +975,19 @@
     }
     saveQueues();
     saveCache(); renderList();
+  }
+
+  // A save came back "gone": the chat was deleted on another device. It stays deleted (the server
+  // doesn't recreate it), so this page lets go of it the way the list sync does.
+  function chatGone(chat) {
+    const id = chat.id;
+    toast("This chat was deleted on another device.");
+    list = list.filter((x) => x.id !== id);
+    docs.delete(id);
+    queues.delete(id); queuePaused.delete(id); pendingSteers.delete(id);
+    dropDraft(id);
+    if (current?.id === id) newChat();
+    saveQueues(); saveCache(); renderList();
   }
 
   // for the Archive window (archive.js)
@@ -1300,6 +1314,7 @@
       }
       if (m.text) {
         const bubble = el("div", "bubble");
+        bubble.setAttribute("dir", "auto");
         const text = m.text.trimEnd();   // a trailing space or line break would add to the bubble's right padding
         const slash = /^\/[A-Za-z0-9][\w.:-]*/.exec(text);   // a /skill or /app the user picked
         if (slash) {
@@ -1385,6 +1400,17 @@
       }
     }
     p.body.className = "body" + (m.streaming ? " pending" : "");
+    p.body.setAttribute("dir", "auto");
+    // the thread is not a live region (each chunk replaces the body and would be read again): announce once when the reply ends
+    if (m.streaming) { p.body.setAttribute("aria-busy", "true"); wrap._wasStreaming = true; }
+    else {
+      p.body.removeAttribute("aria-busy");
+      if (wrap._wasStreaming) {
+        wrap._wasStreaming = false;
+        const live = document.getElementById("threadLive");
+        if (live && !m.error) { live.textContent = ""; setTimeout(() => { live.textContent = "Reply finished"; }, 50); }
+      }
+    }
 
     // status
     p.status.replaceChildren();
@@ -1904,6 +1930,13 @@
     drafts = {}; draftSlot = null;
     try { localStorage.removeItem(DRAFT_KEY); } catch {}
   }
+  // Signing out: this device keeps nothing of the account (cache, queued messages, drafts, Code and image state).
+  function wipeLocal() {
+    wipeDrafts();
+    queues.clear(); list = []; docs.clear();
+    clearTimeout(saveCache.t);
+    try { window.Api.wipeLocal(); } catch {}
+  }
   addEventListener("pagehide", saveDraft);
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") saveDraft(); });
   // another tab changed a draft: its row's label follows, and so does this composer while it isn't in use
@@ -2331,6 +2364,7 @@
         m._startPromise = startP;
         const r = await startP;
         delete m._startPromise;
+        if (r.gone) { chatGone(chat); return; }
         if (r.conflict) {
           adopt(r.conflict);
           if (!silentConflict) toast("This chat changed on another device; your message was added to the latest version.");
@@ -2453,6 +2487,7 @@
   async function mutateLocal(chat) {
     try {
       const r = await window.Api.putChat(chat);
+      if (r.gone) { chatGone(chat); return; }
       if (r.conflict) {
         adopt(r.conflict);
         if (chat === current) {
@@ -2468,7 +2503,7 @@
     if (chatBusy(current)) { toast(BUSY_TEXT); return; }
     const chat = current;
     const ed = el("div", "edit-box");
-    const ta = el("textarea");
+    const ta = el("textarea"); ta.setAttribute("dir", "auto");
     ta.value = m.text || ""; ta.setAttribute("aria-label", "Edit message"); ta.rows = 2;
     const row = el("div", "edit-actions");
     const cancel = el("button", "btn-quiet", "Cancel"); cancel.type = "button";
@@ -3554,6 +3589,7 @@
       wipeDrafts();
       newChat();
     },
+    wipeLocal,
     wipeDrafts,   // signing out (settings.js): this device keeps no one's drafts
     refresh: refreshList,
     chats: () => list.map((c) => ({ ...c })),   // read-only copy of the sidebar list, for the command palette (palette.js)

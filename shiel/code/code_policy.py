@@ -8,6 +8,7 @@ Rules here never read an agent's own tool names or argument keys: each agent ada
 (code_agents.py) turns its tool call into an Intent first (adapter.normalize).
 """
 import dataclasses
+import fnmatch
 import os
 import re
 import shlex
@@ -282,11 +283,25 @@ def check_project(path, home):
     return None
 
 
+def inside_roots(real, roots):
+    """Whether a real path is one of the roots or inside one."""
+    for r in roots or ():
+        try:
+            if os.path.commonpath([r, real]) == r:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 # ---------------------------------------------------------------- permission modes
 # plan:   read-only inspection inside the project (no edits, deletes, moves, shell commands, or web fetches).
 # manual: the rule above (edits inside the project go ahead, everything else asks).
 # auto:   also commands that stay inside the project, reads inside it and web reading;
 #         installs, pushes, sudo, system tools and anything outside the project still ask.
+#         Commands naming a guarded folder or file (.git, .claude, .mcp.json ...) ask too, unless
+#         they are plain reads (cat, ls, grep ...) with no redirect; so do wrappers that run another
+#         command (env, xargs, time), find -exec/-delete, awk, curl/wget and git -c/--git-dir.
 # full:   everything in the work scope goes ahead: every command, install, plugin tool and
 #         edit inside the project (its guarded folders too). Only files outside it ask.
 MODES = ("manual", "auto", "full")     # in order: each allows more than the one before
@@ -323,7 +338,11 @@ _RISKY_CMDS = {"sudo", "su", "doas", "pkexec", "osascript", "launchctl", "defaul
                "rsync", "crontab", "at", "shutdown", "reboot", "halt", "diskutil", "dd", "mkfs", "chown", "killall",
                "pkill", "kill", "open", "xdg-open", "gio", "gsettings", "dconf", "eval", "source", ".", "exec",
                "nohup", "setsid", "xattr", "spctl", "csrutil", "networksetup", "systemsetup", "pmset", "tccutil",
-               "systemctl", "systemd-run", "loginctl", "busctl", "nmcli", "sqlite3", "nc", "ncat", "telnet", "ftp"}
+               "systemctl", "systemd-run", "loginctl", "busctl", "nmcli", "sqlite3", "nc", "ncat", "telnet", "ftp",
+               # wrappers that run another command (its words are never looked at), interpreters with a
+               # built-in shell, and tools that upload files
+               "env", "xargs", "time", "nice", "ionice", "timeout", "command", "builtin", "busybox", "stdbuf",
+               "watch", "chroot", "awk", "gawk", "mawk", "nawk", "curl", "wget"}
 _SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh"}
 _SAFE_ABS = ("/dev/null", "/dev/stdout", "/dev/stderr", "/tmp", "/private/tmp")
 
@@ -338,9 +357,87 @@ def _safe_abs(part, project):
     return not _in_scope(part, project) and _resolve(part) != os.path.realpath(project)
 
 
+_GLOB_CHARS = re.compile(r"[*?\[{]")
+_FIND_ACTIONS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}
+# git options before the subcommand that point git elsewhere or run configured code
+_GIT_GLOBAL_BAD = ("-c", "-C", "--git-dir", "--work-tree", "--exec-path", "--config-env", "--super-prefix")
+_GIT_RISKY_SUBS = {"push", "remote", "config", "credential", "submodule", "daemon", "instaweb", "http-push",
+                   "send-pack", "receive-pack", "upload-pack", "fast-import", "difftool", "mergetool"}
+# commands that only read their file arguments (given no redirect): naming a guarded folder is fine
+_READ_CMDS = {"cat", "head", "tail", "ls", "grep", "egrep", "fgrep", "wc", "stat", "diff"}
+
+
+def _brace_variants(text):
+    """text with its {a,b} groups expanded, or None when there are too many."""
+    out = [text]
+    for _ in range(8):
+        nxt, changed = [], False
+        for x in out:
+            m = re.search(r"\{([^{}]*,[^{}]*)\}", x)
+            if m:
+                changed = True
+                nxt += [x[:m.start()] + alt + x[m.end():] for alt in m.group(1).split(",")]
+            else:
+                nxt.append(x)
+        out = nxt
+        if len(out) > 64:
+            return None
+        if not changed:
+            break
+    return out
+
+
+def _names_guarded(word, project):
+    """True if a command word, read as a relative path, reaches a guarded folder or file of the project.
+    Matches names in any letter case, glob patterns that could expand to one, {a,b} groups, and
+    symlinks that lead into one. Absolute paths are inside()'s job and are skipped here."""
+    base = project.rstrip("/") or "/"
+    for piece in re.split(r"[<>=&\s]+", word):          # a>x, --out=x, 2>&1, 'w x'
+        if not piece or (piece.startswith("-") and "/" not in piece) or piece[0] in "/~$":
+            continue
+        variants = _brace_variants(piece)
+        if variants is None:
+            return True
+        for c in variants:
+            for p in c.split("/"):
+                if p in ("", ".", ".."):
+                    continue
+                cf = p.casefold()
+                if cf in _GUARDED:
+                    return True
+                if _GLOB_CHARS.search(p) and p[0] in ".[{" and any(fnmatch.fnmatchcase(g, cf) for g in _GUARDED):
+                    return True
+            if not _GLOB_CHARS.search(c):
+                full = os.path.normpath(os.path.join(base, c))
+                if full != os.path.normpath(base) and _in_scope(full, project) and not inside(full, project):
+                    return True
+    return False
+
+
+def _git_blocked(rest):
+    """True for a git command that pushes, changes config, runs configured code or points elsewhere."""
+    sub = None
+    for a in rest:
+        if a == "--":
+            break
+        if a.startswith("-"):
+            if any(a == b or a.startswith(b + "=") or (len(b) == 2 and a.startswith(b)) for b in _GIT_GLOBAL_BAD):
+                return True
+            continue
+        sub = a
+        break
+    if sub in _GIT_RISKY_SUBS or any(a in _GIT_RISKY_SUBS for a in rest[:3]):
+        return True
+    return any(a in ("--exec", "-x") or a.startswith("--exec=") or a.startswith("--upload-pack")
+               or a.startswith("--receive-pack") for a in rest)
+
+
 def _word_inside(word, project):
     """False if a command word names a place outside the project."""
     if "$(" in word or "`" in word or "$HOME" in word or "${HOME" in word or word.startswith("~"):
+        return False
+    # a variable is never expanded here, and a quoted word can hold ~ or $VAR anywhere
+    if re.search(r"\$\{?[A-Za-z_]", word) or re.search(r"(^|[\s=:])~", word):
         return False
     for part in re.split(r"[<>=&]+", word):   # a>/x, --prefix=/x, 2>&1
         if part.startswith("/"):
@@ -380,7 +477,9 @@ def safe_command(command, project):
             return False
         if cmd in _SHELLS and (not rest or "-c" in rest or any(a.startswith("-") and "c" in a[1:] for a in rest)):
             return False
-        if cmd == "git" and any(a in ("push", "remote", "config", "credential", "submodule") for a in rest[:3]):
+        if cmd == "git" and _git_blocked(rest):
+            return False
+        if cmd == "find" and any(a in _FIND_ACTIONS for a in rest):
             return False
         if cmd in ("npm", "pnpm", "yarn", "bun", "cargo", "twine", "gem") and "publish" in rest[:2]:
             return False
@@ -393,6 +492,10 @@ def safe_command(command, project):
                 and any(a in ("-c", "-e", "-p", "--eval", "--print", "-E", "-r") or re.fullmatch(r"-[A-Za-z]*[ce]", a) for a in rest):
             return False
         if not all(_word_inside(w, project) for w in words):
+            return False
+        # relative paths get the guarded-folder rule too (git hooks, agent settings, MCP files): only
+        # a plain read command, with no redirect, may name them
+        if not (cmd in _READ_CMDS and ">" not in seg) and any(_names_guarded(w, project) for w in words):
             return False
     return True
 

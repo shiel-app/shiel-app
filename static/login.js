@@ -107,8 +107,11 @@
     let tokenInput = null;
     if (status.setup_needs_token) {
       tokenInput = textInput("text", "setup_token", "Paste setup token", "off", { required: true });
+      const where = status.setup_port
+        ? " Or open http://127.0.0.1:" + status.setup_port + "/auth/setup on that computer, where none is needed."
+        : " Or open the setup page on that computer through its local address, where none is needed.";
       form.append(field("Setup token", tokenInput,
-        "Printed in server output and saved in ~/.config/shiel/setup-token."));
+        "Saved in ~/.config/shiel/setup-token on the computer running Shiel." + where));
     }
 
     const emailIn = textInput("email", "email", "you@example.com", "email", { required: true });

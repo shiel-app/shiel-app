@@ -52,7 +52,7 @@ with a key per account.
 ## Supported platforms
 
 **Supported** means we test it and fix what breaks. **Experimental** means it usually works, but expect rough edges.
-Version 0.1.0 ships for Mac and Linux; Windows 11 (x64) is coming in 0.1.x.
+Version 0.1.0 ships for Mac and Linux; Windows 11 (x64) is coming in 0.1.x, and `install.ps1` is not supported yet.
 
 | | Supported | Experimental |
 |---|---|---|
@@ -61,7 +61,7 @@ Version 0.1.0 ships for Mac and Linux; Windows 11 (x64) is coming in 0.1.x.
 | **Images** | Draw Things on Mac, ComfyUI on Linux | ComfyUI on Mac |
 | **Code agents** | Shiel Code, Claude Code | Qwen Code, OpenCode, other ACP agents |
 
-Setup marks experimental choices. See [docs/compatibility.md](docs/compatibility.md) for the full matrix.
+Setup marks experimental choices. See [docs.shiel.app](https://docs.shiel.app) for the full matrix.
 
 ## Three modes, one app
 
@@ -96,6 +96,10 @@ code-signed yet: on macOS allow it under **System Settings → Privacy & Securit
 curl -fsSL https://raw.githubusercontent.com/shiel-app/shiel-app/main/install.sh | bash
 ```
 
+The installer installs the newest published release (a pre-release while only betas exist), the same
+releases `shiel update` follows. If GitHub's release list can't be read it says so and installs `main`. Set
+`SHIEL_REPO_BRANCH=<branch or tag>` to pick another version.
+
 Then `shiel` opens the app, and `shiel setup`, `shiel status`, `shiel update` and `shiel uninstall` do what they
 say. Installing by hand, requirements and every command are in
 [the documentation](https://docs.shiel.app).
@@ -113,8 +117,10 @@ say. Installing by hand, requirements and every command are in
 
 ## Contributing
 
-Issues and pull requests are welcome. Keep it dependency-light (no build step, no front-end framework), add tests for server changes and run
-`venv/bin/python -m unittest discover tests` before opening a pull request.
+Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first: keep it dependency-light (no build step, no
+front-end framework), add tests for server changes and run `venv/bin/python -m unittest discover tests` before opening a pull request.
+The public repository carries only a subset of the maintainers' tests, so a green CI run does not cover every
+path (Code git, the sandbox, the model broker, macOS-only Seatbelt).
 
 ## Security
 
@@ -126,6 +132,8 @@ issue.
 
 [MIT](LICENSE). Vendored libraries and fonts keep their own licenses, and image models have their own terms
 (FLUX.2 klein is non-commercial; see [image generation](https://docs.shiel.app)).
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the vendored packages and their licenses, and
+[CONTRIBUTING.md](CONTRIBUTING.md) for how to contribute.
 
 Built with [llama.cpp](https://github.com/ggml-org/llama.cpp), [Qwen](https://github.com/QwenLM),
 [Qwen Code](https://github.com/QwenLM/qwen-code), [ComfyUI](https://github.com/comfyanonymous/ComfyUI),

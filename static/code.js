@@ -181,7 +181,7 @@
     window.GreetHome?.fadeRow(els.emptyStarters);
     paintGreeting();
     window.addEventListener("shiel:greeting", (e) => paintGreeting(e.detail));
-    els.thread = h("section", { class: "thread", "aria-live": "polite" }, els.head, els.msgs, els.empty);
+    els.thread = h("section", { class: "thread" }, h("p", { class: "sr-only", role: "status", "aria-live": "polite", id: "codeThreadLive" }), els.head, els.msgs, els.empty);
     window.GreetingDoor?.attach(els.empty);
     els.thread.addEventListener("scroll", paintScrolled, { passive: true });
     // follow new output while the reader is at the end; any move up lets go until they come back down
@@ -194,7 +194,7 @@
     }, { passive: true });
     els.pending = h("div", { class: "code-pending", hidden: true });
     els.todos = h("div", { class: "code-todos", hidden: true });
-    els.input = h("textarea", { rows: "1", placeholder: "Ask Shiel, type / for skills or @ for files", enterkeyhint: "send", "aria-label": "Message" });
+    els.input = h("textarea", { rows: "1", dir: "auto", placeholder: "Ask Shiel, type / for skills or @ for files", enterkeyhint: "send", "aria-label": "Message" });
     els.send = h("button", { type: "submit", class: "send", "aria-label": "Send", "data-tooltip": "Send", disabled: true,
       html: '<svg class="i-send" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg><svg class="i-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>' });
     // a reply is running and there is a draft: stop moves out beside send, which becomes "queue"
@@ -1481,6 +1481,7 @@
       case "turn_end":
         if ((f.reason === "cancelled" || f.reason === "error" || f.stop_reason === "cancelled") && queues.get(st.sid)?.length) queuePaused.add(st.sid);
         st.busy = false;
+        if (!st.loading) { const live = document.getElementById("codeThreadLive"); if (live) { live.textContent = ""; setTimeout(() => { live.textContent = "Reply finished"; }, 50); } }   // announce once; the thread itself is not a live region
         st.turns++;
         st.compacting = false;
         paintSuggest();

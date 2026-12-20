@@ -192,6 +192,8 @@
   let LIVE = false;
   let CAN_BROWSE = false;   // the setup service can show the OS file chooser (this browser is on the computer)
   let EMBEDDED = false;
+  // True when this page was opened from another computer than the one running setup (a headless server).
+  const viewedRemotely = () => !["localhost", "127.0.0.1", "[::1]", "::1", ""].includes(location.hostname);
   let LIVE_EXPRESS = null;
   let LIVE_EXPRESS_OLLAMA = null;
   let LIVE_TIERS = null;    // setup state "expressTiers": speed choices for Express (absent on older servers)
@@ -1024,14 +1026,15 @@
       const cfMore = `<div class="field-row">${field("cfDomain", "Team domain", { value: S.cfDomain, ph: "yourteam.cloudflareaccess.com" })}</div>
         <div class="field-row">${field("cfAud", "Application audience (AUD) tag", { value: S.cfAud, ph: "64 hex characters" })}
         <button type="button" class="btn-quiet" data-act="cftest">Test</button></div>
-        <div class="field-row">${field("cfAdmin", "Admin email (optional)", { value: S.cfAdmin, ph: "you@example.com" })}</div>
+        <div class="field-row">${field("cfAdmin", "Admin email", { value: S.cfAdmin, ph: "you@example.com" })}</div>
+        <p class="field-hint">Use the address Cloudflare Access signs you in with. It becomes the admin account.</p>
         ${S.cfTested ? ok(S.cfMsg || "Cloudflare answered and the tag matches") : S.cfErr ? errMsg(S.cfErr) : ""}${howto("cloudflare")}`;
       const tsMore = has("tailscale")
         ? `<p class="field-hint">Setup turns on <code>tailscale serve</code>, so your devices open <code>https://${esc(tsDns)}</code> with automatic HTTPS (supports mobile PWA &amp; push notifications).</p>`
         : `<p class="why">${ico("alert")}<span>Tailscale isn't signed in on this computer yet.</span></p>${howto("tailscale", { open: true, after: `<p>${recheck("tailscale")}</p>` })}`;
       return head("Who can use it", "Pick who can open Shiel. Everything stays private on your own hardware. You can change this later.") + `
         <fieldset class="group"><legend class="sr-only">Access</legend><div class="choices">
-          ${choice("access", "local", "Only this computer", `Open it at <code>http://127.0.0.1:8090</code>. Nobody else can reach it, so there's no sign-in needed.`, { checked: S.access === "local", tag: "Simplest", tagCls: "accent" })}
+          ${choice("access", "local", "Only this computer", `Open it at <code>http://127.0.0.1:8090</code>. Nobody else can reach it, so there's no sign-in needed.${viewedRemotely() ? ` You are viewing this setup from another computer, so you'll reach it through an SSH tunnel after setup.` : ""}`, { checked: S.access === "local", tag: "Simplest", tagCls: "accent" })}
           ${choice("access", "tailscale", "My Tailscale network (phones &amp; laptops)", "Private HTTPS across your devices, at home or away, with automatic app install and notifications.", { checked: S.access === "tailscale", tag: has("tailscale") ? "Found" : "", tagCls: "ok", more: S.access === "tailscale" ? tsMore : "" })}
           ${choice("access", "cloudflare", "Anywhere, through Cloudflare Access", "A Cloudflare Tunnel brings invited people in, and Access signs them in with their email.", { checked: S.access === "cloudflare", more: S.access === "cloudflare" ? cfMore : "" })}
         </div></fieldset>`;
@@ -1296,6 +1299,13 @@
     done() {
       const mc = M();
       const host = S.accessUrl || ({ tailscale: `https://${mc.tailscaleDns || mc.host + ".your-tailnet.ts.net"}` }[S.access]) || "http://127.0.0.1:8090";
+      const webPort = S.ports?.web || 8090;
+      // Shiel binds to the server's own loopback unless Tailscale is on, so a loopback link is dead when this page was opened from another machine.
+      const loopbackHost = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/.test(host);
+      const remoteLoopback = !EMBEDDED && viewedRemotely() && loopbackHost && S.access !== "tailscale";
+      const tsAdmin = !EMBEDDED && S.access === "tailscale";
+      const localSetupUrl = `http://127.0.0.1:${webPort}/auth/setup`;
+      const sshCmd = `ssh -L ${webPort}:127.0.0.1:${webPort} <user>@${location.hostname}`;
       const svcs = [
         S.backend === "managed" && ["Model server", `llama.cpp, port ${S.ports?.model || 8080}`],
         S.backend === "ollama" && ["Model server", `Ollama (${S.ollamaTag})`],
@@ -1319,12 +1329,19 @@
           <h2 class="display hero">Shiel is ready</h2>
           <p class="lead">${EMBEDDED
             ? "Your private assistant is set up and runs on this computer."
+            : remoteLoopback
+              ? `Shiel listens only on the server's own address, <code>127.0.0.1</code>, so a link from this computer would open nothing. Run this on the computer you are using now, then open <code>http://127.0.0.1:${esc(webPort)}</code>.`
+            : tsAdmin
+              ? `Create the admin account first, on the computer that runs Shiel, at <code>${esc(localSetupUrl)}</code>. No setup token is needed there. Then share <code>${esc(host)}</code> with the people who'll use it.`
             : TECH || S.access !== "local"
               ? `Open it at <code>${esc(host)}</code>. ${S.access === "local" ? "Bookmark it, or add it to your Dock or Home Screen from the browser's menu." : "Share that address with the people who'll use it."}`
               : "Your private assistant runs on this computer. Press Open Shiel, then bookmark the page so it's easy to find next time."}</p>
           ${S.portNotice ? `<p class="group-hint">${esc(S.portNotice)}</p>` : ""}
+          ${remoteLoopback ? `<p class="done-go"><code>${esc(sshCmd)}</code></p>` : ""}
           <p class="done-go">${EMBEDDED
             ? `<button type="button" class="btn-ground btn-lg" data-act="open-embedded">Open Shiel ${ico("arrow")}</button>`
+            : remoteLoopback ? ""
+            : tsAdmin ? `${viewedRemotely() ? "" : `<a class="btn-ground btn-lg" href="${esc(localSetupUrl)}" target="_blank" rel="noopener">Create admin account ${ico("ext")}</a> `}<a class="${viewedRemotely() ? "btn-ground" : "btn-quiet"} btn-lg" href="${esc(host)}" target="_blank" rel="noopener">Open on Tailscale</a>`
             : `<a class="btn-ground btn-lg" href="${esc(host)}" target="_blank" rel="noopener">Open Shiel ${ico("ext")}</a>`}</p>
         </div>
         <details class="logbox done-tech" ${TECH ? "open" : ""}><summary>Technical details</summary>${technical}</details>`;

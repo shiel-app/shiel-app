@@ -113,7 +113,14 @@ impl AppState {
         let (old_ns, updated) = {
             let mut cfg = self.config.write().map_err(|e| e.to_string())?;
             let old_ns = cfg.namespace_key();
+            let old_url = cfg.server_url.clone();
+            let old_cookie = cfg.cookie_header.clone();
             f(&mut cfg);
+            // A session cookie belongs to the origin that issued it. Pointing at another server
+            // without storing a new cookie must not carry the old one along.
+            if cfg.server_url != old_url && cfg.cookie_header == old_cookie {
+                cfg.cookie_header = None;
+            }
             cfg.save(&self.data_dir)?;
             (old_ns, cfg.clone())
         };

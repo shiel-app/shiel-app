@@ -1,6 +1,6 @@
 """Routines, reminders and to-dos: the schedule format, its math, and the chat tools' definitions.
 
-Spec: docs/superpowers/specs/2026-12-08-chat-routines-design.md. Standard library only, no I/O beyond
+Standard library only, no I/O beyond
 loading time zone data. server.py runs the scheduler thread and the tools; shiel/chat/store.py keeps
 the rows.
 
@@ -420,7 +420,15 @@ def normalize(when, now, tz, kind="routine"):
     if rep == "once":
         mins = _int(w.get("in_minutes"), 1, 60 * 24 * 366)
         if mins is not None:
-            at = _local(now + mins * 60 + 59, tzinfo).replace(second=0, microsecond=0)
+            target = now + mins * 60 + 59
+            at = _local(target, tzinfo).replace(second=0, microsecond=0)
+            # The stored once-time is wall-clock and resolves to its first occurrence. In the repeated hour
+            # when clocks go back that is already past, so move to the first wall minute that is still ahead
+            # (the reminder then fires up to an hour late instead of being refused).
+            for _ in range(180):
+                if wall_ts(at.date(), (at.hour, at.minute), tzinfo) > now:
+                    break
+                at += _dt.timedelta(minutes=1)
             return validate({"repeat": "once", "date": at.date().isoformat(), "time": f"{at.hour:02d}:{at.minute:02d}"}, kind)
         if w.get("in_minutes") is not None:
             return None, ["\"In minutes\" must be a whole number of minutes."]
