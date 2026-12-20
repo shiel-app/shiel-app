@@ -18,7 +18,7 @@ from shiel.code import code_policy
 EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")   # Shiel's thinking levels (adapters map them)
 DEFAULT_PREFS = {"mode": "manual", "effort": "xhigh", "unfiltered": False}
 CAP = 5000                 # stored frames per session
-CHUNKS = ("message_chunk", "thought_chunk", "user_chunk")
+CHUNKS = ("message_chunk", "thought_chunk", "user_chunk", "sub_chunk")
 DaemonDown = code_agents.AgentDown
 
 
@@ -108,13 +108,35 @@ class Session:
             return f
 
     def _compact(self):
-        """Merges runs of text chunks in the older half; if still too long, drops the oldest frames."""
+        """Merges runs of text chunks in the older half (sub_chunk frames only with the same parent); if still too
+        long, drops the oldest frames.
+
+        Parallel subagents interleave their sub_chunk frames, so a sub_chunk also merges with the nearest earlier
+        sub_chunk of its parent when only other parents' sub_chunks lie between them. The earlier frame's text is
+        moved into the later frame, which keeps its place and its number: frame numbers must stay ascending along the
+        list, because the page keeps only the highest number it has seen (lastN) and drops anything at or below it
+        (static/code.js), and a reader resumes with "numbers above N". Folding the later chunk into the earlier frame
+        instead would give that frame the later number while the frames between keep theirs, and a page that had
+        reached the earlier number would then skip them. As with adjacent chunks, a page that had received only the
+        earlier chunk gets its words once more with the later one."""
         half = len(self.frames) // 2
         old, out = self.frames[:half], []
         for f in old:
             k = f.get("type")
             prev = out[-1] if out else None
-            if k in CHUNKS and prev is not None and prev.get("type") == k and "file" not in f and "file" not in prev:
+            if k == "sub_chunk" and "file" not in f:
+                j = len(out) - 1
+                while j >= 0 and out[j].get("type") == "sub_chunk" and "file" not in out[j] \
+                        and out[j].get("parent") != f.get("parent"):
+                    j -= 1       # other parents' words in between
+                if j >= 0 and j < len(out) - 1 and out[j].get("type") == "sub_chunk" and "file" not in out[j] \
+                        and out[j].get("parent") == f.get("parent"):
+                    merged = dict(f, text=str(out[j].get("text") or "") + str(f.get("text") or ""))
+                    del out[j]
+                    out.append(merged)
+                    continue
+            if (k in CHUNKS and prev is not None and prev.get("type") == k and "file" not in f and "file" not in prev
+                    and f.get("parent") == prev.get("parent")):   # a subagent's words merge only with its own
                 merged = dict(prev, text=str(prev.get("text") or "") + str(f.get("text") or ""))
                 if f.get("pid") and not merged.get("pid"):
                     merged["pid"] = f["pid"]

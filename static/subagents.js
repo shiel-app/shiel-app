@@ -8,6 +8,9 @@
   "use strict";
   const ROLES = ["scout", "builder", "checker"];   // code_subagents.ROLE_NAMES
   const managed = (t) => ROLES.includes(t.delegate?.type);
+  // a scripted workflow (Claude Code's Workflow tool) is its own kind of launch: it starts several agents, so it is
+  // neither one of Shiel's roles nor an unmanaged agent that edits on its own
+  const workflow = (t) => t?.delegate?.type === "workflow";
   const isAgent = (t) => !!t && t.type === "tool" && t.name === "agent";
   const live = (t) => t.status === "pending" || t.status === "in_progress";
   const waiting = (t) => t.perm?.state === "pending" || (t.kids || []).some((k) => k.perm?.state === "pending");
@@ -51,12 +54,17 @@
     d.ontoggle = () => { if (d.open) env.open.add(t.id); else env.open.delete(t.id); };
     const sum = h("summary", { class: "sa-sum" });
     sum.append(h("span", { class: s === "running" ? "door sm live" : s === "waiting" ? "code-wait-dot" : "sa-dot " + s, "aria-hidden": "true" }));
-    sum.append(h("span", { class: "sa-role", text: t.delegate?.type || "agent" }));
+    sum.append(h("span", { class: "sa-role", text: workflow(t) ? "workflow" : t.delegate?.type || "agent" }));
     sum.append(h("span", { class: "sa-task" + (s === "running" ? " live-text" : ""), text: task(t) }));
     const elapsed = t.startedAt && (live(t) || t.endedAt) ? clock((t.endedAt || Date.now()) - t.startedAt) : "";
-    const meta = [s === "waiting" ? "needs approval" : s === "failed" ? "stopped" : "", kids.length ? steps(kids.length) : "", elapsed].filter(Boolean).join(" · ");
+    // the state word sits apart so a phone can drop it (the dot and the group line say it too) and keep the task
+    const word = s === "waiting" ? "needs approval" : s === "failed" ? "stopped" : "";
+    const count = [kids.length ? steps(kids.length) : "", elapsed].filter(Boolean).join(" · ");
     if (t.delegate?.isolation) sum.append(h("span", { class: "sa-tag", text: "own worktree", title: "Works on its own copy of the project" }));
-    sum.append(h("span", { class: "sa-meta", text: meta }));
+    const metaEl = h("span", { class: "sa-meta" });
+    if (word) metaEl.append(h("span", { class: "sa-state", text: word + (count ? " · " : "") }));
+    if (count) metaEl.append(document.createTextNode(count));
+    sum.append(metaEl);
     if (live(t) && env.stop && t.perm?.state !== "pending") {   // before its launch is approved there is nothing to stop
       sum.append(h("button", { type: "button", class: "sa-stop", text: "Stop", onclick: (e) => { e.preventDefault(); e.stopPropagation(); e.currentTarget.disabled = true; env.stop(t); } }));
     }
@@ -81,5 +89,5 @@
              ask: "needs approval", what: task(t), icon };
   }
 
-  window.Subagents = { isAgent, row, who, running, state, managed };
+  window.Subagents = { isAgent, row, who, running, state, managed, workflow };
 })();

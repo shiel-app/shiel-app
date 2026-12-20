@@ -25,7 +25,7 @@
           "permissions": {"ask": ["read_file", "list_directory", "glob", "grep_search", "web_fetch", "web_search",
                                   "read_mcp_resource", "run_shell_command", "exec", "edit", "write_file", "notebook_edit",
                                   "zoom_image", "lsp", "skill", "save_memory", "manage_memory", "monitor", "cron_create",
-                                  "cron_delete", "send_message", "create_sub_session", "autofix_pr"]},
+                                  "cron_delete", "send_message", "create_sub_session", "autofix_pr", "agent", "task"]},
           "mcpServers": {},
           "privacy": {"usageStatisticsEnabled": false},
           "telemetry": {"enabled": false}
@@ -39,6 +39,8 @@
                     "path_keys": ["file_path", "path"]},
       "guarded": [".qwen"],
       "tasks_method": "qwen/status/session/tasks",
+      "cancel_method": "qwen/control/session/task/cancel",
+      "subagents": true,
       "notes": "Verified with Qwen Code 0.29.4: --acp, session/new, session/resume and session/load, one-time allow/reject options. Its default approval mode doesn't ask before reads, so permissions.ask lists every built-in tool; the home (QWEN_HOME) is Shiel's own folder per account."
     },
     {

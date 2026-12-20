@@ -11,7 +11,11 @@ Features supported:
 - Shiel's policy gate (`plan`, `manual`, `auto`, `full`) via `--permission-prompt-tool stdio`
   and `permissions.ask` covering every built-in tool
 - Thinking effort (`--effort low|medium|high|xhigh|max`), live model switching, fallback model
-- Subagent orchestration (`scout`/`builder`/`checker` via `--agents`, `--forward-subagent-text`)
+- Subagent orchestration (`scout`/`builder`/`checker` via `--agents`, `--forward-subagent-text`). The Workflow
+  tool (a script that starts many agents) is a subagent card too (delegate.type "workflow", code_agents.claude_tool).
+  Workflow, SendMessage, TaskStop, EnterWorktree/ExitWorktree and TeamCreate/TeamDelete always ask through
+  `can_use_tool`; only "full" mode answers for them (code_agents.normalize_claude). A card's Stop button
+  (`cancel_agent`) and the side panel (`stop_task`) both end a workflow with the `stop_task` control request.
 - Rewind (file checkpointing via `rewind_files` + conversation truncation) and session Fork
 - Prompt suggestions (`--prompt-suggestions`), hook lifecycle events (`--include-hook-events`),
   per-session cost/budget caps (`--max-budget-usd`), and `--restricted` mode
@@ -65,6 +69,9 @@ _ASK_TOOLS = [
     "WebFetch", "WebSearch", "Agent", "Task", "Skill",
     "AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
     "CronCreate", "CronDelete", "ScheduleWakeup", "Monitor",
+    # orchestration: a Workflow script can start many agents, and the rest steer or stop them or move the
+    # session's working folder; none of them is judged as a managed role (code_agents.normalize_claude)
+    "Workflow", "SendMessage", "TaskStop", "EnterWorktree", "ExitWorktree", "TeamCreate", "TeamDelete",
 ]
 
 
@@ -351,6 +358,7 @@ class _Sess:
         self.todos = None          # the task checklist; None until read back from the journal
         self.jobs = {}             # scheduled prompts, which live in the process
         self.background = set()    # task ids that outlive their turn, to say when they finish
+        self.task_tools = {}       # tool_use_id that started a task -> its task id (a card's Stop button)
         self.stopping = False      # the user pressed Stop: the turn's end is theirs, not an error
 
 
@@ -764,6 +772,12 @@ class ClaudeAdapter:
         except (AgentDown, RuntimeError):
             return False
         return True
+
+    def cancel_agent(self, sid, tool_id):
+        """Stops the subagent or workflow a launch card stands for (the tool call that started it)."""
+        s = self._sess(sid)
+        tid = s and s.task_tools.get(str(tool_id))
+        return bool(tid and tid in s.tasks and self.stop_task(sid, tid))
 
     def slash_commands(self, owner="local"):
         return self._commands.get(owner or "local") or list(ui.DEFAULT_COMMANDS)
@@ -1559,6 +1573,8 @@ class ClaudeAdapter:
             tid = str(msg.get("task_id") or "")
             if msg.get("is_backgrounded") and tid:
                 s.background.add(tid)
+            if tid and msg.get("tool_use_id"):
+                s.task_tools[str(msg["tool_use_id"])] = tid
             command = (s.tools.get(str(msg.get("tool_use_id") or "")) or {}).get("command")
             if command and tid in s.tasks:
                 s.tasks = {**s.tasks, tid: {**s.tasks[tid], "command": command}}

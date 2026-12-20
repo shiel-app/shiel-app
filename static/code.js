@@ -2044,6 +2044,8 @@
     if (t.kind === "execute") return ["Run a command", null];
     if (t.kind === "edit") return ["Edit a file outside the project", base(pathOf(t))];
     if (t.kind === "read") return ["Read a file outside the project", base(pathOf(t))];
+    if (t.name === "agent" && window.Subagents?.workflow(t)) return ["Run a workflow", t.description || null];
+    if (t.kind === "search") return [t.name === "list_files" ? "List files" : "Search files", pathOf(t) ? base(pathOf(t)) : null];
     if (t.name === "agent") return [`Start a ${t.delegate?.type || "general-purpose"} subagent`, t.description || null];
     if (t.ask) return [t.ask, null];
     return [`Use ${t.title || (t.name || "a tool").replace(/_/g, " ")}`, null];
@@ -2198,12 +2200,16 @@
     if (t.kind === "execute") body.append(runBlock(cmdOf(t) || t.title));
     else if (t.kind === "edit") body.append((t.perm.diff && unified(t.perm.diff, pathOf(t))) || h("div", { class: "code-path", text: pathOf(t) }));
     else if (pathOf(t)) body.append(h("div", { class: "code-path", text: pathOf(t) }));
+    // a workflow says what it is before its script, so a phone shows that line without scrolling the card
+    if (t.name === "agent" && window.Subagents?.workflow(t)) {
+      body.prepend(h("p", { class: "code-why", text: "This starts several agents. Each one asks the way the main agent does." }));
+    }
     if (t.detail && t.kind !== "execute" && t.kind !== "edit") body.append(h("pre", { class: "cc-args", text: t.detail }));
-    if (t.name === "agent" && window.Subagents && !window.Subagents.managed(t)) {
+    if (t.name === "agent" && window.Subagents && !window.Subagents.managed(t) && !window.Subagents.workflow(t)) {
       body.append(h("p", { class: "code-warn" }, svg(ICON.warn), h("span", { text: "This kind of subagent edits files without asking you each time. Shiel's scout, builder and checker ask the way the main agent does." })));
     }
     const from = window.Subagents?.who(t, st.tools);
-    if (from) body.append(h("p", { class: "code-why", text: `Asked by the ${from} subagent.` }));
+    if (from) body.append(h("p", { class: "code-why", text: from === "workflow" ? "Asked by the workflow." : `Asked by the ${from} subagent.` }));
     if (t.description && t.name !== "agent") body.append(h("p", { class: "code-why", text: t.description }));
     if (t.perm.trust) body.append(h("p", { class: "code-warn" }, svg(ICON.warn), h("span", { text: "This adds the plugin with --trust: its tools would run without asking you. Decline and ask Shiel to install it without --trust." })));
     const allow = h("button", { type: "button", class: "btn-primary code-allow", text: t.perm.install ? "Install" : "Allow" });

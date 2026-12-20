@@ -98,7 +98,14 @@ def load_definitions(path=DEFS_PATH, extra=None):
     each launch, mode (the ask-for-everything session mode id Shiel holds it to), capabilities
     {"images", "resume"}, normalize (code_agents spec overrides), guarded (config folder or file
     names to guard in projects), tasks_method (optional extension method that lists the session's
-    running background tasks, answering in Qwen Code's task-status shape), instructions_arg (the
+    running background tasks, answering in Qwen Code's task-status shape), cancel_method (optional
+    extension method that stops one such task: params {sessionId, taskId, taskKind}; with it the
+    Stop on a subagent card works), subagents (true for Qwen Code: a session/update carrying
+    _meta.parentToolCallId came from a subagent, so its words become {"type": "sub_chunk",
+    "parent": <launch tool id>, "text"} frames kept with that subagent's card and its thoughts are
+    dropped; and Shiel's subagent roles and parallel budget (code_subagents) are written into the
+    agent's home at each launch, user-written agent files left alone; other agents are untouched),
+    instructions_arg (the
     flag that appends text to the agent's system prompt, e.g. "--append-system-prompt"; Shiel passes
     the sandbox note (code_sandbox.note) there, and without it puts the note in front of the first
     prompt after each launch), notes. Templates: {home} the agent's home for the session's owner,
@@ -613,8 +620,10 @@ def _iso(t):
 class AcpAdapter:
     """An ACP agent from its definition: one process per session (see the module docstring)."""
 
-    def __init__(self, defn, state_dir, credentials=None, pool=None, sandbox=None, connectors_fn=None):
+    def __init__(self, defn, state_dir, credentials=None, pool=None, sandbox=None, connectors_fn=None,
+                 subagents_fn=None):
         self.defn = defn
+        self.subagents_fn = subagents_fn    # home -> writes Shiel's subagent roles and budget there (definition "subagents")
         self.name = defn["id"]
         self.label = str(defn.get("label") or self.name)
         self.description = str(defn.get("description") or "")
@@ -819,6 +828,11 @@ class AcpAdapter:
                     f.write(body if isinstance(body, str) else json.dumps(body, indent=1))
                 os.chmod(path + ".tmp", 0o600)
                 os.replace(path + ".tmp", path)
+            if self.defn.get("subagents") is True and self.subagents_fn:
+                try:
+                    self.subagents_fn(home)     # after files: the budget edits the settings.json written above
+                except (OSError, ValueError):
+                    pass
             # the agent's own HOME (never the real one: no ~/.ssh, ~/.gitconfig or ~/.<agent> to find)
             # with a git identity for the account, and a temp folder for this session only
             own = os.path.join(home, "home")
@@ -1178,6 +1192,26 @@ class AcpAdapter:
             return []
         return code_agents.qwen_tasks(rpc.request(method, {"sessionId": s.agent_sid}, timeout=5))
 
+    def cancel_agent(self, sid, tool_id):
+        """Stops the one subagent a tool call started, leaving the main agent and the others running.
+        Needs the definition's tasks_method (to find the task whose toolUseId is the launch) and
+        cancel_method; without them, or when the agent has no such running task, returns False."""
+        list_m, stop_m = self.defn.get("tasks_method"), self.defn.get("cancel_method")
+        s = self._sess(sid) if (list_m and stop_m) else None
+        rpc = s and s.rpc
+        if not (rpc and rpc.alive):
+            return False
+        try:
+            reply = rpc.request(list_m, {"sessionId": s.agent_sid}, timeout=5)
+            for t in (reply.get("tasks") or []) if isinstance(reply, dict) else []:
+                if isinstance(t, dict) and t.get("toolUseId") == tool_id and t.get("status") == "running" and t.get("id"):
+                    r = rpc.request(stop_m, {"sessionId": s.agent_sid, "taskId": str(t["id"]), "taskKind": "agent"},
+                                    timeout=5)
+                    return not isinstance(r, dict) or r.get("cancelled") is not False
+        except (RuntimeError, AgentDown, OSError):   # a slow, older or exited agent: the card just isn't stopped
+            return False
+        return False
+
     def set_model(self, sid, model):
         """Switches the session's active model, persisting it for future restarts and best-effort
         notifying any live ACP process via session/set_model."""
@@ -1268,6 +1302,17 @@ class AcpAdapter:
         su, c = u.get("sessionUpdate"), u.get("content") if isinstance(u.get("content"), dict) else {}
         s.last = time.time()
         text = str(c.get("text") or "") if c.get("type") == "text" else ""
+        meta = u.get("_meta") if isinstance(u.get("_meta"), dict) else {}
+        parent = meta.get("parentToolCallId") if self.defn.get("subagents") is True else None
+        if isinstance(parent, str) and parent and su in ("agent_message_chunk", "agent_thought_chunk"):
+            # a subagent's words stay with its card; its thoughts and a compaction's capture are not for the user
+            if su == "agent_message_chunk" and text and s.compact_buf is None:
+                self._emit(s, {"type": "sub_chunk", "parent": parent, "text": text})
+            used = code_agents.usage_frame(_meta_usage(u)) if su == "agent_message_chunk" else None
+            if used:
+                s.call_usage = True
+                self._emit(s, used, journal=False)
+            return
         if su == "agent_message_chunk":
             if s.compact_buf is not None:
                 s.compact_buf.append(text)

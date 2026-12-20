@@ -772,7 +772,7 @@ def agents():
     for name in on:
         if name == "native":
             out[name] = code_native.NativeAdapter(state, credentials=_credentials, sandbox=box, pool=pool,
-                                                 connectors_fn=_connectors_fn)
+                                                 cfg_fn=lambda: _cfg, connectors_fn=_connectors_fn)
         elif name == "qwen":
             out[name] = code_agents.QwenAdapter(_cfg.get("code_daemon") or DEFAULT_DAEMON, _token(), home=code_home(),
                                                 service=_cfg.get("code_service", SERVICE))
@@ -784,8 +784,13 @@ def agents():
             )
         else:
             out[name] = code_acp.AcpAdapter(defs[name], state, credentials=_credentials, pool=pool, sandbox=box,
-                                            connectors_fn=_connectors_fn)
+                                            connectors_fn=_connectors_fn, subagents_fn=_install_subagents)
     return out
+
+
+def _install_subagents(home):
+    """Shiel's subagent roles and budget in an ACP agent's own home (as setup_subagents does for the daemon)."""
+    return code_subagents.install(home, _cfg, _cfg.get("upstream"), sorted(set(code_models(_cfg).values())))
 
 
 def sandbox_box():

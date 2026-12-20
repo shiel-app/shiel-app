@@ -544,8 +544,13 @@ def decide(intent, project, mode):
         # starting a subagent is safe when it is one of Shiel's roles: its own requests come back here
         return mode == "full" or code_subagents.managed_launch(intent.subagent, project)
     if mode not in ("auto", "full"):
-        return auto_allow(intent, project)
+        return auto_allow(intent, project)     # manual approves only the agent's own edits: a search asks, like a read
     kind = intent.kind
+    if kind == "search":
+        # approved by itself only when every absolute path it names is inside the project (the project folder
+        # itself counts), in full mode too: like read_file, a search outside the project asks.
+        return not any(isinstance(p, str) and p.startswith("/") and not _in_search_scope(p, project)
+                       for p in intent.paths or [])
     if kind in FILE_KINDS:
         paths = _file_paths(intent)
         if not paths:
@@ -557,7 +562,7 @@ def decide(intent, project, mode):
         return kind == "read" and all(_in_scope(p, project) for p in paths)
     if kind == "execute":
         return mode == "full" or safe_command(intent.command, project)
-    if kind in ("fetch", "think", "search"):
+    if kind in ("fetch", "think"):
         return mode == "full" or not any(isinstance(p, str) and p.startswith("/") and not _in_scope(p, project)
                                          for p in intent.paths or [])
     return mode == "full"
@@ -698,6 +703,15 @@ def _in_scope(path, project):
         return os.path.commonpath([root, real]) == root and real != root
     except ValueError:
         return False
+
+
+def _in_search_scope(path, project):
+    """_in_scope, but the project folder itself counts too: searching or listing the project root is inside it."""
+    if _in_scope(path, project):
+        return True
+    if not isinstance(path, str) or not os.path.isabs(path) or any(p in (".", "..") for p in path.split("/")):
+        return False
+    return _resolve(path) == os.path.realpath(project)
 
 
 # ---------------------------------------------------------------- GitHub repos

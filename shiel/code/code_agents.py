@@ -75,7 +75,10 @@ Shiel frames (what events() and load() yield; the Hub numbers and keeps them, th
                                                     be continued (the agent can't pick a session up again)
     {"type": "sub_chunk", "parent", "text"}         a subagent's reply, streamed; parent is the id of the tool call
                                                     that started it (tool frames of its steps carry "parent" too,
-                                                    and "agent": {"name", "depth"}; a launch carries "delegate")
+                                                    and "agent": {"name", "depth"}; a launch carries "delegate":
+                                                    {"type": role | "general-purpose" | "workflow", "isolation",
+                                                    "background"}; Claude Code's Workflow tool is a launch with
+                                                    type "workflow" and its name or description as "description")
     {"type": "notice", "text"}                      something Shiel did on the user's behalf, in plain words
     {"type": "bad_frame"}                           something the adapter couldn't read
     {"type": "usage", "prompt", "cached", "completion", "calls"}    tokens one or more model calls used (the
@@ -346,6 +349,14 @@ CLAUDE_READ_TOOLS = {"Read", "LS"}
 CLAUDE_SEARCH_TOOLS = {"Glob", "Grep"}
 CLAUDE_FETCH_TOOLS = {"WebFetch", "WebSearch"}
 CLAUDE_AGENT_TOOLS = {"Agent", "Task"}
+# Workflow runs a script that can start many agents: one subagent card (delegate.type "workflow")
+CLAUDE_WORKFLOW_TOOLS = {"Workflow"}
+# tools that steer or stop agents, or move the session's working folder; judged as a subagent request that is
+# not one of Shiel's roles, so only "full" mode answers for them (code_policy.decide) and "allow for this
+# session" is never offered
+CLAUDE_COORD_TOOLS = {"SendMessage", "TaskStop", "EnterWorktree", "ExitWorktree", "TeamCreate", "TeamDelete"}
+WORKFLOW = "workflow"
+COORDINATION = "coordination"
 # Monitor runs a shell command too: judged and shown as one
 CLAUDE_SHELL_TOOLS = {"Bash", "PowerShell", "Monitor"}
 
@@ -420,7 +431,7 @@ def normalize_claude(tc):
     url = raw.get("url") if isinstance(raw.get("url"), str) else None
     if name == "Monitor" and kind == "fetch":
         url = _dict(raw.get("ws")).get("url") if isinstance(_dict(raw.get("ws")).get("url"), str) else None
-    tool_label = "agent" if name in CLAUDE_AGENT_TOOLS else name
+    tool_label = "agent" if name in CLAUDE_AGENT_TOOLS | CLAUDE_WORKFLOW_TOOLS else name
     intent = code_policy.Intent(
         kind=kind, paths=paths, command=command, url=url,
         install=code_policy.install_target(command) if command else None,
@@ -439,7 +450,18 @@ def normalize_claude(tc):
             intent.title = f"Start a {sub} subagent: {what}" if what else f"Start a {sub} subagent"
         else:
             intent.title = f"Start a {sub} subagent (it edits without asking you each time): {what}"
+    elif name in CLAUDE_WORKFLOW_TOOLS:
+        intent.subagent = WORKFLOW
+        what = _workflow_what(raw)[:120]
+        intent.title = f"Start a workflow that runs several agents: {what}" if what else "Start a workflow that runs several agents"
+    elif name in CLAUDE_COORD_TOOLS:
+        intent.subagent = COORDINATION
     return intent
+
+
+def _workflow_what(raw):
+    """What a Workflow call is called: its description, else its name."""
+    return next((str(raw[k]).strip() for k in ("description", "name") if isinstance(raw.get(k), str) and raw[k].strip()), "")
 
 
 def _claude_diffs(name, raw):
@@ -467,7 +489,7 @@ def claude_tool(tc, tid):
     kind = _claude_kind(name, raw)
     f = {"type": "tool", "id": tid, "kind": kind}
     if name:
-        f["name"] = "agent" if name in CLAUDE_AGENT_TOOLS else name
+        f["name"] = "agent" if name in CLAUDE_AGENT_TOOLS | CLAUDE_WORKFLOW_TOOLS else name
     f["title"] = str(tc.get("title") or _claude_title(name, raw))
     if tc.get("status") in ("pending", "in_progress", "completed", "failed"):
         f["status"] = tc["status"]
@@ -494,6 +516,12 @@ def claude_tool(tc, tid):
             "isolation": raw.get("isolation") == "worktree",
             "background": raw.get("run_in_background") is True,
         }
+    elif name in CLAUDE_WORKFLOW_TOOLS:
+        f["delegate"] = {"type": WORKFLOW, "isolation": raw.get("isolation") == "worktree",
+                         "background": raw.get("run_in_background") is True}
+        what = _workflow_what(raw)
+        if what:
+            f["description"] = what[:300]
     return code_claude_ui.decorate(f, name, raw)
 
 

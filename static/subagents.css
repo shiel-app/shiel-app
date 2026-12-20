@@ -44,7 +44,7 @@
 .sa-report { min-width: 0; color: var(--ink-2); font-size: var(--t-sm); }
 .sa-report > :first-child { margin-top: 0; }
 .sa-report > :last-child { margin-bottom: 0; }
-@media (max-width: 640px) { .sa-tag { display: none; } }
+@media (max-width: 640px) { .sa-tag, .sa-state { display: none; } }
 
 /* touch: Stop stays small in its row but takes a finger-sized tap */
 @media (pointer: coarse) {
