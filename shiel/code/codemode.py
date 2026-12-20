@@ -52,7 +52,12 @@ in the home folder (a setup with no admin configured keeps every account unrestr
 connected GitHub token, or clone anonymously (public repos). POST sessions/<sid>/answer takes
 {requestId, allow[, answers, reply, scope]}: scope "session" (with allow) also lets later requests like this
 one go ahead for the live session when the permission frame carried allow_session_label (400 if it isn't
-eligible). See code_bridge.py for how sessions
+eligible). POST sessions/<sid>/prompt takes {text[, attachments, prefs, project]} and, to send while a turn runs,
+`when`: "steer" (at the next safe step: once no tool is running) or "now" (stop the turn at once), with `ref`, a
+client id of 1 to 64 characters. A busy session then answers 200 {"held": when}; the Hub holds the message, stops
+the turn through the agent's cancel() and sends it after turn_end (steer frames, code_bridge.py), and GET state
+carries it as "held": {ref, when, text} or null. 409 when another message already waits or a compaction runs; a
+session that isn't busy just sends. See code_bridge.py for how sessions
 and approvals work, code_agents.py for the adapter interface, and
 docs/superpowers/specs/2026-12-04-code-mode-design.md.
 """
@@ -1547,7 +1552,7 @@ def _history(h, sid, project, admin, owner, start, epoch=None):
                 state = {"id": sid, "epoch": j_epoch, "project": p, "alive": False, "busy": False,
                          "pending": [], "prefs": hub().prefs.get(sid) or dict(code_bridge.DEFAULT_PREFS),
                          "agent": ag_name, "protection": None,
-                         "environment": "worktree" if _env_rec(sid) else "local"}
+                         "environment": "worktree" if _env_rec(sid) else "local", "held": None}
                 return h._json(200, {"state": state, "frames": [f for f in frames if f["n"] > start],
                                      "reset": reset})
         s = _session(sid, project, admin, owner)
@@ -1591,9 +1596,11 @@ def _events(h, s, start, epoch=None):
 def _state(s):
     with s.cond:
         pending = [{"requestId": k, "install": v.get("install")} for k, v in s.pending.items()]
+        h = s.held
+        held = {"ref": h["ref"], "when": h["when"], "text": h["text"]} if h else None   # a message sent while replying
     return {"id": s.id, "epoch": s.epoch, "project": s.project, "alive": s.alive, "busy": s.busy, "pending": pending,
             "prefs": s.prefs, "agent": s.agent, "protection": protection(s),
-            "environment": "worktree" if s.cwd else "local"}
+            "environment": "worktree" if s.cwd else "local", "held": held}
 
 
 MODE_LABELS = {"manual": "Manual", "auto": "Auto", "full": "Full access"}
@@ -1919,6 +1926,11 @@ def handle(h, method, path, query, email, owner, read_json):
                         return h._json(400, {"error": "Attach up to 20 files."}) or True
                     if not text and not files:
                         return h._json(400, {"error": "Write a message first."}) or True
+                    when, ref = body.get("when"), body.get("ref")
+                    if when is not None and when not in ("steer", "now"):
+                        return h._json(400, {"error": "Choose steer or now."}) or True
+                    if ref is not None and (not isinstance(ref, str) or not 0 < len(ref) <= 64):
+                        return h._json(400, {"error": "The message id must be 1 to 64 characters."}) or True
                     if _worktree_gone(sid):
                         return h._json(409, {"error": "This session's worktree was removed. Start a new session to keep working."}) or True
                     if not _session(sid, body.get("project"), admin, owner):
@@ -1931,18 +1943,28 @@ def handle(h, method, path, query, email, owner, read_json):
                             return True
                         hub().set_prefs(sid, p_patch)
                     focus = compaction.code_command(text) if text else None
-                    if focus is not None:
-                        if files:
-                            return h._json(400, {"error": "Send /compact without attachments."}) or True
-                        return h._json(200, hub().compact(
-                            sid, focus, display_text=text,
-                            on_new=lambda src, _s: _compact_new_session(owner, src, _s))) or True
-                    exp = _slash_fn(owner, email or "", text) if (text.startswith("/") and _slash_fn) else None
-                    _auto_title(sid, text, owner)
-                    if exp:
-                        expanded = text + "\n\n<!-- shiel:slash -->\n" + exp["content"]
-                        return h._json(200, hub().prompt(sid, expanded[:100000], files, display_text=text)) or True
-                    return h._json(200, hub().prompt(sid, text[:100000], files)) or True
+                    if focus is not None and files:
+                        return h._json(400, {"error": "Send /compact without attachments."}) or True
+
+                    def send():
+                        if focus is not None:
+                            return hub().compact(
+                                sid, focus, display_text=text,
+                                on_new=lambda src, _s: _compact_new_session(owner, src, _s))
+                        exp = _slash_fn(owner, email or "", text) if (text.startswith("/") and _slash_fn) else None
+                        _auto_title(sid, text, owner)
+                        if exp:
+                            expanded = text + "\n\n<!-- shiel:slash -->\n" + exp["content"]
+                            return hub().prompt(sid, expanded[:100000], files, display_text=text)
+                        return hub().prompt(sid, text[:100000], files)
+
+                    if when:      # sent while a turn runs: held, and sent when the turn is stopped (code_bridge.Hub.hold)
+                        try:
+                            return h._json(200, hub().hold(sid, send, when=when, ref=ref or secrets.token_hex(6),
+                                                           text=text)) or True
+                        except code_bridge.HoldRefused as e:
+                            return h._json(409, {"error": str(e)}) or True
+                    return h._json(200, send()) or True
                 if action in ("settings", "prefs"):
                     patch, err = _validate_prefs_patch(body)
                     if err:

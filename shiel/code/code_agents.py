@@ -88,7 +88,12 @@ Shiel frames (what events() and load() yield; the Hub numbers and keeps them, th
     {"type": "usage", "prompt", "cached", "completion", "calls"}    tokens one or more model calls used (the
                                                     Hub adds them up for the session panel; never stored or shown)
     {"type": "context", "used", "size"}             tokens in the model's context now, and its size (likewise)
-  The Hub adds its own: busy, prefs, auto_approved, answered, reset, history_trimmed.
+  The Hub adds its own: busy, prefs, auto_approved, answered, reset, history_trimmed, steer.
+    {"type": "steer", "state": "waiting", "ref", "when": "steer"|"now", "text"}   a message sent while a turn runs is held
+                                                    for the turn's end (code_bridge.Hub.hold); the Hub stops the turn through
+                                                    cancel() ("steer": once no top-level tool runs) and sends it after turn_end
+    {"type": "steer", "state": "sent", "ref"}       the agent took it (after its busy frame)
+    {"type": "steer", "state": "dropped", "ref"[, "error"]}   it won't be sent (Stop, an error, the session ended)
     {"type": "auto_approved", "rid"[, "mode"]}      "mode" is the permission mode, or "session" when the user allowed
                                                     this kind of request for the session
     {"type": "answered", "rid", "allow", "by"[, "scope": "session"]}

@@ -650,3 +650,10 @@ button.code-session-prot { border: 0; cursor: pointer; font-family: var(--font);
 .code-session-from-link span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 860px) { .code-session-from { padding: 0 var(--pad, 1.25rem) var(--s2); } }
 @media (pointer: coarse) { .code-session-from-link { min-height: 2.5rem; } .code-session-from { margin-top: calc(-1 * var(--s3)); padding-bottom: 0; } }
+
+/* The held (steer) row: Send now is its only action, so it shows without a hover (elsewhere chat.css shows a row's buttons on hover) */
+.cq-item[data-k="steer"] .cq-tools { opacity: 1; pointer-events: auto; }
+/* The held (steer) row has no "more" menu, so its Send now stays on screen where chat.css hides a row's buttons on touch */
+@media (max-width: 860px), (hover: none), (pointer: coarse) {
+  .cq-item[data-k="steer"] .cq-tools > .cq-btn { display: grid; width: 2.5rem; height: 2.5rem; }
+}

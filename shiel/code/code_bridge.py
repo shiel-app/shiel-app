@@ -6,6 +6,14 @@ approvals are handled even with no browser open:
 - requests the session's permission mode allows are approved here (code_policy.decide);
 - every other permission request waits in `pending` until the user answers on the page.
 Frames are kept in memory, numbered `n`, and served to pages from any `n` onwards.
+
+Steer / interrupt ("send now"): a message sent while a turn runs can be held here (Hub.hold) instead of failing:
+the Hub stops the turn through the adapter's cancel() at the right moment and sends the message when turn_end
+arrives, whatever the agent. "now" stops at once; "steer" waits until no top-level tool call is running (a tool
+waiting for an approval isn't). One message is held per session. Frames the Hub adds for it:
+    {"type": "steer", "state": "waiting", "ref", "when": "steer"|"now", "text"}   held (again when promoted to "now")
+    {"type": "steer", "state": "sent", "ref"}                                      the agent took it (after its busy frame)
+    {"type": "steer", "state": "dropped", "ref"[, "error"]}                        it won't be sent (Stop drops it silently)
 """
 import difflib
 import secrets
@@ -20,6 +28,10 @@ DEFAULT_PREFS = {"mode": "manual", "effort": "xhigh", "unfiltered": False}
 CAP = 5000                 # stored frames per session
 CHUNKS = ("message_chunk", "thought_chunk", "user_chunk", "sub_chunk")
 DaemonDown = code_agents.AgentDown
+
+
+class HoldRefused(RuntimeError):
+    """A message can't be held now (the route answers 409 with this text)."""
 
 
 def _diff(tool):
@@ -89,6 +101,8 @@ class Session:
         self.context = None           # {"used", "size"}: the model's context as the agent last reported it
         self.suggestion = None        # predicted next user prompt (when the agent emits one)
         self.compact_capture = None   # {"chunks": [...], "on_new": fn} while summarizing for compaction
+        self.tools_running = set()    # ids of the top-level tool calls in progress (a steer waits for them)
+        self.held = None              # the message held for the end of the turn: {"ref", "when", "text", "deliver", ...}
 
     @property
     def root(self):
@@ -484,7 +498,7 @@ class Hub:
         """Compacts a Code session: uses the adapter's native compact() if it has one, else summarizes
         and opens a fresh continuation session seeded with the summary."""
         s = self.get(sid)
-        if s and (s.busy or s.pending):
+        if s and (s.busy or s.pending or s.held):
             raise RuntimeError("Wait for the reply to finish, or stop it, then try again.")
         a = self.adapter_for(sid)
         if callable(getattr(a, "compact", None)):
@@ -540,7 +554,7 @@ class Hub:
 
     def _idle(self, sid):
         s = self.get(sid)
-        if s and (s.busy or s.pending):
+        if s and (s.busy or s.pending or s.held):
             raise RuntimeError("Wait for the reply to finish, or stop it, then try again.")
 
     def rewind_points(self, sid):
@@ -572,12 +586,124 @@ class Hub:
         if s:
             s.closed = True
             with s.cond:
+                s.held = None         # discarded with the session
                 s.cond.notify_all()
         cwd = (s.cwd if s else None) or (self.cwd_of(sid) if self.cwd_of else None)
         return a.delete(sid, cwd or project)
 
     def cancel(self, sid):
+        """The user's Stop: drops a held message (silently), then stops the turn."""
+        s = self.get(sid)
+        dropped = None
+        if s:
+            with s.cond:
+                h = s.held
+                if h and h["delivering"]:
+                    h["stop"] = True     # already on its way: stopped once it has started
+                elif h:
+                    s.held, dropped = None, h
+            if dropped:
+                s.add({"type": "steer", "state": "dropped", "ref": dropped["ref"]})
         return self.adapter_for(sid).cancel(sid)
+
+    # -- steer / interrupt: a message held for the end of the turn
+    def hold(self, sid, deliver, when, ref, text=""):
+        """Sends a message at the turn's end. deliver() does the sending (and returns its response); it is called now
+        when the session is idle, else on a daemon thread once turn_end arrives. when: "now" stops the turn at once,
+        "steer" once no top-level tool call is running. Returns deliver()'s result, or {"held": when}.
+        Raises HoldRefused when another message waits or a compaction is summarizing."""
+        s = self.get(sid)
+        if s is None:
+            return deliver()
+        frame = None
+        with s.cond:
+            h = s.held
+            if s.compact_capture is not None:
+                raise HoldRefused("Wait for compacting to finish.")
+            if h is not None:
+                if h["ref"] != ref:
+                    raise HoldRefused("Another message is already waiting to be sent.")
+                if when == "now" and h["when"] != "now" and not h["delivering"]:
+                    h["when"] = "now"
+                    frame = {"type": "steer", "state": "waiting", "ref": ref, "when": "now", "text": h["text"]}
+                else:
+                    return {"held": h["when"]}
+            elif not s.busy:
+                h = None
+            else:
+                h = s.held = {"ref": ref, "when": when, "text": str(text or "")[:300], "deliver": deliver,
+                              "cancelling": False, "delivering": False, "stop": False}
+                frame = {"type": "steer", "state": "waiting", "ref": ref, "when": when, "text": h["text"]}
+            if frame:
+                s.add(frame)         # under the lock (reentrant), so a turn ending now can't put "sent" ahead of it
+        if h is None:
+            return deliver()
+        self._steer_check(s)
+        return {"held": h["when"]}
+
+    @staticmethod
+    def _running(s):
+        """Top-level tool calls running now: in progress and not waiting for an approval. Call with s.cond held."""
+        waiting = {v.get("tool") for v in s.pending.values()}
+        return s.tools_running - waiting
+
+    def _steer_check(self, s):
+        """Stops the turn for a held message once it may be stopped: at once for "now", else when no tool runs.
+        The adapter's cancel() runs outside any lock, once per held message."""
+        with s.cond:
+            h = s.held
+            if not h or h["delivering"] or h["cancelling"] or not s.busy:
+                return
+            if h["when"] != "now" and self._running(s):
+                return
+            h["cancelling"] = True
+        try:
+            self.agents[s.agent].cancel(s.id)
+        except Exception as e:  # noqa: BLE001
+            self._drop_held(s, h, str(e) or "Couldn't stop the reply.")
+
+    def _drop_held(self, s, h, error=None):
+        with s.cond:
+            if s.held is h:
+                s.held = None
+        s.add(dict({"type": "steer", "state": "dropped", "ref": h["ref"]}, **({"error": error} if error else {})))
+
+    def _deliver_held(self, s, h, end):
+        """Sends the held message (a daemon thread, started by the turn_end that freed it)."""
+        error = None
+        try:
+            with s.cond:
+                stopped = h["stop"]
+            if stopped:
+                self._drop_held(s, h)
+                self._report_end(s, end)
+                return
+            h["deliver"]()
+        except Exception as e:  # noqa: BLE001
+            error = str(e) or "Couldn't send the message."
+        if error is not None:
+            self._drop_held(s, h, error)
+            self._report_end(s, end)
+            return
+        with s.cond:
+            if s.held is h:
+                s.held = None
+            stop = h["stop"]
+        s.add({"type": "steer", "state": "sent", "ref": h["ref"]})
+        if stop:                       # Stop was pressed while it was being sent
+            try:
+                self.agents[s.agent].cancel(s.id)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _report_end(self, s, f):
+        if f.get("reason") == "complete":
+            self._report(s, "done", {"text": s.last_reply()})
+        elif f.get("reason") == "error":
+            err = f.get("error")
+            self._report(s, "error", {"text": f"Stopped with an error: {err}" if err else "Stopped with an error."})
+        else:
+            self._report(s, None)
 
     def cancel_agent(self, sid, tool_id):
         """Stops one subagent (the tool call that started it), if its agent can."""
@@ -791,6 +917,11 @@ class Hub:
                                  args=(s, summary, f, cap["on_new"]),
                                  daemon=True, name=f"code-compact-{s.id[:8]}").start()
                 return
+        if t == "tool" and not f.get("parent") and not s.seeding:
+            tid, status = f.get("id"), f.get("status")
+            if tid and isinstance(status, str) and status and status != "pending":
+                with s.cond:
+                    (s.tools_running.add if status == "in_progress" else s.tools_running.discard)(tid)
         if t == "mode":                # the agent entered or left plan mode by itself
             prefs = clean_prefs({"mode": f.get("mode")}, s.prefs, self._cap(s.id), self._sandbox_ok(s.id))
             if prefs != s.prefs:
@@ -831,10 +962,12 @@ class Hub:
             if label:
                 frame["allow_session_label"] = label
             with s.cond:
-                s.pending[rid] = {"intent": intent, "install": intent.install, "command": intent.command}
+                s.pending[rid] = {"intent": intent, "install": intent.install, "command": intent.command,
+                                  "tool": (f.get("tool") or {}).get("id") if isinstance(f.get("tool"), dict) else None}
             s.busy = True     # requests only come in a turn (and a session picked up mid-turn didn't see it start)
             s.add(frame)
             self._report(s, "waiting", {"text": _ask_text(s.pending[rid])})
+            self._steer_check(s)      # a tool waiting for an answer isn't running any more
             return
         if t == "rewound":
             # the session was wound back: pages redraw from the history that follows
@@ -842,6 +975,7 @@ class Hub:
                 s.frames = []
                 s.pending.clear()
                 s.session_allows.clear()
+                s.tools_running.clear()
             s.add({"type": "reset"})
             return
         if t == "resolved":
@@ -855,20 +989,36 @@ class Hub:
             s.alive = False
             with s.cond:
                 s.session_allows.clear()
+                s.tools_running.clear()
+                h = s.held
+                if h and h["delivering"]:
+                    h = None
+                elif h:
+                    s.held = None
+            if h:
+                s.add({"type": "steer", "state": "dropped", "ref": h["ref"],
+                       "error": "The session ended before your message could be sent."})
             self._report(s, None)
         elif t == "turn_end":
             s.busy = False
+            with s.cond:
+                s.tools_running.clear()
+                h = s.held
+                if h and not h["delivering"]:
+                    h["delivering"] = True
+                else:
+                    h = None
             s.add(f)
-            if f.get("reason") == "complete":
-                self._report(s, "done", {"text": s.last_reply()})
-            elif f.get("reason") == "error":
-                err = f.get("error")
-                self._report(s, "error", {"text": f"Stopped with an error: {err}" if err else "Stopped with an error."})
+            if h:       # the message goes on a thread of its own, never the follower's; no "finished" report between
+                threading.Thread(target=self._deliver_held, args=(s, h, f), daemon=True,
+                                 name=f"code-steer-{s.id[:8]}").start()
             else:
-                self._report(s, None)
+                self._report_end(s, f)
             return
         elif t == "turn_start":
             s.busy = True
+            with s.cond:
+                s.tools_running.clear()
             s.suggestion = None
             self._report(s, "running")
         elif t == "tool" and f.get("name") == "start_session" and self.on_launch and not s.seeding:
@@ -877,3 +1027,5 @@ class Hub:
             except Exception:  # noqa: BLE001  (following a launch must never stop the session's frames)
                 pass
         s.add(f)
+        if t in ("tool", "resolved"):
+            self._steer_check(s)

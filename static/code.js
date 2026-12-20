@@ -81,6 +81,8 @@
     read: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg>',
     up: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 15l-6-6-6 6"/></svg>',
     down: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>',
+    sendNow: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>',
+    steer: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 10l6-6 6 6"/><path d="M4 20h7a4 4 0 004-4V4"/></svg>',
     more: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="12" r=".9"/><circle cx="12" cy="12" r=".9"/><circle cx="18" cy="12" r=".9"/></svg>',
     people: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.25"/><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5"/><path d="M15.5 5.2a3.2 3.2 0 0 1 0 5.6M17.5 14.4c1.7.7 2.7 2.3 3 4.6"/></svg>',
     plus: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
@@ -310,15 +312,33 @@
         const q = st.sid && queues.get(st.sid);
         if (q?.length) { e.preventDefault(); editQueued(q[q.length - 1]); return; }
       }
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(hover: hover)").matches) { e.preventDefault(); els.form.requestSubmit(); }
+      if (e.key === "Enter" && !e.isComposing) {
+        // as in Chat: Cmd/Ctrl+Enter interrupts and sends now, Alt+Enter queues, Shift+Alt+Enter steers (idle, they send as usual)
+        const mod = e.metaKey || e.ctrlKey;
+        if (mod && !e.shiftKey && !e.altKey) { e.preventDefault(); submitMode = st.busy ? "interrupt" : null; els.form.requestSubmit(); }
+        else if (e.altKey && !e.shiftKey && !mod) { e.preventDefault(); submitMode = "queue"; els.form.requestSubmit(); }
+        else if (e.altKey && e.shiftKey && !mod) { e.preventDefault(); submitMode = st.busy ? "steer" : null; els.form.requestSubmit(); }
+        else if (!e.shiftKey && !e.altKey && !mod && matchMedia("(hover: hover)").matches) { e.preventDefault(); els.form.requestSubmit(); }
+      }
     });
     els.form.addEventListener("submit", (e) => {
       e.preventDefault();
-      if (st.sending || st.loading) return;
-      // a reply is running: a draft queues for the next turn, an empty composer stops it
-      if (st.busy) { hasDraft() ? queueDraft() : stop(); }
-      else send();
+      const mode = submitMode; submitMode = null;
+      if (st.sending || st.loading || (st.holding && hasDraft())) return;
+      if (!st.busy) {
+        // Alt+Enter on a held queue adds to it, as in Chat
+        if (mode === "queue" && st.sid && queuePaused.has(st.sid) && queues.get(st.sid)?.length && hasDraft()) queueDraft();
+        else send();
+        return;
+      }
+      // a reply is running: an empty composer stops it; a draft goes by the mode of the key, else Settings > Replies
+      if (!hasDraft()) { if (!mode) stop(); return; }
+      const action = mode || midSessionMode();
+      if (action === "interrupt") holdDraft("now");
+      else if (action === "steer") holdDraft("steer");
+      else queueDraft();
     });
+    window.Api?.onSettings?.(() => paintSend());   // the mode shows on the send button
     window.Connectors?.attachSlash?.(els.input, els.form, {
       idPrefix: "code-slash",
       newDesc: "Start a new session",
@@ -381,13 +401,16 @@
                epoch: "", started: false, up: null, projects: [], project: null, list: [], sid: null, es: null, lastN: 0, loading: false,
                items: [], tools: new Map(), busy: false, alive: true, trimmed: false, compacting: false, openSteps: new Set(), openOut: new Set(), sending: false,
                todos: [], status: "", todosOpen: false, turns: 0,
+               steer: null, holding: false,   // steer: {ref, when, text} while the server holds a message for after this turn; holding: its POST is in flight
                groupBy: localStorage.getItem("code.groupBy") === "recent" ? "recent" : "repo",
                collapsed: new Set(JSON.parse(localStorage.getItem("code.collapsed") || "[]")) };
   let browseOk = false;   // whether the server can open the OS folder chooser (for "Add local folder…")
   // messages drafted while a reply is running, per session; sent in order once the session goes idle
   const queues = new Map();
+  let submitMode = null;   // the mode the key just pressed asked for (null: Settings decides); read once by the form's submit
   let flushBusy = false;    // a queued send is in flight; don't re-enter
   const queuePaused = new Set();
+  const heldItems = new Map();   // ref -> {sid, item, ids}: the queue item this tab sent as a steer / interrupt, kept until the server says what became of it
   let flushFailedAt = 0;    // last failed flush; back off briefly so a rejected prompt isn't retried in a loop
   let queuedSid = null;     // the session the queue strip was last drawn for
   let queuedSig = null;    // last painted queue signature; render() runs every frame, the strip must not rebuild needlessly
@@ -1339,7 +1362,7 @@
     close();
     settledSid = null; motionOn = false;
     jump?.reset();
-    st.sid = null; st.loading = false; st.sessAgent = null; st.sessEnv = null; st.protection = null; st.final = false; st.items = []; st.tools = new Map(); st.busy = false; st.suggestion = null; st.todos = []; st.status = ""; st.prefs = savedPrefs();
+    st.sid = null; st.loading = false; st.sessAgent = null; st.sessEnv = null; st.protection = null; st.final = false; st.items = []; st.tools = new Map(); st.busy = false; st.steer = null; st.suggestion = null; st.todos = []; st.status = ""; st.prefs = savedPrefs();
     paintAgent(); paintPrefs();
     loadDraft("new");
     els.msgs.replaceChildren(); els.empty.hidden = false; paintPending(); paintSend(); paintQueued(); paintSessions(); paintWhere();
@@ -1378,7 +1401,7 @@
     close();
     following = true; jump?.reset();
     settledSid = null; motionOn = false;
-    Object.assign(st, { sid, epoch: "", lastN: 0, loading: true, items: [], tools: new Map(), busy: false, alive: true, trimmed: false, final: false, compacting: false, editing: null, todos: [], status: "", suggestion: null });
+    Object.assign(st, { sid, epoch: "", lastN: 0, loading: true, items: [], tools: new Map(), busy: false, alive: true, trimmed: false, final: false, compacting: false, editing: null, todos: [], status: "", suggestion: null, steer: null });
     const item = st.list.find((x) => x.id === sid);
     if (item?.project) st.project = item.project;
     st.sessAgent = item?.agent || null;
@@ -1407,7 +1430,7 @@
       try {
         const s = JSON.parse(e.data);
         // a different copy of the session on the server: redraw from the frames that follow
-        if (s.reset || (st.epoch && s.epoch !== st.epoch)) { st.items = []; st.tools = new Map(); st.trimmed = false; st.lastN = 0; st.todos = []; st.status = ""; settledSid = null; motionOn = false; st.loading = true; }
+        if (s.reset || (st.epoch && s.epoch !== st.epoch)) { st.items = []; st.tools = new Map(); st.trimmed = false; st.lastN = 0; st.todos = []; st.status = ""; st.steer = null; settledSid = null; motionOn = false; st.loading = true; }
         st.epoch = s.epoch; st.busy = s.busy || st.sending; st.alive = s.alive;
         if (s.agent && s.agent !== st.sessAgent) { st.sessAgent = s.agent; }
         if (s.environment) { st.sessEnv = envOf(s) || st.sessEnv; }
@@ -1499,7 +1522,7 @@
         if (t && t.perm.state !== "auto") t.perm.state = f.allowed ? "allowed" : "rejected";
         return;
       }
-      case "reset": st.items = []; st.tools = new Map(); st.trimmed = false; st.alive = true; st.final = false; st.suggestion = null; st.todos = []; st.status = ""; return;
+      case "reset": st.items = []; st.tools = new Map(); st.trimmed = false; st.alive = true; st.final = false; st.steer = null; st.suggestion = null; st.todos = []; st.status = ""; return;
       case "notice": closeUser(); st.items.push({ type: "note", text: f.text || "" }); return;
       case "compacted":
         if (f.sid && st.compacting) {
@@ -1514,7 +1537,8 @@
       case "suggestion": st.suggestion = f.text || null; paintSuggest(); return;
       case "busy": case "turn_start": st.busy = true; st.suggestion = null; paintSuggest(); return;
       case "turn_end":
-        if ((f.reason === "cancelled" || f.reason === "error" || f.stop_reason === "cancelled") && queues.get(st.sid)?.length) queuePaused.add(st.sid);
+        // a turn we cancelled ourselves to send a held message (st.steer) is not a Stop: the queue follows that message
+        if ((f.reason === "cancelled" || f.reason === "error" || f.stop_reason === "cancelled") && !st.steer && queues.get(st.sid)?.length && holdOnStop()) queuePaused.add(st.sid);
         st.busy = false;
         if (!st.loading) { const live = document.getElementById("codeThreadLive"); if (live) { live.textContent = ""; setTimeout(() => { live.textContent = "Reply finished"; }, 50); } }   // announce once; the thread itself is not a live region
         st.turns++;
@@ -1529,6 +1553,7 @@
         if (f.reason === "error") st.items.push({ type: "error", text: f.error ? `Stopped with an error: ${f.error}` : "Stopped with an error." });
         if (f.branch) st.items.push({ type: "turnend", pid: f.pid || "", branch: f.branch });   // where Fork can copy the session from
         return;
+      case "steer": steerFrame(f); return;
       case "history_trimmed": st.trimmed = true; return;
       case "session_end":
         st.alive = false; st.busy = false;
@@ -1536,6 +1561,44 @@
         if (f.error) st.items.push({ type: "error", text: f.error });
         return;
     }
+  }
+  // Settings > Replies: "When sending while replying" and "Hold queue when stopped" (as Chat reads them)
+  function midSessionMode() {
+    const v = window.Api?.settings?.defaults?.midSession;
+    return v === "steer" || v === "interrupt" ? v : "queue";
+  }
+  function holdOnStop() { return window.Api?.settings?.defaults?.pauseQueueOnStop !== false; }
+  // The server holds a message sent mid-reply (steer / interrupt) and sends it after the turn; these frames are replayed on reload.
+  function steerFrame(f) {
+    const ref = String(f.ref || "");
+    if (f.state === "waiting") {
+      st.steer = { ref, when: f.when === "now" ? "now" : "steer", text: String(f.text || "") };
+    } else if (f.state === "sent") {
+      if (st.steer && (!ref || st.steer.ref === ref)) st.steer = null;
+      forgetHeld(ref);
+    } else if (f.state === "dropped") {
+      if (st.steer && (!ref || st.steer.ref === ref)) st.steer = null;
+      const sid = st.sid, e = heldItems.get(ref);
+      // also from a replay: dropped while another session was open. Taken once, so it is never added again
+      if (e) { heldItems.delete(ref); requeueFront(e.sid, e.item); }
+      if (st.loading && !e) return;
+      if (f.error) {
+        toast(String(f.error), { error: true });
+        if (queues.get(sid)?.length) queuePaused.add(sid);
+      } else if (queues.get(sid)?.length && holdOnStop()) queuePaused.add(sid);   // it was Stop
+    }
+  }
+  function forgetHeld(ref) {
+    const e = heldItems.get(ref);
+    if (!e) return;
+    heldItems.delete(ref);
+    for (const a of e.item.files || []) if (a.preview) URL.revokeObjectURL(a.preview);
+  }
+  function requeueFront(sid, item) {
+    const q = queues.get(sid) || [];
+    if (!q.some((x) => x.id === item.id)) q.unshift(item);
+    queues.set(sid, q);
+    saveQueues();
   }
   function byRid(rid) { for (const t of st.tools.values()) if (t.perm?.rid === rid) return t; return null; }
   function refreshSoon() { clearTimeout(refreshSoon.t); refreshSoon.t = setTimeout(refreshList, 300); }
@@ -2478,13 +2541,14 @@
       els.send.setAttribute("aria-label", "Stop");
       window.Tooltip?.set(els.send, "Stop");
     } else if (split) {
-      els.send.setAttribute("aria-label", "Queue message");
-      window.Tooltip?.set(els.send, "Queue");
+      const mode = midSessionMode();   // Settings > Replies > When sending while replying
+      els.send.setAttribute("aria-label", mode === "interrupt" ? "Interrupt and send" : mode === "steer" ? "Steer reply" : "Queue message");
+      window.Tooltip?.set(els.send, mode === "interrupt" ? "Interrupt" : mode === "steer" ? "Steer" : "Queue");
     } else {
       els.send.setAttribute("aria-label", "Send");
       window.Tooltip?.set(els.send, "Send");
     }
-    els.send.disabled = st.loading || st.sending || (busy ? draft && waiting : !draft || waiting || !st.project || (st.sid && st.final));
+    els.send.disabled = st.loading || st.sending || (busy ? draft && (waiting || st.holding) : !draft || waiting || !st.project || (st.sid && st.final));
     els.input.placeholder = st.sid && st.final ? "This session has ended" : "Ask Shiel, type / for skills or @ for files";
   }
   // until the model names the session: the first line, cut short at a word
@@ -2561,19 +2625,70 @@
     saveDraft();
     paintFiles(); autosize(); paintSend(); paintQueued();
   }
+  // A draft sent while a reply runs as a steer ("steer": after the running tool) or an interrupt ("now"): the server holds it
+  // and sends it itself after the turn ends. The composer is emptied only once the draft is an item.
+  function holdDraft(when) {
+    if (st.files.some((a) => a.state === "uploading")) { toast("Wait for the attachments to finish uploading."); return; }
+    const text = els.input.value.trim();
+    const files = st.files.filter((a) => a.state !== "error");
+    if (!text && !files.length) return;
+    if (!st.sid) { send(); return; }
+    if (st.steer) { queueDraft(); return; }   // one message is held already: this one follows it, as in Chat
+    const item = { id: Math.random().toString(36).slice(2), text, files };
+    st.files = [];
+    els.input.value = "";
+    saveDraft();
+    paintFiles(); autosize();
+    sendHeld(item, when);
+  }
+  async function sendHeld(item, when) {
+    const sid = st.sid, project = st.project, ref = String(item.id).slice(0, 64), files = item.files || [];
+    const entry = { sid, item, ids: [] };
+    heldItems.set(ref, entry);
+    st.steer = { ref, when, text: item.text || "" };   // shown at once; the server's frames confirm it
+    st.holding = true; paintSend(); paintQueued();
+    try {
+      entry.ids = files.length ? await uploadFiles(sid, files, project) : [];
+      const r = await api("POST", sessUrl(sid, "prompt"), { text: item.text || "", attachments: entry.ids, project, when, ref });
+      if (!r?.held) {   // the reply had ended: this went out as a normal prompt
+        forgetHeld(ref);
+        if (sid === st.sid) { if (st.steer?.ref === ref) st.steer = null; st.busy = true; st.alive = true; emitCode("state"); if (!st.es) connect(); }
+      }
+    } catch (e) {
+      const had = heldItems.delete(ref);   // a "dropped" frame may have put it back already
+      if (st.steer?.ref === ref && sid === st.sid) st.steer = null;
+      if (had) requeueFront(sid, item);
+      if (e.status !== 409 && queues.get(sid)?.length) queuePaused.add(sid);
+      toast(e.message, { error: true });
+    } finally { st.holding = false; paintSend(); paintQueued(); render(); }
+  }
+  // the waiting steer's Send now: the same ref again as an interrupt
+  async function promoteSteer() {
+    const s = st.steer;
+    if (!s || s.when === "now" || st.holding) return;
+    const sid = st.sid, e = heldItems.get(s.ref);
+    st.holding = true; paintSend(); paintQueued();
+    try {
+      await api("POST", sessUrl(sid, "prompt"), { text: e ? e.item.text || "" : s.text, attachments: e?.ids || [], project: st.project, when: "now", ref: s.ref });
+      if (sid === st.sid && st.steer?.ref === s.ref) st.steer = { ...st.steer, when: "now" };
+    } catch (err) { toast(err.message, { error: true }); }
+    finally { st.holding = false; paintSend(); paintQueued(); render(); }
+  }
   function paintQueued() {
     const q = st.sid ? queues.get(st.sid) || [] : [];
     // queued items are immutable once added, so their ids are a sufficient change signature
-    const paused = queuePaused.has(st.sid);
-    const sig = st.sid + "|" + paused + "|" + st.busy + "|" + flushBusy + "|" + q.map((x) => x.id).join(",");
+    const steer = st.steer, paused = queuePaused.has(st.sid) && !steer;
+    const sig = st.sid + "|" + paused + "|" + st.busy + "|" + flushBusy + "|" + st.holding + "|" + !!st.final + "|"
+      + (steer ? steer.ref + ":" + steer.when + ":" + steer.text : "") + "|" + q.map((x) => x.id).join(",");
     els.queued.classList.toggle("is-paused", paused);
+    els.queued.classList.toggle("is-steering", !!steer);
     if (sig === queuedSig) return;
     queuedSig = sig;
     // Like Chat's queue: the strip and its rows animate only for changes made in the open session; a row is
     // reused by id, so a repaint never replays; the rows left over close up as a removed one fades out.
     const A = window.Anim, same = queuedSid === st.sid && motionNow();
     queuedSid = st.sid;
-    if (!q.length) {
+    if (!q.length && !steer) {
       const clear = () => { els.queued.hidden = true; els.queued.replaceChildren(); };
       if (same && !els.queued.hidden) A.leave(els.queued, "item", { then: clear });
       else { A.cancel(els.queued); clear(); }
@@ -2585,22 +2700,36 @@
     const head = h("div", { class: "cq-head" },
       h("div", { class: "cq-status" },
         h("span", { class: "cq-dot", "aria-hidden": "true" }),
-        h("span", { text: paused ? `Paused · ${q.length} ${q.length === 1 ? "message" : "messages"}` : q.length === 1 ? "Up next" : `Queued · ${q.length}` })),
+        h("span", { text: steer ? (steer.when === "now" ? "Interrupting…" : "Steering after current step…") : paused ? `Paused · ${q.length} ${q.length === 1 ? "message" : "messages"}` : q.length === 1 ? "Up next" : `Queued · ${q.length}` })),
       paused && !st.busy && h("button", { type: "button", class: "btn-quiet small cq-head-btn", text: "Resume", onclick: () => { queuePaused.delete(st.sid); flushFailedAt = 0; paintQueued(); flushQueued(); } }));
     const list = els.queued.querySelector(":scope > .cq-list") || h("div", { class: "cq-list", role: "list" });
     if (!same) list.replaceChildren();
     const prevRows = new Map();
     for (const r of list.children) if (r.dataset.k && !r.inert) prevRows.set(r.dataset.k, r);
     const rows = [];
+    if (steer) {
+      // the message the server holds for after this turn: above the queue, also when the queue is empty
+      const e = heldItems.get(steer.ref);
+      const clean = String(steer.text || e?.item.text || "").replace(/\s+/g, " ").trim();
+      const row = prevRows.get("steer") || h("div", { class: "cq-item", role: "listitem" });
+      row.dataset.k = "steer";
+      row.replaceChildren(
+        h("span", { class: "cq-num", text: "→" }),
+        h("div", { class: "cq-text" }, h("div", { class: "cq-preview", text: clean || filesSummary(e?.item.files) || "Message" })),
+        h("div", { class: "cq-tools" }, steer.when === "steer" && h("button", { type: "button", class: "cq-btn cq-held-now", "aria-label": "Interrupt and send now", "data-tooltip": "Send now", html: ICON.sendNow, disabled: st.holding, onclick: () => promoteSteer() })));
+      rows.push(["steer", row]);
+    }
     q.forEach((item, idx) => {
       const old = prevRows.get(item.id);
-      if (old) { old.firstElementChild.textContent = String(idx + 1); syncMove(old, idx, q.length); rows.push([item.id, old]); return; }
+      if (old) { old.firstElementChild.textContent = String(idx + 1); syncMove(old, idx, q.length); syncActs(old); rows.push([item.id, old]); return; }
       const clean = String(item.text || "").replace(/\s+/g, " ").trim();
       const tx = h("div", { class: "cq-text" },
         h("div", { class: "cq-preview", text: clean || filesSummary(item.files) || "Message" }));
       // files can't be stored: say so, so a reload doesn't look like it kept them
       if (item.files?.length) tx.append(h("div", { class: "cq-meta", text: (clean ? filesSummary(item.files) + " · " : "") + "Not kept if the page reloads" }));
       const tools = h("div", { class: "cq-tools" },
+        h("button", { type: "button", class: "cq-btn cq-steer", "aria-label": "Steer active reply with this message", "data-tooltip": "Steer", html: ICON.steer, onclick: () => steerQueued(item) }),
+        h("button", { type: "button", class: "cq-btn cq-now", "aria-label": "Send now", "data-tooltip": "Send now", html: ICON.sendNow, onclick: () => sendQueuedNow(item) }),
         h("button", { type: "button", class: "cq-btn", "aria-label": "Edit queued message", "data-tooltip": "Edit", html: ICON.edit, onclick: () => editQueued(item) }),
         h("button", { type: "button", class: "cq-btn cq-up", "aria-label": "Move message up", "data-tooltip": "Move up", html: ICON.up, onclick: () => moveQueued(item, -1) }),
         h("button", { type: "button", class: "cq-btn cq-down", "aria-label": "Move message down", "data-tooltip": "Move down", html: ICON.down, onclick: () => moveQueued(item, 1) }),
@@ -2608,7 +2737,7 @@
         h("button", { type: "button", class: "cq-btn cq-more", "aria-label": "Queued message actions", "aria-haspopup": "menu", "data-tooltip": "Actions", html: ICON.more, onclick: (e) => openQueuedMenu(e, item) }));
       const row = h("div", { class: "cq-item", role: "listitem" }, h("span", { class: "cq-num", text: String(idx + 1) }), tx, tools);
       row.dataset.k = item.id;
-      syncMove(row, idx, q.length);
+      syncMove(row, idx, q.length); syncActs(row);
       rows.push([item.id, row]);
     });
     const keep = new Set(rows.map(([k]) => k));
@@ -2640,6 +2769,8 @@
     const r = e.currentTarget.getBoundingClientRect();
     const q = (st.sid && queues.get(st.sid)) || [], i = q.indexOf(item);
     window.ContextMenu?.show?.({ x: r.right, y: r.bottom + 4 }, [
+      ...(st.busy ? [{ label: "Steer reply", icon: ICON.steer, disabled: !!st.steer || st.holding, run: () => steerQueued(item) }] : []),
+      { label: st.busy ? "Interrupt & send now" : "Send now", icon: ICON.sendNow, disabled: !!st.steer || st.holding || !!st.final, run: () => sendQueuedNow(item) },
       { label: "Edit", icon: ICON.edit, run: () => editQueued(item) },
       ...(q.length > 1 ? [
         { label: "Move up", icon: ICON.up, disabled: i === 0, run: () => moveQueued(item, -1) },
@@ -2653,6 +2784,50 @@
   function syncMove(row, idx, total) {
     const up = row.querySelector(".cq-up"), dn = row.querySelector(".cq-down");
     if (up) { up.hidden = dn.hidden = total < 2; up.disabled = idx === 0; dn.disabled = idx === total - 1; }
+  }
+  // a row's Steer (only while a reply runs) and Send now; both wait while a message is already held
+  function syncActs(row) {
+    const sb = row.querySelector(".cq-steer"), nb = row.querySelector(".cq-now");
+    const off = !!st.steer || st.holding;
+    if (sb) { sb.hidden = !st.busy; sb.disabled = off; }
+    if (nb) { nb.setAttribute("aria-label", st.busy ? "Interrupt and send now" : "Send now"); nb.disabled = off || !!st.final; }
+  }
+  // Steer: the reply carries on until the running tool is done, then this goes out and the rest of the queue follows it
+  function steerQueued(item) {
+    const q = st.sid && queues.get(st.sid);
+    if (!q || !st.busy || st.steer || st.holding) return;
+    const i = q.indexOf(item);
+    if (i < 0) return;
+    q.splice(i, 1);
+    if (!q.length) queues.delete(st.sid);
+    queuePaused.delete(st.sid);
+    saveQueues();
+    sendHeld(item, "steer");
+  }
+  // Send now: while a reply runs it is interrupted; idle (or held), this message goes out first whatever its place, and the queue resumes
+  async function sendQueuedNow(item) {
+    const sid = st.sid, q = sid && queues.get(sid);
+    if (!q || flushBusy || st.sending || st.loading || st.holding || st.steer || st.final) return;
+    const i = q.indexOf(item);
+    if (i < 0) return;
+    q.splice(i, 1);
+    if (!q.length) queues.delete(sid);
+    queuePaused.delete(sid);
+    saveQueues();
+    if (st.busy) { sendHeld(item, "now"); return; }
+    flushBusy = true; paintQueued();
+    let ok = false;
+    try { ok = await send({ text: item.text, files: item.files || [], sid }); }
+    finally { flushBusy = false; }
+    if (!ok) {   // put it back where it was; the reason is in the toast
+      const cur = queues.get(sid) || [];
+      if (!cur.some((x) => x.id === item.id)) cur.splice(Math.min(i, cur.length), 0, item);
+      queues.set(sid, cur);
+      queuePaused.add(sid);
+    }
+    saveQueues();
+    paintFiles(); paintSend(); paintQueued();
+    if (sid !== st.sid) schedule();
   }
   function moveQueued(item, delta) {
     const q = st.sid && queues.get(st.sid);
@@ -2696,7 +2871,7 @@
   }
   // the session went idle: send the next queued message (its files travel with it; the composer is untouched)
   async function flushQueued() {
-    if (flushBusy || !st.sid || st.busy || st.sending || st.loading || !st.alive || st.final) return;
+    if (flushBusy || !st.sid || st.busy || st.sending || st.loading || st.holding || st.steer || !st.alive || st.final) return;
     if (queuePaused.has(st.sid) || Date.now() - flushFailedAt < 3000) return;
     const q = queues.get(st.sid);
     if (!q?.length) return;
