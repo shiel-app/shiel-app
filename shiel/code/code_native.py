@@ -2417,7 +2417,7 @@ class NativeAdapter:
         for m in messages:                       # images live in the parent's temp folder: copy them over
             for part in m.get("content") if isinstance(m.get("content"), list) else []:
                 src = part.get("path") if isinstance(part, dict) and part.get("type") == "shiel_image" else None
-                if isinstance(src, str) and code_sandbox._inside(os.path.realpath(src), os.path.realpath(old_tmp)):
+                if isinstance(src, str) and code_sandbox._inside_exact(os.path.realpath(src), os.path.realpath(old_tmp)):
                     dest = os.path.join(new_tmp, os.path.basename(src))
                     try:
                         shutil.copyfile(src, dest)
@@ -2539,7 +2539,7 @@ class NativeAdapter:
     def _denied_real(rules, real):
         """"protected path" when the real (symlink-free) path is under a denied folder and not under an open one."""
         keep, deny = rules
-        if any(code_sandbox._inside(real, k) for k in keep):
+        if any(code_sandbox._inside_exact(real, k) for k in keep):
             return None
         for d in deny:
             if code_sandbox._inside(real, d):
@@ -3134,7 +3134,7 @@ class NativeAdapter:
                 if link:
                     try:
                         target = os.path.realpath(real)
-                        ok = (code_sandbox._inside(target, real_top) and os.path.isfile(target)
+                        ok = (code_sandbox._inside_exact(target, real_top) and os.path.isfile(target)
                               and not (rules and self._denied_real(rules, target)))
                     except OSError:
                         ok = False
@@ -3240,7 +3240,7 @@ class NativeAdapter:
                         continue
                     if link:
                         target = os.path.realpath(real)
-                        if not code_sandbox._inside(target, real_top) or (rules and self._denied_real(rules, target)):
+                        if not code_sandbox._inside_exact(target, real_top) or (rules and self._denied_real(rules, target)):
                             stats["links"] += 1
                             continue
                         real = target

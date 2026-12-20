@@ -47,7 +47,8 @@ class Intent:
 
     kind     one of KINDS ("other" when unknown)
     paths    every path the call names; for file kinds, all of them (any entry that isn't an
-             absolute path makes the request ask); for fetch/search/think, its path arguments
+             absolute path makes the request ask); for fetch/search/think, its path arguments and
+             glob patterns (each must stay in the working folder)
     command  the shell command (execute only)        url      the address (fetch)
     install  the package or plugin the command installs (install_target), or None
     trust    the command adds an MCP server whose tools would run without asking (grants_trust)
@@ -537,8 +538,7 @@ def decide(intent, project, mode):
             paths = _file_paths(intent)
             return bool(paths) and all(_in_scope(p, project) for p in paths)
         if intent.kind in ("search", "think"):
-            return not any(isinstance(p, str) and p.startswith("/") and not _in_scope(p, project)
-                           for p in intent.paths or [])
+            return all(_search_in_scope(p, project) for p in intent.paths or [])
         return False
     if intent.subagent:
         # starting a subagent is safe when it is one of Shiel's roles: its own requests come back here
@@ -547,10 +547,9 @@ def decide(intent, project, mode):
         return auto_allow(intent, project)     # manual approves only the agent's own edits: a search asks, like a read
     kind = intent.kind
     if kind == "search":
-        # approved by itself only when every absolute path it names is inside the project (the project folder
-        # itself counts), in full mode too: like read_file, a search outside the project asks.
-        return not any(isinstance(p, str) and p.startswith("/") and not _in_search_scope(p, project)
-                       for p in intent.paths or [])
+        # approved by itself only when every place it names is inside the project (the project folder itself
+        # counts), in full mode too: like read_file, a search outside the project asks.
+        return all(_search_in_scope(p, project) for p in intent.paths or [])
     if kind in FILE_KINDS:
         paths = _file_paths(intent)
         if not paths:
@@ -563,8 +562,7 @@ def decide(intent, project, mode):
     if kind == "execute":
         return mode == "full" or safe_command(intent.command, project)
     if kind in ("fetch", "think"):
-        return mode == "full" or not any(isinstance(p, str) and p.startswith("/") and not _in_scope(p, project)
-                                         for p in intent.paths or [])
+        return mode == "full" or all(_search_in_scope(p, project) for p in intent.paths or [])
     return mode == "full"
 
 
@@ -691,6 +689,41 @@ def session_allows(intent, project, mode, allowed):
     return p is not None and p in allowed
 
 
+def _search_in_scope(p, project):
+    """True when a search/think/fetch path (a plain path or a glob pattern) stays in the working folder.
+    Unlike _in_scope the folder itself counts (Grep with no path or "." is the normal search), and
+    relative paths resolve against it. Non-string entries name nothing and are ignored."""
+    if not isinstance(p, str):
+        return True
+    if "\0" in p or "\n" in p or "$" in p:
+        return False
+    variants = _brace_variants(p) if "{" in p else [p]
+    if variants is None or any(re.search(r"\{[^{}]*,", v) for v in variants):
+        return False                            # too many, or groups left unexpanded: they could name anywhere
+    root = os.path.realpath(project)
+    for v in variants:
+        # "~" and "~user": the agents run with HOME set to their own agent home (code_claude.py and
+        # code_acp.py set HOME), so Shiel cannot know which folder "~" means to the agent, and neither
+        # is ever inside the project. Always ask.
+        if v.startswith("~"):
+            return False
+        m = re.search(r"[*?\[]", v)
+        if m:
+            if ".." in v[m.start():].split("/"):
+                return False
+            v = v[:m.start()]
+            v = v[:v.rfind("/") + 1]            # the directory part of the literal prefix
+        if v == "":
+            continue                            # the working folder itself
+        real = os.path.realpath(v if os.path.isabs(v) else os.path.join(project, v))
+        try:
+            if os.path.commonpath([root, real]) != root:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
 def _in_scope(path, project):
     """Inside the project folder, guarded folders included (full access works on .git too)."""
     if not isinstance(path, str) or not os.path.isabs(path):
@@ -703,15 +736,6 @@ def _in_scope(path, project):
         return os.path.commonpath([root, real]) == root and real != root
     except ValueError:
         return False
-
-
-def _in_search_scope(path, project):
-    """_in_scope, but the project folder itself counts too: searching or listing the project root is inside it."""
-    if _in_scope(path, project):
-        return True
-    if not isinstance(path, str) or not os.path.isabs(path) or any(p in (".", "..") for p in path.split("/")):
-        return False
-    return _resolve(path) == os.path.realpath(project)
 
 
 # ---------------------------------------------------------------- GitHub repos
