@@ -82,6 +82,16 @@ def allowed(email, cfg):
     return isinstance(users, list) and email in {_norm(u) for u in users if isinstance(u, str)}
 
 
+def may_hold(email, cfg):
+    """Whether an account's key may be kept: it is allowed() a key of its own, or it is an admin who sees the
+    shared key (api_key_viewers) and whose Code mode agents still use a key of their own (codemode._agent_model_key).
+    Startup and the admin policy prune keys only of accounts this says no to."""
+    if allowed(email, cfg):
+        return True
+    viewers = cfg.get("api_key_viewers")
+    return isinstance(viewers, list) and _norm(email) in {_norm(v) for v in viewers if isinstance(v, str)}
+
+
 class KeyFile:
     def __init__(self, path=PATH):
         self.path = path

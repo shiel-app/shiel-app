@@ -514,22 +514,55 @@ def omlx_app_settings() -> tuple[int, str]:
     return port, key.strip() if isinstance(key, str) else ""
 
 
+OMLX_PORT_WAIT = 5.0        # seconds a wanted oMLX port may stay busy before the launch falls back to another one
+OMLX_PORT_POLL = 0.25
+
+
 def _port_is_free(host: str, port: int) -> bool:
-    """Whether nothing listens on `port`, on any address: a wildcard bind (no SO_REUSEADDR, which on macOS would
-    let a loopback bind coexist with a 0.0.0.0 listener) and a connect to `host` must both fail to find one."""
+    """Whether nothing LISTENS where a server bound to `host:port` would be reached. Sockets that only linger
+    (TIME_WAIT after the previous server closed its connections, about 30 s on macOS) count as free.
+
+    Two checks, both of which must pass: (1) a bind of (host, port) with SO_REUSEADDR, exactly as uvicorn binds
+    (that is what oMLX serves with), so TIME_WAIT does not fail it but a live listener on that address does;
+    (2) a connect to the loopback addresses (127.0.0.1, ::1 when IPv6 exists, and `host`), because on macOS a
+    SO_REUSEADDR loopback bind coexists with a 0.0.0.0 or :: listener and only a connect reveals it. A connect to a
+    port nobody listens on is refused with an RST and leaves no state behind."""
+    port = int(port)
     v6 = ":" in host
-    family = socket.AF_INET6 if v6 else socket.AF_INET
     try:
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
-            sock.bind(("::" if v6 else "0.0.0.0", int(port)))
+        with socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
     except OSError:
         return False
-    try:
-        with socket.socket(family, socket.SOCK_STREAM) as sock:
-            sock.settimeout(0.3)
-            return sock.connect_ex((host, int(port))) != 0
-    except OSError:
-        return True
+    targets = [("127.0.0.1", socket.AF_INET)]
+    if socket.has_ipv6:
+        targets.append(("::1", socket.AF_INET6))
+    if host not in ("127.0.0.1", "::1"):
+        targets.append((host, socket.AF_INET6 if v6 else socket.AF_INET))
+    for addr, family in targets:
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.3)
+                if sock.connect_ex((addr, port)) == 0:
+                    return False
+        except OSError:
+            continue
+    return True
+
+
+def _wait_port_free(host: str, port: int, wait: float | None = None, poll: float | None = None) -> bool:
+    """`_port_is_free`, retried for up to `wait` seconds (default OMLX_PORT_WAIT) every `poll` seconds, so an
+    engine that is still exiting during a reload does not push its successor off the port."""
+    wait = OMLX_PORT_WAIT if wait is None else wait
+    poll = OMLX_PORT_POLL if poll is None else poll
+    deadline = time.monotonic() + wait
+    while True:
+        if _port_is_free(host, port):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(poll)
 
 
 def _read_json_object(path: str) -> dict[str, Any]:
@@ -1344,7 +1377,7 @@ class StandaloneProcessWorker(EngineWorker):
                     else:
                         log.info("oMLX app link: the oMLX app's settings.json has no API key; using Shiel's key")
         if want_port is not None and want_port != int(port):
-            if _port_is_free(self.host, want_port):
+            if _wait_port_free(self.host, want_port):
                 port = want_port
             else:
                 log.warning("oMLX port %d is busy; %r starts on port %d instead", want_port, model_id, int(port))

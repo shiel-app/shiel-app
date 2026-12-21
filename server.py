@@ -4807,9 +4807,9 @@ def main():
         except Exception as e:  # noqa: BLE001
             sys.stderr.write(f"chat-index: backfill stopped: {type(e).__name__}: {e}\n")
     threading.Thread(target=_backfill_index, daemon=True, name="chat-index").start()
-    try:   # accounts taken out of api_users lose their keys at the next start
-        for gone in API_KEYS.prune(has_own_api_key):
-            print(f"api key revoked: {gone} is no longer in api_users", flush=True)
+    try:   # accounts that lost API access lose their keys at the next start (admins with the shared key keep theirs)
+        for gone in API_KEYS.prune(lambda e: api_keys.may_hold(e, CFG)):
+            print(f"api key revoked: {gone} no longer has API access", flush=True)
     except (OSError, RuntimeError) as e:
         print(f"api keys: {e}", flush=True)
     # the admin System tab's history (CPU, GPU, memory, network, disk): a reading every 30 s, every 5 s while watched

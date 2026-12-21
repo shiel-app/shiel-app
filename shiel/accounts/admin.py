@@ -579,8 +579,7 @@ def _handle_user_mgmt(h, method, sub, email, ctx, now):
             _persist_cfg(ctx, updates)
         revoked_keys = 0
         if prune_keys and ctx.get("api_keys"):
-            viewers = set(_email_list(cfg.get("api_key_viewers")))
-            gone = ctx["api_keys"].prune(lambda e: e not in viewers and api_keys.allowed(e, cfg))
+            gone = ctx["api_keys"].prune(lambda e: api_keys.may_hold(e, cfg))
             revoked_keys = len(gone)
         if changes:
             ctx["tele"].activity(auth.normalize_email(email) or email, "admin.policy_update", changes)

@@ -654,12 +654,9 @@ def _may_have_api_key(owner):
     """Whether this account may hold a normal external API key: can_api / api_users, or an admin
     (api_key_viewers) who sees the shared key anyway."""
     try:
-        if api_keys.allowed(owner, _cfg):
-            return True
+        return api_keys.may_hold(owner, _cfg)
     except Exception:
         return False
-    viewers = _cfg.get("api_key_viewers")
-    return isinstance(viewers, list) and owner.strip().lower() in {str(v).strip().lower() for v in viewers}
 
 
 def _agent_model_key(owner):
