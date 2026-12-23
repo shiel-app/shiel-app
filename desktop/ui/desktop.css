@@ -22,15 +22,15 @@ html.desk-round body {
 
 /* macOS frameless Overlay titlebar: drag on the ground topbar, leave traffic-light clearance on left.
    WKWebView/WebKitGTK ignore -webkit-app-region, so desktop.js sets data-tauri-drag-region="deep"
-   on .topbar for Tauri's native window drag handler; -webkit-app-region stays for Chromium webviews. */
+   on .topbar for Tauri's native window drag handler; -webkit-app-region stays for Chromium webviews.
+   In native full screen (html.desk-fullscreen) the lights are hidden and none of the clearance applies. */
 body.shiel-desktop.platform-macos {
   /* Clearance for the native traffic lights, measured from the shell's content edge (which is --gap in
-     from the window edge). The lights span 18px..70px (trafficLightPosition.x = 18 in tauri.conf.json), so
-     the first control lands ~16px clear of them. The strip (the shell has no top padding on the desktop) is
-     --bar-h = 48px tall, so its centre is 24px below the window top. tao puts the buttons' vertical
-     centre at about trafficLightPosition.y + 2.5px on current macOS (measured: y = 23 left them 2.5px
-     above the strip's centre), hence y = 25.5 in tauri.conf.json. Re-measure if --bar-h changes. */
-  --traffic-clear: 5rem;
+     from the window edge). The lights are native, so they keep their size in points while View > Zoom scales
+     every CSS px: the shell pushes the zoom factor (--desk-zoom) and where the lights end in window points
+     (--desk-lights-end) to <html>, and the first control lands 16pt right of them at any zoom. It also moves
+     the lights so their centre stays on the strip's (--bar-h) centre: see src-tauri/src/traffic_lights.rs. */
+  --traffic-clear: calc((var(--desk-lights-end, 78px) + 16px) / var(--desk-zoom, 1) - var(--gap));
 }
 body.shiel-desktop .topbar {
   -webkit-app-region: drag;
@@ -39,23 +39,23 @@ body.shiel-desktop .topbar {
 body.shiel-desktop .topbar :is(button, a, input, select, .modes, .desk-pill, .desk-pop) {
   -webkit-app-region: no-drag;
 }
-body.shiel-desktop.platform-macos .topbar .brand {
+html:not(.desk-fullscreen) body.shiel-desktop.platform-macos .topbar .brand {
   padding-left: var(--traffic-clear);
 }
 /* Sidebar hidden (sidepanel.js sets html[data-sidebar="hidden"]): the brand column collapses to just the
    traffic-light clearance, so the Show sidebar button stays first at the top-left, clear of the lights. */
-html[data-sidebar="hidden"] body.shiel-desktop.platform-macos .topbar .brand {
+html[data-sidebar="hidden"]:not(.desk-fullscreen) body.shiel-desktop.platform-macos .topbar .brand {
   width: var(--traffic-clear);
   padding-left: var(--traffic-clear);
 }
 /* ...so the sidebar button sits that much right of the work area's left edge (sidebar shown: the brand
    column is the drawer's width, as on the web); the Image section switch under the strip follows it */
-html[data-sidebar="hidden"] body.shiel-desktop.platform-macos .shell {
+html[data-sidebar="hidden"]:not(.desk-fullscreen) body.shiel-desktop.platform-macos .shell {
   --sbtn-inset: var(--traffic-clear);
 }
 /* A narrow window has no brand column: the menu button would sit under the traffic lights */
 @media (max-width: 860px) {
-  body.shiel-desktop.platform-macos .topbar {
+  html:not(.desk-fullscreen) body.shiel-desktop.platform-macos .topbar {
     padding-left: var(--traffic-clear);
   }
 }
@@ -67,6 +67,27 @@ body.shiel-desktop .sidepanel,
 body.shiel-desktop .panel-info,
 body.shiel-desktop .sp-scrim {
   -webkit-app-region: no-drag;
+}
+
+/* With the sidebar hidden, "New" is a filled pill right after the status pill: keep the two apart. The margin
+   sits on New, so it takes no room while New is hidden. */
+.desk-pill + #newChatTop {
+  margin-left: var(--s2);
+}
+.privacy-top + .desk-pill {
+  margin-left: var(--s1);
+}
+/* A narrow window: the web's three-column strip has no cell for the status pill (it fell into a fourth column,
+   touching New, and ran off the edge at high zoom), so the desktop strip is a row with the modes in the middle. */
+@media (max-width: 860px) {
+  body.shiel-desktop .topbar { display: flex; }
+  body.shiel-desktop .topbar > .modes { margin: 0 auto; }
+  body.shiel-desktop #privacyTop { margin-right: 0; }
+}
+/* narrower still (the smallest window zoomed in): the pill is its dot */
+@media (max-width: 420px) {
+  body.shiel-desktop .desk-pill { padding: 0; width: 2rem; justify-content: center; }
+  body.shiel-desktop .desk-pill-label { display: none; }
 }
 
 /* Desktop connection / offline / sync status pill on --ground */
@@ -101,19 +122,24 @@ body.shiel-desktop .sp-scrim {
 .desk-dot {
   width: 0.45rem;
   height: 0.45rem;
-  border-radius: var(--r-pill);
-  background: var(--on-ground-muted);
+  color: var(--on-ground-muted);
   flex: none;
 }
+.desk-dot svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  fill: currentColor;
+}
 .desk-pill[data-state="online"] .desk-dot {
-  background: var(--ok-dot);
+  color: var(--ok-dot);
 }
 .desk-pill[data-state="syncing"] .desk-dot {
-  background: var(--accent-on-ground);
+  color: var(--accent-on-ground);
 }
 .desk-pill[data-state="offline"] .desk-dot,
 .desk-pill[data-state="auth"] .desk-dot {
-  background: var(--signal-on-ground);
+  color: var(--signal-on-ground);
 }
 .desk-pill[data-state="auth"] {
   color: var(--signal-on-ground);

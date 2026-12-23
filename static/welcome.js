@@ -9,6 +9,9 @@
 //   5 Workspace      import from another app, Code project folders, a note on Unfiltered
 //
 // Every change is saved as it is made (Api.setSettings, debounced) and on Continue, so closing the tab keeps it.
+// In Shiel Desktop it waits until a server is set up and answering, so it comes after the connect / setup
+// dialogs and its answers are saved on that server.
+//
 // "welcomed" (account settings and the per-account localStorage copy) is written only when the person
 // finishes or chooses Skip setup (Esc does the same). Opening it again with window.Welcome.show() never
 // overwrites an About or Instructions note that already has text. Everything uses endpoints that already
@@ -675,12 +678,35 @@
     return [cfg, settings];
   }
 
+  // Once per page. Shiel Desktop answers requests itself until a server is set up and answering
+  // (cfg.desktop_offline): answers given then would be saved to the app's offline copy and lost, so wait.
+  // desktop.js fires "shiel:connected" while it is connected, and this runs again.
+  let settled = false, busy = false, again = false;
   async function start() {
+    if (settled) return;
+    if (busy) { again = true; return; }
+    busy = true;
+    try { await gate(); } finally {
+      busy = false;
+      if (again) { again = false; start(); }
+    }
+  }
+  async function gate() {
     let cfg, settings;
-    try { [cfg, settings] = await load(); } catch { return; }  // signed out or offline: try again on the next visit
+    try {
+      cfg = await window.Api.req("GET", "/api/config");
+      if (cfg.desktop_offline) return;
+      settings = await window.Api.loadSettings();
+    } catch { return; }  // signed out or offline: try again on the next visit
+    settled = true;
+    who = cfg.user || "";
+    if (settings.welcomed || dlg) return;   // done already, or opened by hand in the meantime
     let seenHere = false;
-    try { seenHere = localStorage.getItem(LOCAL + ":" + who) === "1"; } catch {}
-    if (settings.welcomed) return;
+    // Not in the desktop app: every server is served to it from the same local origin, so the marker can't
+    // tell them apart (and one may be left from answering offline). A save made offline is queued there.
+    if (!window.ShielDesktop) {
+      try { seenHere = localStorage.getItem(LOCAL + ":" + who) === "1"; } catch {}
+    }
     // seen in this browser, but saving that to the account failed: save it now rather than show it again
     if (seenHere) { window.Api.req("PUT", "/api/settings", { welcomed: Date.now() }).catch(() => {}); return; }
     open(cfg, settings);
@@ -692,5 +718,6 @@
       open(cfg, settings);
     },
   };
+  addEventListener("shiel:connected", start);
   if (document.readyState === "loading") addEventListener("DOMContentLoaded", start); else start();
 })();

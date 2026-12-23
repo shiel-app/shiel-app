@@ -12,7 +12,8 @@
   // full screen where the window is square and the page must fill it edge to edge.
   // This page is served from the loopback gateway and Tauri's JS API is not injected (no withGlobalTauri), so
   // it cannot ask the window itself. The desktop shell can say so: it calls window.ShielDesktop.setFullscreen(bool)
-  // on enter/leave of full screen (and once at start). Until it has, a size check stands in: the page fills the
+  // on every resize, focus change and page load (and marks <html> .desk-fullscreen, which drops the traffic-light
+  // clearance). Until it has, a size check stands in for the corners: the page fills the
   // whole screen. That check is wrong for a zoomed window with the menu bar hidden, hence the explicit call.
   let hostFullscreen = null;
   const syncRound = () => {
@@ -70,11 +71,14 @@
 
   // ------------------------------------------------------------ Topbar Status Pill & Popover
   let status = null;
-  const pillDot = el("span", { class: "desk-dot", "aria-hidden": "true" });
-  const pillLabel = el("span", { text: "Connecting…" });
+  // an svg, so tooltip.js counts the pill as an icon button when its label is hidden (narrowest windows)
+  const pillDot = el("span", { class: "desk-dot", "aria-hidden": "true", html: '<svg viewBox="0 0 8 8"><circle cx="4" cy="4" r="4"/></svg>' });
+  const pillLabel = el("span", { class: "desk-pill-label", text: "Connecting…" });
   const pill = el("button", {
     type: "button",
     class: "desk-pill",
+    "data-tooltip": "Sync status",
+    "aria-label": "Connecting…",
     "aria-haspopup": "dialog",
     "aria-expanded": "false",
     onclick: (e) => { togglePop(); if (popOpen && e.detail === 0) pop.focus({ preventScroll: true }); },
@@ -260,6 +264,8 @@
       : s.connected ? "online"
       : "offline";
     pill.dataset.state = state;
+    // welcome.js holds first-run onboarding back until there is a real server to save to
+    if (s.server_url && s.connected && !s.auth_required) window.dispatchEvent(new Event("shiel:connected"));
     const localInstall = isLoopbackUrl(s.server_url);
     pillLabel.textContent = !s.server_url ? "Connect"
       : s.auth_required ? "Sign in"
@@ -267,6 +273,7 @@
       : s.connected ? "Synced"
       : localInstall ? "Can't reach Shiel"
       : "Offline";
+    pill.setAttribute("aria-label", pillLabel.textContent);
 
     popBadge.className = "tag " + (state === "online" ? "ok" : state === "syncing" ? "accent" : "signal");
     popBadge.textContent = state === "online" ? "Online"

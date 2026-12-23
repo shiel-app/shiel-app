@@ -56,12 +56,13 @@ body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; 
 /* the strip: brand, "Set up", and which machine this is */
 .top {
   flex: none; display: flex; align-items: center; gap: var(--s4);
-  height: var(--bar-h); padding: 0 calc(var(--gap) + var(--s5)) 0 calc(var(--gap) + var(--steps-pad) + var(--row-inset));
+  height: var(--bar-h); padding: 0 var(--gap) 0 calc(var(--gap) + var(--steps-pad) + var(--row-inset));   /* right: the tiles' edge */
   color: var(--on-ground);
 }
 body.embedded .top { -webkit-app-region: drag; user-select: none; }
 body.embedded .top :is(button, a) { -webkit-app-region: no-drag; }
-body.embedded.platform-macos .top { padding-left: 5.25rem; }
+/* clear of the macOS window buttons, which do not zoom (the shell sets the two properties); hidden in full screen */
+html:not(.desk-fullscreen) body.embedded.platform-macos .top { padding-left: calc((var(--desk-lights-end, 78px) + 16px) / var(--desk-zoom, 1)); }
 /* the same brand as the app's strip: glyph + wordmark in the display voice, then "Set up" quieter in Inter */
 .brand {
   display: flex; align-items: center; gap: .5rem; margin: 0; min-width: 0;
@@ -520,7 +521,7 @@ body[data-step="done"] .pane-col { max-width: 64rem; padding: var(--s16) var(--s
   .proto-pick > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .proto-pick select { flex: 1; max-width: none; min-height: 2.25rem; font-size: var(--t-sm); }
   .proto-reset { min-height: 2.25rem; flex: none; }
-  .top { padding: 0 calc(var(--gap) + var(--s3)); }
+  .top { padding: 0 var(--gap) 0 calc(var(--gap) + var(--s3)); }
   .top-where { font-size: var(--t-xs); max-width: 48%; }
 
   .layout {
@@ -582,9 +583,27 @@ body[data-step="done"] .pane-col { max-width: 64rem; padding: var(--s16) var(--s
 .setup-unreachable p { margin: var(--s4) 0 var(--s8); color: var(--ink-2, inherit); }
 
 /* ------------------------------------------------ novice path: Simple / Technical, Express, install */
-.view-toggle { flex: none; align-self: center; flex-wrap: nowrap; }
-.view-toggle button { min-height: 2rem; }
-@media (pointer: coarse) { .view-toggle button { min-height: 2.75rem; padding-inline: 1rem; } }
+/* The switch and "Back to Shiel" (desktop app) are one group at the strip's right end: 2rem pills like the app's. */
+.view-toggle { flex: none; align-self: center; flex-wrap: nowrap; padding: 2px; }
+.view-toggle button { min-height: calc(2rem - 4px); padding: 0 .85rem; }
+.top #backToApp {
+  flex: none; gap: var(--s1); min-height: 2rem; padding: 0 .85rem 0 .65rem; margin-left: calc(var(--s2) - var(--s4));
+  background: var(--ground-fill); color: var(--on-ground); font: 500 var(--t-sm)/1.3 var(--font);
+}
+.top #backToApp:hover { background: var(--ground-fill-2); }
+.top #backToApp[hidden] { display: none; }
+.top #backToApp svg { width: 1rem; height: 1rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+/* A narrow strip (the desktop app's smallest window zoomed in also gives up room to the window buttons): first the
+   "Set up" beside the brand goes, then the button's label, so nothing runs under the switch. */
+@media (max-width: 540px) { .top .brand-sub { display: none; } }
+@media (max-width: 460px) {
+  .top #backToApp { width: 2rem; padding: 0; }
+  .top #backToApp span { display: none; }
+}
+@media (pointer: coarse) {
+  .view-toggle button { min-height: 2.75rem; padding-inline: 1rem; }
+  .top #backToApp { min-height: calc(2.75rem + 4px); }
+}
 
 /* the side panel and the nav step aside for the Express path */
 body[data-side="off"] .layout { grid-template-columns: 16rem minmax(0, 1fr); grid-template-areas: "steps pane" "steps nav"; }
@@ -658,7 +677,7 @@ body[data-rail="off"][data-side="off"] .layout { grid-template-columns: minmax(0
 .express-calm { margin: 0 0 var(--s8); max-width: 34rem; color: var(--ink-2); font-size: var(--t-sm); line-height: 1.5; }
 body[data-rail="off"][data-side="off"] .pane-col { margin-inline: auto; }
 /* phones: the detail-level switch needs the room the machine name used */
-@media (max-width: 760px) { .top-where { display: none; } }
+@media (max-width: 760px) { .top-where { display: none; } .view-toggle { margin-left: auto; } }
 
 /* engines already on this computer (Technical mode): the .found list with a choice under each usable one */
 .found-path { overflow-wrap: anywhere; }

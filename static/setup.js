@@ -2007,8 +2007,11 @@
         const backBtn = document.createElement("button");
         backBtn.id = "backToApp";
         backBtn.type = "button";
-        backBtn.className = "btn-ground-quiet small";
-        backBtn.textContent = "Back to Shiel";
+        backBtn.className = "btn-ground-quiet";
+        backBtn.innerHTML = `${ico("back")}<span>Back to Shiel</span>`;
+        // the label is hidden at the narrowest widths (setup.css); tooltip.js shows the tip only then
+        backBtn.setAttribute("aria-label", "Back to Shiel");
+        backBtn.dataset.tooltip = "Back";
         backBtn.addEventListener("click", () => { location.href = "/"; });
         backBtn.hidden = installRunning();
         top.append(backBtn);

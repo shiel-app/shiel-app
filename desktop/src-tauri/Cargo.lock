@@ -4029,6 +4029,7 @@ version = "0.1.0-beta.3"
 dependencies = [
  "async-stream",
  "axum",
+ "block2",
  "bytes",
  "chrono",
  "dirs 5.0.1",
@@ -4037,6 +4038,9 @@ dependencies = [
  "http",
  "http-body-util",
  "mime_guess",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "portable-pty",
  "rand 0.8.8",
  "reqwest 0.12.28",

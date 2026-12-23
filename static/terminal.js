@@ -28,10 +28,10 @@
     return libraries ||= script("vendor/xterm-6.0.0/lib/xterm.js").then(() => script("vendor/xterm-fit-0.11.0/lib/addon-fit.js"));
   }
   function note(t, text) { if (t?.el) t.term.write(`\r\n[${text}]\r\n`); else window.appShell?.toast?.(text); }
-  // font and colors follow the UI: reply text size (--reply-size), --mono, and the stage colors of the theme
+  // font and colors follow the UI: terminal text size (--term-size, 13px by default), --mono, and the stage colors of the theme
   function look(t) {
     const cs = getComputedStyle(t.el);
-    const px = parseFloat(cs.fontSize) || 15;
+    const px = parseFloat(cs.fontSize) || 13;
     const theme = { background: cs.backgroundColor, foreground: cs.color, cursor: cs.color };
     return { px, family: cs.fontFamily, theme };
   }

@@ -173,6 +173,7 @@
   /* reading text in replies (Settings can change these) */
   --reply-font: var(--font);
   --reply-size: var(--t-md);
+  --term-size: var(--t-sm);      /* the desktop terminal: 13px by default, follows the same setting */
 
   --col: 38rem;           /* reading column: about 72 characters of 17px Inter */
   --drawer: 17.5rem;
@@ -229,9 +230,9 @@
 
 /* reading preferences (Settings → Appearance) */
 :root[data-font="serif"] { --reply-font: var(--font-serif); }
-:root[data-size="xs"] { --reply-size: .8438rem; }
-:root[data-size="s"] { --reply-size: var(--t-base); }
-:root[data-size="l"] { --reply-size: 1.1875rem; }
+:root[data-size="xs"] { --reply-size: .8438rem; --term-size: .6875rem; }
+:root[data-size="s"] { --reply-size: var(--t-base); --term-size: var(--t-xs); }
+:root[data-size="l"] { --reply-size: 1.1875rem; --term-size: var(--t-base); }
 
 /* Shiel artwork comes in two versions. *-light is drawn for light surfaces, *-dark for dark ones.
    On the ground (always black) use the dark-surface artwork directly, without these classes. */

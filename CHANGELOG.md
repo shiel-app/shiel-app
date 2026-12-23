@@ -8,6 +8,11 @@ pre-releases.
 
 ## [Unreleased]
 
+- Shiel Desktop on a fresh install no longer asks for your name and preferences before setup and then again after it, losing the first answers: onboarding now waits for the connect / setup dialog and a server that answers, opens once, and saves there
+- Shiel Desktop on macOS: the window buttons stay centred on the top strip and 16pt clear of the first control at every zoom level, and in full screen (where they are hidden) the strip uses their space; the Admin and Setup pages do the same
+- Shiel Desktop: the status pill no longer touches **New** or the privacy button, and in narrow windows it stays inside the strip
+- Setup wizard in Shiel Desktop: **Back to Shiel** has a back arrow and matches the Simple / Technical switch in size and style, and its right edge lines up with the tiles
+- The desktop terminal's default text is 13px (was 17px); it still follows Settings > Appearance text size
 - Admins who see the shared model key no longer have their own key deleted at every web app start (Code mode made it again seconds later, and the log reported it as revoked). Only accounts that really lost API access lose their keys, at startup and when **API for everyone** is turned off
 - When the oMLX app link reloads a model, Shiel waits up to 5 seconds for the previous engine to free the app's port instead of starting on another port, and connections the old engine left closing no longer count as the port being in use
 - Code mode can steer and interrupt a running reply, as Chat does. **When sending while replying** and **Hold queue when stopped** in Settings now apply to Code too (they were ignored: every message was queued, and Stop always paused the queue), and so do the shortcuts: Shift+Alt+Enter steers, Cmd/Ctrl+Enter interrupts and sends now, Alt+Enter queues. Each queued message has **Steer** and **Send now** buttons (in its menu on phones). Steer lets the running tool finish first; a steer that is waiting can be sent at once. The server holds the message, so it still goes out if the page closes, and it works with every agent

@@ -19,11 +19,12 @@
 .kb-open .welcome.onboarding { padding-bottom: var(--gap); }
 .ob-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-/* the macOS desktop app: a ground strip above both tiles clears the window buttons and drags the window */
+/* the macOS desktop app: a ground strip above both tiles clears the window buttons and drags the window.
+   In full screen there are no buttons and no window to drag, so it is as on the web. */
 .ob-strip { display: none; }
-body.shiel-desktop.platform-macos .welcome.onboarding[open] { grid-template-rows: var(--bar-h) minmax(0, 1fr); }
-body.shiel-desktop.platform-macos .ob-strip { display: block; grid-column: 1 / -1; -webkit-app-region: drag; }
-body.shiel-desktop.platform-macos .welcome.onboarding { padding-top: 0; }
+html:not(.desk-fullscreen) body.shiel-desktop.platform-macos .welcome.onboarding[open] { grid-template-rows: var(--bar-h) minmax(0, 1fr); }
+html:not(.desk-fullscreen) body.shiel-desktop.platform-macos .ob-strip { display: block; grid-column: 1 / -1; -webkit-app-region: drag; }
+html:not(.desk-fullscreen) body.shiel-desktop.platform-macos .welcome.onboarding { padding-top: 0; }
 
 /* scene tile */
 .ob-scene { position: relative; min-height: 0; overflow: hidden; border-radius: var(--r-tile); background: var(--stage); isolation: isolate; }
@@ -142,7 +143,7 @@ body.shiel-desktop.platform-macos .welcome.onboarding { padding-top: 0; }
 /* phone and narrow windows: the scene is a band above the steps */
 @media (max-width: 860px) {
   .welcome.onboarding[open] { grid-template-columns: minmax(0, 1fr); grid-template-rows: clamp(4.5rem, calc(var(--app-h, 100dvh) * .3), 15rem) minmax(0, 1fr); }
-  body.shiel-desktop.platform-macos .welcome.onboarding[open] { grid-template-rows: var(--bar-h) clamp(4.5rem, calc(var(--app-h, 100dvh) * .24), 13rem) minmax(0, 1fr); }
+  html:not(.desk-fullscreen) body.shiel-desktop.platform-macos .welcome.onboarding[open] { grid-template-rows: var(--bar-h) clamp(4.5rem, calc(var(--app-h, 100dvh) * .24), 13rem) minmax(0, 1fr); }
   .kb-open .welcome.onboarding[open] { grid-template-rows: 3.5rem minmax(0, 1fr); }
   .ob-door { width: 3.25rem; border-radius: 1.625rem 1.625rem 0 0; translate: -50% -50%; }
   .ob-mark { display: none; }

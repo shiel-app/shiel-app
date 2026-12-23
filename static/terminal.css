@@ -18,7 +18,7 @@
 .local-term-add { flex: none; }
 
 .local-term-screens { flex: 1; min-height: 12rem; display: flex; flex-direction: column; }
-.local-term-screen { flex: 1; min-height: 0; padding: var(--s2); background: var(--stage); color: var(--on-stage); font: 400 var(--reply-size)/1.4 var(--mono); overflow: hidden; }
+.local-term-screen { flex: 1; min-height: 0; padding: var(--s2); background: var(--stage); color: var(--on-stage); font: 400 var(--term-size)/1.4 var(--mono); overflow: hidden; }
 .local-term-screen[hidden] { display: none; }
 .local-term-screen .xterm { height: 100%; }
 .local-term-screen .xterm-screen { user-select: text; -webkit-user-select: text; }

@@ -7,6 +7,7 @@ pub mod setup;
 pub mod state;
 pub mod sync;
 pub mod terminal;
+pub mod traffic_lights;
 pub mod updater;
 
 use crate::state::AppState;
@@ -124,6 +125,19 @@ pub fn menu_action(id: &str) -> Option<MenuAction> {
 
 static MAIN_ZOOM: std::sync::Mutex<f64> = std::sync::Mutex::new(1.0);
 
+/// macOS: keep the window buttons and the page's title strip in step. Places the lights for the current
+/// zoom and tells the page the zoom and whether it is in full screen (it can't find out on its own).
+/// Called on zoom changes, resizes (entering or leaving full screen resizes), focus and page loads; it
+/// must run on the main thread.
+#[cfg(target_os = "macos")]
+fn push_shell_state(win: &tauri::WebviewWindow) {
+    let zoom = *MAIN_ZOOM.lock().unwrap_or_else(|e| e.into_inner());
+    let lights_end = traffic_lights::apply(zoom);
+    if let Ok(full) = win.is_fullscreen() {
+        let _ = win.eval(traffic_lights::shell_state_js(zoom, full, lights_end));
+    }
+}
+
 fn handle_app_menu_event(app: &AppHandle, state: &Arc<AppState>, id: &str) {
     let Some(action) = menu_action(id) else { return };
     match action {
@@ -139,6 +153,9 @@ fn handle_app_menu_event(app: &AppHandle, state: &Arc<AppState>, id: &str) {
                 let next = next_zoom(*zoom, delta);
                 if win.set_zoom(next).is_ok() {
                     *zoom = next;
+                    drop(zoom);
+                    #[cfg(target_os = "macos")]
+                    push_shell_state(&win);
                 }
             }
         }
@@ -539,6 +556,16 @@ pub fn run() {
     );
     #[cfg(target_os = "macos")]
     let builder = builder.menu(|app| build_app_menu(app));
+    // A page that loads while zoomed or in full screen (reload, full screen restored at launch) gets the
+    // state too: Started covers the new document early, Finished once its scripts have run.
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_page_load(|webview, _payload| {
+        if webview.label() == "main" {
+            if let Some(win) = webview.app_handle().get_webview_window("main") {
+                push_shell_state(&win);
+            }
+        }
+    });
 
     builder
         .plugin(tauri_plugin_notification::init())
@@ -628,15 +655,17 @@ pub fn run() {
             // Keep app running in tray when main window is closed on macOS so sync & notifications continue
             if let Some(main_win) = app.get_webview_window("main") {
                 let win_clone = main_win.clone();
+                // Before the window is first shown, so the lights are never seen out of place.
+                #[cfg(target_os = "macos")]
+                if let Ok(ns_window) = main_win.ns_window() {
+                    traffic_lights::install(ns_window);
+                }
                 main_win.on_window_event(move |event| {
-                    // macOS: the page rounds its corners except in full screen, which it can't tell from a
-                    // zoomed window on its own; tell it on every resize (entering or leaving full screen
-                    // resizes) and when the window gains focus (covers a page that loaded since).
+                    // macOS: the page rounds its corners and clears the traffic lights except in full screen,
+                    // which it can't tell from a zoomed window on its own.
                     #[cfg(target_os = "macos")]
                     if matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(true)) {
-                        if let Ok(full) = win_clone.is_fullscreen() {
-                            let _ = win_clone.eval(format!("window.ShielDesktop?.setFullscreen?.({full})"));
-                        }
+                        push_shell_state(&win_clone);
                     }
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         #[cfg(target_os = "macos")]
