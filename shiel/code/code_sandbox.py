@@ -398,6 +398,10 @@ def bwrap_args(p, relay_script=None):
     for d in p.deny:
         if any(_inside(d, x) for x in p.read + p.write + [p.project]) and not any(
                 _inside(x, d) for x in (p.tmp, p.agent_dir)):
+            if not os.path.exists(d) and not any(_inside(d, x) for x in p.write + [p.project]):
+                # nothing to hide, and the agent can't create it: its folder is read-only here. bwrap
+                # would have to create the mount point there, fail, and not start at all.
+                continue
             a += ["--tmpfs", d] if os.path.isdir(d) else ["--ro-bind-try", "/dev/null", d]
     if p.network == "model" and p.relay and relay_script:
         py = _relay_python(p.home)
