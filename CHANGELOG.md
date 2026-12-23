@@ -8,6 +8,26 @@ pre-releases.
 
 ## [Unreleased]
 
+## [0.1.0-beta.3] - 2026-12-22
+
+Several models at once, coding agents with subagents and sessions of their own, Code on folders on your own
+computer, outside model providers, and a signed and notarized Mac app that can update itself.
+
+### Downloads
+
+| Platform | File |
+|---|---|
+| macOS (Apple Silicon) | `Shiel_0.1.0-beta.3_aarch64.dmg` |
+| Linux (Debian, Ubuntu; x86-64) | `Shiel_0.1.0-beta.3_amd64.deb` |
+| Linux (Debian, Ubuntu; ARM) | `Shiel_0.1.0-beta.3_arm64.deb` |
+| Command line (macOS, Linux) | `curl -fsSL https://github.com/shiel-app/shiel-app/releases/download/v0.1.0-beta.3/install.sh \| bash` |
+
+There is no Windows build in this release. Beta 1 and beta 2 of the Mac app can't update themselves: download this
+one and replace the app. `SHA256SUMS.txt` lists the checksum of every file.
+
+### Latest changes
+
+- Fix Code mode on Linux not starting its sandbox, so no agent could run, when `~/.cargo` exists without a `credentials` file (most computers with Rust installed)
 - Shiel Desktop on a fresh install no longer asks for your name and preferences before setup and then again after it, losing the first answers: onboarding now waits for the connect / setup dialog and a server that answers, opens once, and saves there
 - Shiel Desktop on macOS: the window buttons stay centred on the top strip and 16pt clear of the first control at every zoom level, and in full screen (where they are hidden) the strip uses their space; the Admin and Setup pages do the same
 - Shiel Desktop: the status pill no longer touches **New** or the privacy button, and in narrow windows it stays inside the strip
@@ -352,8 +372,6 @@ pre-releases.
 
 ### Third-party licenses
 - License texts for the bundled Mermaid and Highlight.js libraries are now included, along with a THIRD_PARTY_NOTICES.md listing every vendored package.
-
-## [0.1.0-beta.3] - 2026-12-09
 
 ### Character interactions in images
 - Keep the shared scene separate from character details when placing SDXL characters, and use Attention Couple when its ComfyUI node is available.
