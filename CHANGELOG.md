@@ -33,7 +33,7 @@ This release was rebuilt on December 24 with the fixes below. If you installed 0
 
 #### Accounts and data
 
-- Turning on sign-in no longer hides what was made before it: the first admin account takes over the existing chats, memories, settings, files, images and Code sessions. If an earlier version already hid them, the first admin gets them back under **Admin > Users > Data without an account**
+- Turning on sign-in no longer hides what was made before it: the first admin account takes over the existing chats, memories, settings, files, images and Code sessions. With Cloudflare Access, or if an earlier version already hid them, the first admin adds them under **Admin > Users > Data without an account**
 - **Erase data** when deleting an account now removes everything the account kept: memories, images, connector sign-ins, Code sessions, notifications and usage history as well as chats and files. Folders and vaults the person connected themselves stay. With **Keep data**, a new account with the same email starts empty, and an admin can restore or erase what was kept
 - The model API proxy needs a key on every path except the health check. Before, requests outside the model endpoints reached the model server without one, which with Ollama or LM Studio let anyone who could reach the proxy use, download and delete models. A program that used the proxy without a key now gets a 401
 - Signing out, signing other devices out, changing a password, or disabling or deleting an account stops notifications on the devices it signs out
