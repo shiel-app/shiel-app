@@ -61,6 +61,7 @@ import websocket
 from PIL import Image, PngImagePlugin
 
 import hostos
+from shiel.accounts import content_access
 
 HOME = os.path.expanduser("~")
 CFG_PATH = hostos.config_path("imagegen.json")
@@ -194,7 +195,7 @@ BUILTIN_MODELS = {
         "samplers": ["er_sde", "euler"],
         "prompt": "natural", "loras": "krea2", "sizes": FLUX2_SIZES, "step_s": 20.0, "overhead_s": 8.0,
         "max_steps": 16, "max_cfg": 5.0, "max_pixels": 1600 * 1600,
-        "about": "Photoreal people and scenes; unfiltered with Krea 2 LoRAs from Civitai. Plain sentences; 8 steps.",
+        "about": "Photoreal people and scenes. Prompt in plain sentences; 8 steps.",
         "license": "Krea 2 Community License",
     },
 }
@@ -1200,7 +1201,7 @@ def public_model(m, step_s=None):
             "samplers": m.get("samplers"),              # None: ComfyUI's list
             "quality_tags": m.get("prompt") == "tags" and m["kind"] == "sdxl" and not m.get("dropin"),
             "negative_needs_cfg": m["kind"] in DISTILLED_KINDS,   # the negative prompt only counts above CFG 1
-            "sfw_filter": m["kind"] not in DISTILLED_KINDS,
+            "sfw_filter": m["kind"] not in DISTILLED_KINDS and m.get("prompt", "tags") == "tags",
             "step_s": round(step_s or m.get("step_s", 3.8), 2),
             "overhead_s": m.get("dt_overhead_s", 6.0) if dt_ckpt(m) else m.get("overhead_s", 2.5)}
 
@@ -1363,7 +1364,9 @@ def claim_lora(owner, name):
 
 
 def list_loras(owner=None):
-    """The LoRAs this account has (owner=None: every file, for internal checks)."""
+    """The LoRAs this account has (owner=None: every file, for internal checks). Without Unfiltered content,
+    ones Civitai marks NSFW are left out."""
+    mature = owner is None or content_access.allowed(owner)
     mine = None
     if owner is not None:
         h = _owner_hash(owner)
@@ -1379,6 +1382,8 @@ def list_loras(owner=None):
                 meta = json.load(f)
         except (OSError, ValueError):
             pass
+        if not mature and meta.get("nsfw"):
+            continue
         out.append({
             "name": fn, "title": _clean_tag(meta.get("title"), 80) or fn[:-len(".safetensors")],
             "size": os.path.getsize(p), "base_model": meta.get("base_model"),
@@ -1544,7 +1549,17 @@ def normalize(p, base=None, owner=None):
     }
     if target != "local":
         out["target"] = target
-    return out
+    return out if content_access.allowed(owner) else _lock_filter(out, m)
+
+
+def _lock_filter(p, m):
+    """Params for an account without Unfiltered content: the image filter on, whatever was asked. The filter
+    is the "nsfw" negative prompt, which needs guidance to do anything, so cfg has a floor on tag models.
+    Models that take plain sentences have no filter at all."""
+    p = dict(p, sfw=True, locked=True)
+    if m.get("prompt", "tags") == "tags" and m["kind"] not in DISTILLED_KINDS:
+        p["cfg"] = max(p["cfg"], min(2.0, max(1.5, float(m["defaults"].get("cfg") or 2.0))))
+    return p
 
 
 def compatible_loras(loras, model_id, owner, mix=False, target=None):
@@ -1731,6 +1746,8 @@ def final_prompts(p):
         neg = ", ".join(x for x in [neg.strip(" ,")] + cneg if x)
     if p["quality_tags"] and "best quality" not in pos.lower():
         pos = pos.rstrip(" ,") + "," + QUALITY_TAGS
+    if p.get("locked") and _prompt_style(p) == "tags":   # first, and nothing the account typed can weigh it down
+        neg = ", ".join(["nsfw"] + [t.strip() for t in neg.split(",") if t.strip() and "nsfw" not in t.lower()])
     if p["sfw"] and _prompt_style(p) == "tags" and not re.search(r"(^|,)\s*nsfw\s*(,|$)", neg, re.I):
         neg = (neg.rstrip(" ,") + ",nsfw").lstrip(",")
     return pos, neg
@@ -2118,6 +2135,9 @@ class Service:
     def submit(self, owner, params, source="image", count=1):
         if free_gb() < CFG["min_free_gb_render"]:
             raise ImageError(f"Less than {CFG['min_free_gb_render']} GB of disk is free. Delete some images first.")
+        if not content_access.allowed(owner):   # every render passes here, whoever built the params
+            m = _gm(params.get("model"), _job_target(params))
+            params = _lock_filter(params, m) if m else dict(params, sfw=True, locked=True)
         jobs = []
         with self.cond:
             queued = sum(1 for j in self.jobs if j.status == "queued")
@@ -2964,7 +2984,14 @@ def parse_civitai_ref(ref):
     raise ImageError("That doesn't look like a Civitai model link.")
 
 
-def civitai_search(query, nsfw=False, limit=12, base=None, family=None):
+def _safe_image(i):
+    """A Civitai preview picture rated PG (nsfwLevel 1), or not rated."""
+    return i.get("nsfwLevel") in (None, 0, 1)
+
+
+def civitai_search(query, nsfw=False, limit=12, base=None, family=None, mature=True):
+    """mature=False (no Unfiltered content): no NSFW results, whatever nsfw says, and no explicit previews."""
+    nsfw = nsfw and mature
     params = {"query": str(query or "")[:200], "types": ["LORA", "LoCon", "DoRA"], "limit": max(1, min(30, limit)),
               "sort": "Highest Rated", "nsfw": "true" if nsfw else "false"}
     if family == "*":   # every family at once: for accounts that mix LoRA families
@@ -2975,8 +3002,11 @@ def civitai_search(query, nsfw=False, limit=12, base=None, family=None):
     data = _civitai_get("/models", params)
     out = []
     for m in data.get("items", []):
+        if not mature and m.get("nsfw"):
+            continue
         v = (m.get("modelVersions") or [{}])[0]
-        thumb = next((i.get("url") for i in v.get("images") or [] if i.get("type", "image") == "image"), None)
+        thumb = next((i.get("url") for i in v.get("images") or [] if i.get("type", "image") == "image"
+                      and (mature or _safe_image(i))), None)
         out.append({
             "model_id": m["id"], "version_id": v.get("id"), "name": m.get("name"), "version": v.get("name"),
             "type": m.get("type"), "base_model": v.get("baseModel"), "family": lora_family(v.get("baseModel")),
@@ -3042,12 +3072,13 @@ def resolve_lora(ref):
         mid = mid or v.get("modelId")
         mtype = model.get("type")
         mname = model.get("name")
+        nsfw = model.get("nsfw")
     else:
         m = _civitai_get(f"/models/{mid}")
         if not m.get("modelVersions"):
             raise ImageError("That model has no downloadable versions.")
         v = m["modelVersions"][0]
-        mtype, mname = m.get("type"), m.get("name")
+        mtype, mname, nsfw = m.get("type"), m.get("name"), m.get("nsfw")
     if mtype not in LORA_TYPES:
         raise ImageError(f"That's a {mtype or 'non-LoRA'} model, not a LoRA. Only LoRAs can be added here.")
     files = [f for f in v.get("files") or [] if (f.get("metadata") or {}).get("format") == "SafeTensor"
@@ -3058,6 +3089,9 @@ def resolve_lora(ref):
     return {"model_id": mid, "version_id": v["id"], "title": mname, "version": v.get("name"),
             "base_model": v.get("baseModel") or "", "trigger_words": v.get("trainedWords") or [],
             "file": f, "images": [i.get("url") for i in v.get("images") or [] if i.get("type", "image") == "image"],
+            "safe_images": [i.get("url") for i in v.get("images") or [] if i.get("type", "image") == "image"
+                            and _safe_image(i)],
+            "nsfw": nsfw,
             "url": f"https://civitai.com/models/{mid}?modelVersionId={v['id']}"}
 
 
@@ -3069,6 +3103,17 @@ def start_lora_download(owner, ref, force=False, reuse=False, family=None):
     reuse: return this account's download of the same version if one is running (chat renders wait on it).
     family: the LoRA must fit this family (the model a chat render uses)."""
     info = resolve_lora(ref)
+    mature = content_access.allowed(owner)
+    if not mature:
+        flag = info.get("nsfw")
+        if flag is None and info.get("model_id"):   # the version's record didn't say: ask the model's
+            flag = _civitai_get(f"/models/{int(info['model_id'])}").get("nsfw")
+        if flag is not False:
+            raise ImageError("That LoRA is marked NSFW, or Civitai doesn't say. Your admin manages this.")
+        info["nsfw"] = False
+        info["images"] = info.get("safe_images") or []
+    elif info.get("safe_images"):   # the preview is shared by every account that adds this LoRA
+        info["images"] = info["safe_images"]
     if family and lora_family(info["base_model"] or "?") != family:
         want = (LORA_FAMILIES.get(family) or {}).get("label", family)
         raise ImageError(f"That LoRA was made for {info['base_model'] or 'an unknown base model'}; the image model "
@@ -3171,7 +3216,8 @@ def _download(dl, info, sha):
             os.replace(part, dest)
         meta = {"title": info["title"], "version": info["version"], "base_model": info["base_model"],
                 "trigger_words": info["trigger_words"], "url": info["url"], "model_id": info["model_id"],
-                "version_id": info["version_id"], "sha256": h.hexdigest(), "added": time.time()}
+                "version_id": info["version_id"], "sha256": h.hexdigest(), "added": time.time(),
+                "nsfw": bool(info.get("nsfw"))}
         with open(_lora_meta_path(dl["name"]), "w") as fh:
             json.dump(meta, fh)
         _save_lora_preview(dl["name"], info["images"])
@@ -3358,7 +3404,8 @@ def run_tool(name, args, owner=None, settings=None, unfiltered=False, web=True, 
         if not web:
             return "Error: internet access is off.", {"ok": False, "error": "internet is off"}
         if name == "civitai_search":
-            res = civitai_search(args.get("query"), nsfw=unfiltered, limit=8,
+            mature = content_access.allowed(acct)
+            res = civitai_search(args.get("query"), nsfw=unfiltered, mature=mature, limit=8,
                                  family="*" if ((settings or {}).get("image") or {}).get("mix_lora_families")
                                  else _model_for_settings(settings).get("loras"))
             text = json.dumps([{k: r[k] for k in ("name", "version", "base_model", "trigger_words", "url", "downloads")}
@@ -3557,6 +3604,9 @@ def _config(settings, owner, is_admin=False):
            "lora_families": {k: v["label"] for k, v in LORA_FAMILIES.items()}}
     if _ext:
         _ext.config(out, img, target, is_admin)
+    out["unfiltered"] = content_access.allowed(owner)
+    if not out["unfiltered"]:
+        out["settings"]["sfw"] = True
     return out
 
 
@@ -3623,7 +3673,7 @@ def handle(h, method, path, query, owner, get_settings, read_json, is_admin=Fals
                 h._json(200, {"snippets": snippets.list_snippets(owner), "categories": snippets.CATEGORIES})
             elif m := re.fullmatch(r"loras/(.+)/preview", sub):
                 name = urllib.parse.unquote(m.group(1))
-                p = _lora_preview_path(name) if has_lora(owner, name) else None
+                p = _lora_preview_path(name) if name in lora_names(owner) else None
                 if not p or not os.path.isfile(p):
                     return h._json(404, {"error": "No preview."}) or True
                 _send_file(h, p, "image/webp", cache="private, max-age=86400")
@@ -3636,7 +3686,8 @@ def handle(h, method, path, query, owner, get_settings, read_json, is_admin=Fals
             elif sub == "civitai/search":
                 nsfw = (query.get("nsfw") or ["0"])[0] == "1"
                 fam = (query.get("family") or [""])[0] or None
-                h._json(200, {"items": civitai_search((query.get("q") or [""])[0], nsfw=nsfw, limit=24, family=fam)})
+                h._json(200, {"items": civitai_search((query.get("q") or [""])[0], nsfw=nsfw, limit=24, family=fam,
+                                                      mature=content_access.allowed(owner))})
             elif sub == "models":
                 img = get_settings().get("image")
                 t = _target(img)

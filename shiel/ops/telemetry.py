@@ -208,6 +208,20 @@ class Telemetry:
         with self.lock:
             pass
 
+    def reassign(self, old, new):
+        """Everything recorded for account old now counts as new's."""
+        self.flush()
+        with self.lock:
+            for table in ("sessions", "requests", "activity", "usage"):
+                self.db.execute(f"UPDATE {table} SET owner=? WHERE owner=?", (new, old))
+
+    def forget(self, owner):
+        """Deletes everything recorded for an account. An admin's own record of removing it is the admin's."""
+        self.flush()
+        with self.lock:
+            for table in ("sessions", "requests", "activity", "usage"):
+                self.db.execute(f"DELETE FROM {table} WHERE owner=?", (owner,))
+
     def session_id(self, owner, claims=None, ip="", ua="", explicit_id=None):
         """Built-in auth: the session row's own id. Access: one session per login (the token's
         subject and issue time) and browser. Without auth: per address and browser."""

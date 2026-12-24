@@ -11,7 +11,8 @@ Everyone else gets 404, so other accounts don't learn the dashboard exists.
   GET /api/admin/export?table=usage|activity|sessions|requests&days=N   CSV download
   GET /api/admin/accounts            accounts, roles & wildcard policies (Cloudflare Access / config mode)
   POST /api/admin/accounts           pre-assign roles to an email address
-  PUT /api/admin/accounts/:email     update an account's roles (is_admin, can_code, can_api)
+  PUT /api/admin/accounts/:email     update an account's roles (is_admin, can_code, can_api,
+                                     can_unfiltered: the "unfiltered_users" list)
   DELETE /api/admin/accounts/:email  clear an account's configured roles & revoke its API key
   POST /api/admin/accounts/:email/revoke-api-key   revoke an account's personal API key
   PUT /api/admin/policy              update wildcard Code/API access policies
@@ -29,6 +30,7 @@ import time
 import urllib.parse
 import urllib.request
 
+from shiel.accounts import account_data
 from shiel.accounts import api_keys
 from shiel.accounts import auth
 from shiel.ops import sysstats
@@ -248,11 +250,14 @@ def _accounts_snapshot(ctx, actor_email, now):
     code_all = _is_wildcard(cfg.get("code_users"))
     api_all = _is_wildcard(cfg.get("api_users"))
     if mode == "local":
-        return {"auth_mode": mode, "self_email": None, "policy": {"code_all": True, "api_all": True}, "users": []}
+        return {"auth_mode": mode, "self_email": None,
+                "policy": {"code_all": True, "api_all": True, "unfiltered_all": True}, "users": []}
 
     admins = set(_email_list(cfg.get("admins")))
     code_set = set(_email_list(cfg.get("code_users")))
     api_set = set(_email_list(cfg.get("api_users")))
+    unfiltered_all = _is_wildcard(cfg.get("unfiltered_users"))
+    unfiltered_set = set(_email_list(cfg.get("unfiltered_users")))
     viewers = set(_email_list(cfg.get("api_key_viewers")))
     key_file = ctx.get("api_keys")
     key_map = key_file.accounts() if key_file else {}
@@ -260,7 +265,7 @@ def _accounts_snapshot(ctx, actor_email, now):
                  if isinstance(r.get("owner"), str) and r["owner"].strip().lower() != "local"}
     store_set = _store_emails(ctx.get("store"))
 
-    all_emails = admins | code_set | api_set | viewers | set(key_map.keys()) | set(tele_rows.keys()) | store_set
+    all_emails = admins | code_set | api_set | unfiltered_set | viewers | set(key_map.keys()) | set(tele_rows.keys()) | store_set
     if self_email:
         all_emails.add(self_email)
 
@@ -269,12 +274,13 @@ def _accounts_snapshot(ctx, actor_email, now):
         if not e or e == "local":
             continue
         tr = tele_rows.get(e) or {}
-        configured = (e in admins) or (e in code_set) or (e in api_set) or (e in viewers)
+        configured = (e in admins) or (e in code_set) or (e in api_set) or (e in unfiltered_set) or (e in viewers)
         users.append({
             "email": e,
             "is_admin": e in admins,
             "can_code": code_all or (e in code_set),
             "can_api": api_all or (e in api_set),
+            "can_unfiltered": e in admins or unfiltered_all or (e in unfiltered_set),
             "code_explicit": e in code_set,
             "api_explicit": e in api_set,
             "shared_api_key": e in viewers,
@@ -290,7 +296,7 @@ def _accounts_snapshot(ctx, actor_email, now):
     return {
         "auth_mode": mode,
         "self_email": self_email,
-        "policy": {"code_all": code_all, "api_all": api_all},
+        "policy": {"code_all": code_all, "api_all": api_all, "unfiltered_all": unfiltered_all},
         "users": users,
     }
 
@@ -318,7 +324,8 @@ def _apply_account_roles(ctx, actor_email, target_email, patch, *, require_role_
     if require_role_if_new:
         snap = _accounts_snapshot(ctx, actor_email, time.time())
         known = {u["email"] for u in snap["users"]}
-        wants_any = bool(patch.get("is_admin")) or (bool(patch.get("can_code")) and not code_all) or (bool(patch.get("can_api")) and not api_all)
+        wants_any = bool(patch.get("is_admin")) or (bool(patch.get("can_code")) and not code_all) or (bool(patch.get("can_api")) and not api_all) \
+            or bool(patch.get("can_unfiltered"))
         if target not in known and not wants_any:
             raise ValueError("Select at least one role to assign.")
 
@@ -356,6 +363,14 @@ def _apply_account_roles(ctx, actor_email, target_email, patch, *, require_role_
             revoke_key = True
         updates["api_users"] = sorted(new_api)
         changes["can_api"] = want_api
+
+    if "can_unfiltered" in patch and not _is_wildcard(cfg.get("unfiltered_users")):
+        want = bool(patch["can_unfiltered"])
+        new = [u for u in _email_list(cfg.get("unfiltered_users")) if u != target]
+        if want:
+            new.append(target)
+        updates["unfiltered_users"] = sorted(new)
+        changes["can_unfiltered"] = want
 
     if updates:
         _persist_cfg(ctx, updates)
@@ -458,7 +473,7 @@ def _handle_user_mgmt(h, method, sub, email, ctx, now):
                 return True
             try:
                 patch = {}
-                for k in ("is_admin", "can_code", "can_api"):
+                for k in ("is_admin", "can_code", "can_api", "can_unfiltered"):
                     if k in body:
                         patch[k] = bool(body[k])
                 rec = _apply_account_roles(ctx, email, body.get("email"), patch, require_role_if_new=True)
@@ -496,7 +511,7 @@ def _handle_user_mgmt(h, method, sub, email, ctx, now):
             body = h._json_body(4096)
             if body is None or not isinstance(body, dict):
                 return True
-            patch = {k: bool(body[k]) for k in ("is_admin", "can_code", "can_api") if k in body}
+            patch = {k: bool(body[k]) for k in ("is_admin", "can_code", "can_api", "can_unfiltered") if k in body}
             if not patch:
                 h._json(400, {"error": "No role changes provided."})
                 return True
@@ -532,6 +547,9 @@ def _handle_user_mgmt(h, method, sub, email, ctx, now):
                 api_list = _email_list(cfg.get("api_users"))
                 if target in api_list:
                     updates["api_users"] = sorted(u for u in api_list if u != target)
+            unfiltered = _email_list(cfg.get("unfiltered_users"))
+            if target in unfiltered and not _is_wildcard(cfg.get("unfiltered_users")):
+                updates["unfiltered_users"] = sorted(u for u in unfiltered if u != target)
             viewers = _email_list(cfg.get("api_key_viewers"))
             if target in viewers:
                 updates["api_key_viewers"] = sorted(u for u in viewers if u != target)
@@ -596,6 +614,72 @@ def _handle_user_mgmt(h, method, sub, email, ctx, now):
     return False
 
 
+def _first_admin(ctx):
+    """The account that may take over what was made with sign-in off: the oldest admin (built-in
+    accounts), or the first email in "admins" (Cloudflare Access)."""
+    mode = auth.auth_mode(ctx["cfg"])
+    if mode == "builtin" and ctx.get("auth"):
+        admins = [u for u in ctx["auth"].store.list_users() if u["is_admin"] and not u["disabled"]]
+        return min(admins, key=lambda u: u["created"])["email"] if admins else None
+    if mode == "cloudflare":
+        admins = _email_list(ctx["cfg"].get("admins"))
+        return admins[0] if admins else None
+    return None
+
+
+def _kept_data(ctx, actor):
+    data, out = ctx["accounts"], []
+    if actor and actor == _first_admin(ctx) and data.has_content(account_data.LOCAL):
+        out.append({"id": account_data.LOCAL, "email": None, "at": None, "can_restore": True})
+    built_in = ctx.get("auth")
+    for key, rec in sorted(data.kept().items(), key=lambda kv: kv[1].get("at") or 0):
+        out.append({"id": key, "email": rec.get("email"), "at": rec.get("at"),
+                    "can_restore": bool(built_in and built_in.store.get_user_by_email(rec.get("email")))})
+    return out
+
+
+def _handle_kept_data(h, method, sub, email, ctx):
+    """GET /api/admin/kept-data: {"items": [{"id": "local" | "kept:<id>", "email", "at", "can_restore"}]}.
+    "local" is what was made with sign-in off, listed only for the first admin and restored into that
+    account. The others are accounts removed with their data kept; restore adds it to the account that
+    now has that email. POST kept-data/restore or kept-data/erase with {"id"}."""
+    if sub not in ("kept-data", "kept-data/restore", "kept-data/erase") or not ctx.get("accounts"):
+        return False
+    actor = auth.normalize_email(email) if email else None
+    if auth.auth_mode(ctx["cfg"]) == "local":
+        h._json(200, {"items": []}) if method == "GET" else h._json(404, {"error": "Not found."})
+        return True
+    if sub == "kept-data":
+        if method != "GET":
+            h._json(405, {"error": "Read only."})
+            return True
+        h._json(200, {"items": _kept_data(ctx, actor)})
+        return True
+    if method != "POST":
+        h._json(405, {"error": "Method not allowed."})
+        return True
+    body = h._json_body(4096)
+    if not isinstance(body, dict):
+        return True
+    item = next((i for i in _kept_data(ctx, actor) if i["id"] == body.get("id")), None)
+    if not item or (sub.endswith("erase") and item["id"] == account_data.LOCAL):
+        h._json(404, {"error": "There is no kept data by that name."})
+        return True
+    if sub.endswith("erase"):
+        left = ctx["accounts"].purge(item["id"])
+        ctx["tele"].activity(email, "auth.kept_data_erase", {"target": item["email"]})
+        h._json(200, {"ok": True, **({"not_erased": left} if left else {})})
+        return True
+    if not item["can_restore"]:
+        h._json(409, {"error": f"Create the account {item['email']} first."})
+        return True
+    target = actor if item["id"] == account_data.LOCAL else item["email"]
+    ctx["accounts"].restore(item["id"], target)
+    ctx["tele"].activity(email, "auth.kept_data_restore", {"target": target})
+    h._json(200, {"ok": True})
+    return True
+
+
 def handle(h, method, path, q, email, ctx):
     """ctx: dict with tele, cfg, api_key(), jobs, jobs_lock, imagegen, codemode, data_dir, html(path).
     Returns True when the request was an admin route (answered, or refused with 404)."""
@@ -623,6 +707,8 @@ def handle(h, method, path, q, email, ctx):
     if _handle_providers(h, method, sub, email, ctx):
         return True
     if _handle_user_mgmt(h, method, sub, email, ctx, now):
+        return True
+    if _handle_kept_data(h, method, sub, email, ctx):
         return True
     if method != "GET":
         h._json(405, {"error": "Read only."})

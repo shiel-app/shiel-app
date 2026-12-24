@@ -141,7 +141,7 @@ class CloudflareAdminUserMgmtTests(unittest.TestCase):
         self.assertEqual(st, 200, data)
         self.assertEqual(data["auth_mode"], "cloudflare")
         self.assertEqual(data["self_email"], "boss@example.com")
-        self.assertEqual(data["policy"], {"code_all": False, "api_all": True})
+        self.assertEqual(data["policy"], {"code_all": False, "api_all": True, "unfiltered_all": False})
         by_email = {u["email"]: u for u in data["users"]}
         self.assertIn("boss@example.com", by_email)
         self.assertIn("alice@example.com", by_email)

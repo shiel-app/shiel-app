@@ -12,7 +12,7 @@ without migration.
 
 CLI:
   venv/bin/python -m shiel.accounts.auth create-admin EMAIL [--name NAME] [--password PASS]
-  venv/bin/python -m shiel.accounts.auth invite [--email EMAIL] [--admin] [--code] [--api] [--days 7]
+  venv/bin/python -m shiel.accounts.auth invite [--email EMAIL] [--admin] [--code] [--api] [--unfiltered] [--days 7]
   venv/bin/python -m shiel.accounts.auth reset-password EMAIL
   venv/bin/python -m shiel.accounts.auth reset-2fa EMAIL      remove an account's two-step sign-in (it can enroll again)
   venv/bin/python -m shiel.accounts.auth list-users
@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS users (
     is_admin INTEGER NOT NULL DEFAULT 0,
     can_code INTEGER NOT NULL DEFAULT 0,
     can_api INTEGER NOT NULL DEFAULT 0,
+    can_unfiltered INTEGER NOT NULL DEFAULT 0,
     disabled INTEGER NOT NULL DEFAULT 0,
     created REAL NOT NULL,
     updated REAL NOT NULL
@@ -123,6 +124,7 @@ CREATE TABLE IF NOT EXISTS invites (
     is_admin INTEGER NOT NULL DEFAULT 0,
     can_code INTEGER NOT NULL DEFAULT 0,
     can_api INTEGER NOT NULL DEFAULT 0,
+    can_unfiltered INTEGER NOT NULL DEFAULT 0,
     created_by TEXT,
     created REAL NOT NULL,
     expires_at REAL NOT NULL,
@@ -134,6 +136,7 @@ CREATE TABLE IF NOT EXISTS whitelist (
     is_admin INTEGER NOT NULL DEFAULT 0,
     can_code INTEGER NOT NULL DEFAULT 0,
     can_api INTEGER NOT NULL DEFAULT 0,
+    can_unfiltered INTEGER NOT NULL DEFAULT 0,
     added_by TEXT,
     created REAL NOT NULL
 );
@@ -165,6 +168,10 @@ CREATE TABLE IF NOT EXISTS pending_2fa (
 MIGRATIONS = (
     ("sessions", "stepup_at", "REAL"),
     ("sessions", "stepup_seen", "REAL"),
+    # "Unfiltered content": off for every account that already exists; admins have it through is_admin
+    ("users", "can_unfiltered", "INTEGER NOT NULL DEFAULT 0"),
+    ("invites", "can_unfiltered", "INTEGER NOT NULL DEFAULT 0"),
+    ("whitelist", "can_unfiltered", "INTEGER NOT NULL DEFAULT 0"),
 )
 PENDING_TTL_S = 300
 PENDING_COOKIE = "shiel_pending"
@@ -645,6 +652,7 @@ class AuthStore:
             "is_admin": bool(row["is_admin"]),
             "can_code": bool(row["can_code"]),
             "can_api": bool(row["can_api"]),
+            "can_unfiltered": bool(row["is_admin"] or row["can_unfiltered"]),
             "disabled": bool(row["disabled"]),
             "created": row["created"],
             "updated": row["updated"],
@@ -690,8 +698,14 @@ class AuthStore:
         can_api = api_u == "*" or (isinstance(api_u, list) and e in {a.strip().lower() for a in api_u if isinstance(a, str)})
         return (e in admins, "*" in code or e in code, bool(can_api))
 
+    def _cfg_unfiltered(self, email):
+        """webui.json "unfiltered_users": "*" or a list of emails."""
+        users = self.cfg.get("unfiltered_users")
+        users = [users] if isinstance(users, str) else users or []
+        return any(isinstance(u, str) and u.strip().lower() in ("*", email) for u in users)
+
     def create_user(self, email, *, name="", password=None, is_admin=False, can_code=False, can_api=False,
-                    apply_cfg_roles=True):
+                    apply_cfg_roles=True, can_unfiltered=False):
         """Create an account. apply_cfg_roles=False skips the webui.json admins/code_users/api_users
         roles: used for password sign-up, which does not prove the email is the registrant's."""
         e = normalize_email(email)
@@ -701,14 +715,15 @@ class AuthStore:
         ca, cc, ck = self._cfg_roles(e) if apply_cfg_roles else (False, False, False)
         uid = secrets.token_urlsafe(12)
         now = time.time()
+        unfiltered = can_unfiltered or (apply_cfg_roles and self._cfg_unfiltered(e))
         clean_name = str(name or "").strip()[:80]
         with self.lock:
             try:
                 self.db.execute(
-                    "INSERT INTO users(id, email, name, password_hash, is_admin, can_code, can_api, disabled, created, updated) "
-                    "VALUES(?,?,?,?,?,?,?,0,?,?)",
+                    "INSERT INTO users(id, email, name, password_hash, is_admin, can_code, can_api, can_unfiltered, "
+                    "disabled, created, updated) VALUES(?,?,?,?,?,?,?,?,0,?,?)",
                     (uid, e, clean_name, pw_hash, int(bool(is_admin or ca)), int(bool(can_code or cc)),
-                     int(bool(can_api or ck)), now, now))
+                     int(bool(can_api or ck)), int(bool(unfiltered)), now, now))
             except sqlite3.IntegrityError:
                 raise ValueError("An account with that email already exists.")
             self.db.execute("DELETE FROM whitelist WHERE email=?", (e,))
@@ -723,6 +738,9 @@ class AuthStore:
             can_code = bool(patch["can_code"]) if "can_code" in patch else bool(cur["can_code"])
             can_api = bool(patch["can_api"]) if "can_api" in patch else bool(cur["can_api"])
             disabled = bool(patch["disabled"]) if "disabled" in patch else bool(cur["disabled"])
+            unfiltered = bool(patch["can_unfiltered"]) if "can_unfiltered" in patch else bool(cur["can_unfiltered"])
+            if cur["is_admin"]:   # an admin has it through the role; what was granted to them is left as it was
+                unfiltered = bool(cur["can_unfiltered"])
             name = str(patch["name"]).strip()[:80] if "name" in patch else (cur["name"] or "")
             if actor_id and actor_id == uid:
                 if disabled:
@@ -734,8 +752,9 @@ class AuthStore:
                     raise ValueError("Keep at least one active admin account.")
             now = time.time()
             self.db.execute(
-                "UPDATE users SET name=?, is_admin=?, can_code=?, can_api=?, disabled=?, updated=? WHERE id=?",
-                (name, int(is_admin), int(can_code), int(can_api), int(disabled), now, uid))
+                "UPDATE users SET name=?, is_admin=?, can_code=?, can_api=?, can_unfiltered=?, disabled=?, updated=? "
+                "WHERE id=?",
+                (name, int(is_admin), int(can_code), int(can_api), int(unfiltered), int(disabled), now, uid))
             if disabled:
                 self.db.execute("UPDATE sessions SET revoked=1 WHERE user_id=?", (uid,))
         return self.get_user(uid)
@@ -824,6 +843,16 @@ class AuthStore:
         if api_u == "*":
             return True
         return isinstance(api_u, list) and e in {a.strip().lower() for a in api_u if isinstance(a, str)}
+
+    def role_can_unfiltered(self, email):
+        """The "Unfiltered content" permission: admins, and accounts it was granted to."""
+        e = normalize_email(email)
+        if not e:
+            return False
+        u = self.get_user_by_email(e)
+        if u is not None:
+            return (not u["disabled"]) and (u["can_unfiltered"] or self._cfg_unfiltered("*"))
+        return self.role_is_admin(e) or self._cfg_unfiltered(e)
 
     # -- identities (SSO)
     def user_identities(self, uid):
@@ -1048,6 +1077,12 @@ class AuthStore:
                 f"FROM sessions s JOIN users u ON u.id=s.user_id {clause} ORDER BY s.last_seen DESC LIMIT 200", args).fetchall()
         return [dict(r) for r in rows]
 
+    def session_email(self, sid):
+        with self.lock:
+            row = self.db.execute("SELECT u.email FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=?",
+                                  (sid,)).fetchone()
+        return row[0] if row else None
+
     def revoke_session(self, sid, *, user_id=None):
         with self.lock:
             if user_id:
@@ -1078,7 +1113,8 @@ class AuthStore:
         with self.lock:
             rows = self.db.execute("SELECT * FROM whitelist ORDER BY created DESC").fetchall()
         return [{"email": r["email"], "is_admin": bool(r["is_admin"]), "can_code": bool(r["can_code"]),
-                 "can_api": bool(r["can_api"]), "added_by": r["added_by"], "created": r["created"]} for r in rows]
+                 "can_api": bool(r["can_api"]),
+                 "can_unfiltered": bool(r["can_unfiltered"]), "added_by": r["added_by"], "created": r["created"]} for r in rows]
 
     def get_whitelist(self, email):
         e = normalize_email(email)
@@ -1089,17 +1125,21 @@ class AuthStore:
         if not r:
             return None
         return {"email": r["email"], "is_admin": bool(r["is_admin"]), "can_code": bool(r["can_code"]),
-                "can_api": bool(r["can_api"]), "added_by": r["added_by"], "created": r["created"]}
+                "can_api": bool(r["can_api"]),
+                 "can_unfiltered": bool(r["can_unfiltered"]), "added_by": r["added_by"], "created": r["created"]}
 
-    def add_whitelist(self, email, *, is_admin=False, can_code=False, can_api=False, added_by=None):
+    def add_whitelist(self, email, *, is_admin=False, can_code=False, can_api=False, can_unfiltered=False,
+                      added_by=None):
         e = normalize_email(email)
         if not e:
             raise ValueError("Enter a valid email address.")
         now = time.time()
         with self.lock:
             self.db.execute(
-                "INSERT OR REPLACE INTO whitelist(email, is_admin, can_code, can_api, added_by, created) VALUES(?,?,?,?,?,?)",
-                (e, int(bool(is_admin)), int(bool(can_code)), int(bool(can_api)), added_by, now))
+                "INSERT OR REPLACE INTO whitelist(email, is_admin, can_code, can_api, can_unfiltered, added_by, created) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (e, int(bool(is_admin)), int(bool(can_code)), int(bool(can_api)), int(bool(can_unfiltered)),
+                 added_by, now))
         return self.get_whitelist(e)
 
     def remove_whitelist(self, email):
@@ -1111,7 +1151,7 @@ class AuthStore:
 
     # -- invites & password resets
     def create_invite(self, *, purpose="invite", email=None, is_admin=False, can_code=False, can_api=False,
-                      created_by=None, expires_hours=168):
+                      created_by=None, expires_hours=168, can_unfiltered=False):
         if purpose not in ("invite", "reset"):
             raise ValueError("Invalid invite purpose.")
         locked = normalize_email(email) if email else None
@@ -1125,12 +1165,13 @@ class AuthStore:
         exp = now + max(1, min(24 * 30, int(expires_hours))) * 3600
         with self.lock:
             self.db.execute(
-                "INSERT INTO invites(token_hash, id, purpose, email, is_admin, can_code, can_api, created_by, created, expires_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO invites(token_hash, id, purpose, email, is_admin, can_code, can_api, can_unfiltered, "
+                "created_by, created, expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (_token_hash(raw), iid, purpose, locked, int(bool(is_admin)), int(bool(can_code)), int(bool(can_api)),
-                 created_by, now, exp))
+                 int(bool(can_unfiltered)), created_by, now, exp))
         return raw, {"id": iid, "purpose": purpose, "email": locked, "is_admin": bool(is_admin),
-                     "can_code": bool(can_code), "can_api": bool(can_api), "created_by": created_by,
+                     "can_code": bool(can_code), "can_api": bool(can_api),
+                     "can_unfiltered": bool(can_unfiltered), "created_by": created_by,
                      "created": now, "expires_at": exp}
 
     def lookup_invite(self, raw_token):
@@ -1143,6 +1184,7 @@ class AuthStore:
         return {
             "id": r["id"], "purpose": r["purpose"], "email": r["email"],
             "is_admin": bool(r["is_admin"]), "can_code": bool(r["can_code"]), "can_api": bool(r["can_api"]),
+            "can_unfiltered": bool(r["can_unfiltered"]),
             "created_by": r["created_by"], "created": r["created"], "expires_at": r["expires_at"],
         }
 
@@ -1163,10 +1205,11 @@ class AuthStore:
         now = time.time()
         with self.lock:
             rows = self.db.execute(
-                "SELECT id, purpose, email, is_admin, can_code, can_api, created_by, created, expires_at "
+                "SELECT id, purpose, email, is_admin, can_code, can_api, can_unfiltered, created_by, created, expires_at "
                 "FROM invites WHERE used_at IS NULL AND expires_at>? ORDER BY created DESC LIMIT 100", (now,)).fetchall()
         return [{"id": r["id"], "purpose": r["purpose"], "email": r["email"], "is_admin": bool(r["is_admin"]),
-                 "can_code": bool(r["can_code"]), "can_api": bool(r["can_api"]), "created_by": r["created_by"],
+                 "can_code": bool(r["can_code"]), "can_api": bool(r["can_api"]),
+                 "can_unfiltered": bool(r["can_unfiltered"]), "created_by": r["created_by"],
                  "created": r["created"], "expires_at": r["expires_at"]} for r in rows]
 
     def revoke_invite(self, iid):
@@ -1178,14 +1221,20 @@ class AuthStore:
 class AuthController:
     """Handles built-in auth HTTP routes, sessions, SSO callbacks, setup, and admin user management."""
 
-    def __init__(self, data_dir, cfg, *, tele=None, app_store=None, on_disable=None, on_delete_data=None, opener=None, setup_token_path=None):
+    def __init__(self, data_dir, cfg, *, tele=None, app_store=None, on_disable=None, on_delete_data=None,
+                 on_keep_data=None, on_signed_out=None, on_first_admin=None, opener=None, setup_token_path=None):
         self.cfg = cfg
         self.store = AuthStore(data_dir, cfg)
         self.tele = tele
         self.app_store = app_store
         self.on_disable = on_disable      # optional callback(email) when a user is disabled/deleted
         self.on_delete_data = on_delete_data  # optional callback(email): erase that account's chats, files, memories
-                                              # (only when an admin deletes with ?purge_data=1)
+                                              # (only when an admin deletes with ?purge_data=1); may return
+                                              # the stores it couldn't erase
+        self.on_keep_data = on_keep_data  # optional callback(email): set a removed account's kept data aside
+        self.on_signed_out = on_signed_out  # optional callback(email, keep=sid, session=sid): sessions were
+                                            # ended (all but keep, or only session), so end their pushes too
+        self.on_first_admin = on_first_admin  # optional callback(email): the first account was just made
         self.opener = opener              # injectable urllib opener for tests
         self.limiter = RateLimiter()
         self._oauth_lock = threading.Lock()
@@ -1197,6 +1246,10 @@ class AuthController:
 
     def needs_setup(self):
         return self.store.user_count() == 0
+
+    def _signed_out(self, email, *, keep=None, session=None):
+        if self.on_signed_out:
+            self.on_signed_out(email, keep=keep, session=session)
 
     def _ensure_setup_token(self):
         if self._setup_token:
@@ -1360,7 +1413,8 @@ class AuthController:
     def _roles(self, user):
         """The account with its effective roles (database flags, webui.json lists and "*" policies)."""
         e = user["email"]
-        return {**user, "is_admin": self.store.role_is_admin(e), "can_code": self.store.role_can_code(e)}
+        return {**user, "is_admin": self.store.role_is_admin(e), "can_code": self.store.role_can_code(e),
+                "can_unfiltered": self.store.role_can_unfiltered(e)}
 
     @staticmethod
     def _recent_strong(sess, window=access.FRESH_S):
@@ -1448,6 +1502,7 @@ class AuthController:
         if method == "POST" and path == "/api/auth/logout":
             if sess:
                 self.store.revoke_session(sess["id"], user_id=user["id"])
+                self._signed_out(user["email"], session=sess["id"])
                 if self.tele:
                     self.tele.activity(user["email"], "auth.logout", None, sess["id"])
             self._send_json_cookies(h, 200, {"ok": True}, cookies=self._clear_session_cookies(h))
@@ -1494,6 +1549,7 @@ class AuthController:
             except ValueError as e:
                 h._json(400, {"error": str(e)})
                 return True
+            self._signed_out(user["email"], keep=sess["id"] if sess else None)
             if self.tele:
                 self.tele.activity(user["email"], "auth.password_change", None, sess["id"] if sess else None)
             h._json(200, {"ok": True, "has_password": True})
@@ -1522,11 +1578,13 @@ class AuthController:
             if not ok:
                 h._json(404, {"error": "Session not found."})
                 return True
+            self._signed_out(user["email"], session=m.group(1))
             cookies = self._clear_session_cookies(h) if (sess and m.group(1) == sess["id"]) else None
             self._send_json_cookies(h, 200, {"ok": True, "self": bool(sess and m.group(1) == sess["id"])}, cookies=cookies)
             return True
         if method == "POST" and path == "/api/auth/sessions/revoke-others":
             n = self.store.revoke_other_sessions(user["id"], sess["id"] if sess else "")
+            self._signed_out(user["email"], keep=sess["id"] if sess else None)
             h._json(200, {"ok": True, "revoked": n})
             return True
         h._json(404, {"error": "Not found."})
@@ -1600,6 +1658,11 @@ class AuthController:
                 except ValueError:
                     pass
         self._clear_setup_token()
+        if self.on_first_admin:
+            try:
+                self.on_first_admin(email)
+            except Exception as e:  # noqa: BLE001  (the account exists; the move is retried at the next start)
+                sys.stderr.write(f"auth: couldn't move the existing chats to {email}: {type(e).__name__}: {e}\n")
         self._login_user(h, user, "password", extra_json={"next": "/"})
 
     def _api_login(self, h):
@@ -1919,6 +1982,7 @@ class AuthController:
                 self.store.unconsume_invite(token)
                 h._json(400, {"error": str(e)})
                 return
+            self._signed_out(user["email"])
             self._login_user(h, self.store.get_user(user["id"]), "password", extra_json={"next": "/"})
             return
 
@@ -1941,7 +2005,8 @@ class AuthController:
         try:
             user = self.store.create_user(
                 email, name=body.get("name") or "", password=password,
-                is_admin=inv["is_admin"], can_code=inv["can_code"], can_api=inv["can_api"])
+                is_admin=inv["is_admin"], can_code=inv["can_code"], can_api=inv["can_api"],
+                can_unfiltered=inv["can_unfiltered"])
         except ValueError as e:
             self.store.unconsume_invite(token)
             h._json(400, {"error": str(e)})
@@ -2069,7 +2134,7 @@ class AuthController:
                 return self._sso_error(h, f"This invite is for {inv['email']}, but your {prov.name} email is {email}.")
             user = self.store.create_user(
                 email, name=prof.get("name") or "", is_admin=inv["is_admin"],
-                can_code=inv["can_code"], can_api=inv["can_api"])
+                can_code=inv["can_code"], can_api=inv["can_api"], can_unfiltered=inv["can_unfiltered"])
             self.store.link_identity(user["id"], pid, prof["subject"], email, prof.get("username"))
             self.store.consume_invite(pending["invite"], email)
             return self._login_user(h, user, pid, redirect_to=pending["next"], extra_cookies=[clear_state])
@@ -2080,7 +2145,7 @@ class AuthController:
             user = self.store.create_user(
                 email, name=prof.get("name") or "",
                 is_admin=bool(wl and wl["is_admin"]), can_code=bool(wl and wl["can_code"]),
-                can_api=bool(wl and wl["can_api"]))
+                can_api=bool(wl and wl["can_api"]), can_unfiltered=bool(wl and wl["can_unfiltered"]))
             self.store.link_identity(user["id"], pid, prof["subject"], email, prof.get("username"))
             return self._login_user(h, user, pid, redirect_to=pending["next"], extra_cookies=[clear_state])
 
@@ -2146,6 +2211,7 @@ class AuthController:
                 entry = self.store.add_whitelist(
                     body.get("email"), is_admin=bool(body.get("is_admin")),
                     can_code=bool(body.get("can_code")), can_api=bool(body.get("can_api")),
+                    can_unfiltered=bool(body.get("can_unfiltered")),
                     added_by=user["email"])
             except ValueError as e:
                 h._json(400, {"error": str(e)})
@@ -2174,7 +2240,8 @@ class AuthController:
                 raw, meta = self.store.create_invite(
                     purpose="invite", email=body.get("email") or None,
                     is_admin=bool(body.get("is_admin")), can_code=bool(body.get("can_code")),
-                    can_api=bool(body.get("can_api")), created_by=user["email"], expires_hours=days * 24)
+                    can_api=bool(body.get("can_api")), can_unfiltered=bool(body.get("can_unfiltered")),
+                    created_by=user["email"], expires_hours=days * 24)
             except ValueError as e:
                 h._json(400, {"error": str(e)})
                 return True
@@ -2212,7 +2279,7 @@ class AuthController:
                 created = self.store.create_user(
                     email, name=body.get("name") or "", password=pw,
                     is_admin=bool(body.get("is_admin")), can_code=bool(body.get("can_code")),
-                    can_api=bool(body.get("can_api")))
+                    can_api=bool(body.get("can_api")), can_unfiltered=bool(body.get("can_unfiltered")))
             except ValueError as e:
                 h._json(400, {"error": str(e)})
                 return True
@@ -2238,8 +2305,11 @@ class AuthController:
                     return True
                 if (updated["disabled"] or ("can_api" in body and not updated["can_api"])) and self.on_disable:
                     self.on_disable(updated["email"])
+                if updated["disabled"]:
+                    self._signed_out(updated["email"])
                 if self.tele:
-                    changes = {k: updated[k] for k in ("name", "is_admin", "can_code", "can_api", "disabled") if k in body}
+                    changes = {k: updated[k] for k in ("name", "is_admin", "can_code", "can_api", "can_unfiltered", "disabled")
+                               if k in body}
                     self.tele.activity(user["email"], "auth.user_update",
                                        {"target": updated["email"], "changes": changes}, sess["id"] if sess else None)
                 h._json(200, updated)
@@ -2255,14 +2325,17 @@ class AuthController:
                     return True
                 if self.on_disable:
                     self.on_disable(gone_email)
-                purged = False
+                self._signed_out(gone_email)
+                purged, left = False, []
                 if (q.get("purge_data") or [""])[0] in ("1", "true") and self.on_delete_data:
-                    self.on_delete_data(gone_email)
+                    left = self.on_delete_data(gone_email) or []
                     purged = True
+                elif self.on_keep_data:
+                    self.on_keep_data(gone_email)
                 if self.tele:
                     self.tele.activity(user["email"], "auth.user_delete",
                                        {"target": gone_email, "purged_data": purged}, sess["id"] if sess else None)
-                h._json(200, {"ok": True})
+                h._json(200, {"ok": True, **({"not_erased": left} if left else {})})
                 return True
 
         m = re.match(r"^users/([A-Za-z0-9_-]+)/revoke-sessions$", sub)
@@ -2272,6 +2345,7 @@ class AuthController:
                 h._json(404, {"error": "Account not found."})
                 return True
             n = self.store.revoke_all_sessions(target["id"])
+            self._signed_out(target["email"])
             h._json(200, {"ok": True, "revoked": n})
             return True
 
@@ -2289,6 +2363,9 @@ class AuthController:
 
         m = re.match(r"^sessions/([a-f0-9]+)$", sub)
         if method == "DELETE" and m:
+            owner = self.store.session_email(m.group(1))
+            if owner:
+                self._signed_out(owner, session=m.group(1))
             if not self.store.revoke_session(m.group(1)):
                 h._json(404, {"error": "Session not found."})
                 return True
@@ -2322,6 +2399,7 @@ def main(argv=None):
     inv.add_argument("--admin", action="store_true")
     inv.add_argument("--code", action="store_true")
     inv.add_argument("--api", action="store_true")
+    inv.add_argument("--unfiltered", action="store_true")
     inv.add_argument("--days", type=int, default=7)
 
     rp = sub.add_parser("reset-password", help="Create a password reset link for an account")
@@ -2340,12 +2418,18 @@ def main(argv=None):
             pw2 = getpass.getpass("Confirm password: ")
             if pw != pw2:
                 sys.exit("Passwords don't match.")
+        first = st.user_count() == 0
         u = st.create_user(args.email, name=args.name, password=pw, is_admin=True, can_code=True, can_api=True)
         print(f"Created admin account: {u['email']} (id={u['id']})")
+        if first:
+            from shiel.accounts import account_data   # imports the app's stores, which this command otherwise needn't
+            account_data.claim_later(data_dir, u["email"])
+            print("Chats and files made with sign-in off move to this account when the server next starts.")
         return 0
     if args.cmd == "invite":
         raw, meta = st.create_invite(purpose="invite", email=args.email, is_admin=args.admin,
-                                     can_code=args.code, can_api=args.api, created_by="cli", expires_hours=args.days * 24)
+                                     can_code=args.code, can_api=args.api, can_unfiltered=args.unfiltered,
+                                     created_by="cli", expires_hours=args.days * 24)
         base = str(cfg.get("public_url") or f"http://{cfg.get('listen', '127.0.0.1')}:{cfg.get('port', 8090)}").rstrip("/")
         print(f"{base}/auth/invite/{raw}")
         return 0
@@ -2367,7 +2451,8 @@ def main(argv=None):
         return 0
     if args.cmd == "list-users":
         for u in st.list_users():
-            roles = [r for r, on in (("admin", u["is_admin"]), ("code", u["can_code"]), ("api", u["can_api"])) if on]
+            roles = [r for r, on in (("admin", u["is_admin"]), ("code", u["can_code"]), ("api", u["can_api"]),
+                                        ("unfiltered", u["can_unfiltered"])) if on]
             auths = (["password"] if u["has_password"] else []) + [i["provider"] for i in u["identities"]]
             status = "disabled" if u["disabled"] else "active"
             print(f"{u['email']}\t{status}\troles={','.join(roles) or '-'}\tauth={','.join(auths) or '-'}"

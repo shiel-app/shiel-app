@@ -76,7 +76,9 @@ class ApiProxy(unittest.TestCase):
     def setUpClass(cls):
         cls.up = ThreadingHTTPServer(("127.0.0.1", 0), FakeLlama)
         threading.Thread(target=cls.up.serve_forever, daemon=True).start()
-        cfg = {"upstream": "http://%s:%d" % cls.up.server_address, "models": MODELS}
+        with open(os.path.join(hermetic.DIR, "proxy-master-key"), "w") as f:
+            f.write("k\n")
+        cfg = {"upstream": "http://%s:%d" % cls.up.server_address, "models": MODELS, "api_key_path": f.name}
         cls.proxy = api_proxy.make_server("127.0.0.1", 0, cfg)
         threading.Thread(target=cls.proxy.serve_forever, daemon=True).start()
 
@@ -104,6 +106,17 @@ class ApiProxy(unittest.TestCase):
 
     def sent(self):
         return FakeLlama.seen[-1][1]
+
+    def test_no_key_reaches_nothing_but_health(self):
+        # many model servers check no key, and can pull and delete models: the proxy must not forward
+        for method, path in (("GET", "/api/tags"), ("POST", "/api/generate"), ("POST", "/api/pull"),
+                             ("DELETE", "/api/delete"), ("POST", "/v1/chat/completions/"), ("GET", "/slots"),
+                             ("GET", "/props"), ("GET", "/"), ("GET", "/lora-adapters"), ("GET", "/v1/models")):
+            for headers in ({"Authorization": ""}, {"Authorization": "Bearer wrong"}):
+                st, _, _ = self.call(method, path, {} if method != "GET" else None, headers=headers)
+                self.assertEqual(st, 401, (method, path))
+        self.assertEqual(FakeLlama.seen, [])
+        self.assertEqual(self.call("GET", "/health", headers={"Authorization": ""})[0], 200)
 
     def test_alias_becomes_base_model_with_adapter_on(self):
         st, _, _ = self.call("POST", "/v1/chat/completions", {"model": "qwen4-35b-a3b-unfiltered", "messages": []})

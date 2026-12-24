@@ -233,7 +233,16 @@ class WebUiHandsOutKeys(unittest.TestCase):
     def test_prune_at_start_drops_accounts_taken_out(self):
         self.keys.issue("guest@example.com")
         self.keys.issue("former@example.com")
-        self.assertEqual(self.keys.prune(server.has_own_api_key), ["former@example.com"])
+        with mock.patch.dict(server.CFG, {"api_key_viewers": ["owner@example.com"]}):
+            self.assertEqual(self.keys.prune(lambda e: api_keys.may_hold(e, server.CFG)), ["former@example.com"])
+
+    def test_an_admin_with_the_shared_key_keeps_the_key_code_mode_uses(self):
+        # it was deleted at every start and remade by Code mode seconds later, logging a revocation each time
+        self.keys.issue("owner@example.com")
+        with mock.patch.dict(server.CFG, {"api_users": [], "api_key_viewers": ["Owner@Example.com"]}):
+            self.assertEqual(self.keys.prune(lambda e: api_keys.may_hold(e, server.CFG)), [])
+            self.assertFalse(api_keys.may_hold("nobody@example.com", server.CFG))
+        self.assertIn("owner@example.com", self.keys.accounts())
 
 
 if __name__ == "__main__":

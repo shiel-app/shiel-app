@@ -305,6 +305,8 @@
   background: var(--fill-1); color: var(--ink-2); font: 500 var(--t-xs)/1.3 var(--font);
 }
 .reset-row { margin-top: calc(-1 * var(--s2)); }
+.no-filter { margin: 0 var(--s4); padding-block: var(--s3); }
+.img-pane .no-filter { margin: 0; }
 
 /* LoRAs in use: add picker on top, then one compact block per LoRA */
 .lora-active { display: grid; grid-template-columns: minmax(0, 1fr); margin-top: calc(-1 * var(--s2)); }

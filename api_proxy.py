@@ -21,9 +21,12 @@ off for the request, and left out while the size is unknown. A value already sen
 is kept. A broker reply whose SSE headers had to go out before a model was chosen (a model still loading)
 has no header.
 
-Keys: a request with llama-server's own key (admins) goes through as it is, and llama-server
-checks it. A request with an account key (shiel/accounts/api_keys.py, made in the web UI's Settings) has it
+Keys: every path needs a key, except GET /health and /v1/health (and a browser's keyless preflight for a
+model endpoint). A request without one is refused here and never forwarded, since many model servers check
+none. A request with llama-server's own key (admins, and Shiel's own server) goes through as it is. A request with an account key (shiel/accounts/api_keys.py, made in the web UI's Settings) has it
 swapped for llama-server's key here, and may only reach the model endpoints.
+An account key without the "Unfiltered content" permission (shiel/accounts/content_access.py) is refused any name or
+"lora" field that turns an adapter on (403), sends adapters at scale 0, and isn't listed the "-unfiltered" names.
 Token counts of each reply are recorded for the web UI's admin dashboard (shiel/ops/telemetry.py):
 source "api" for requests that came through Cloudflare (the public API), "code" for local
 ones (Qwen Code on this Mac), under the account whose key was used.
@@ -89,6 +92,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # runs with -I
 from shiel.accounts import api_keys  # noqa: E402  (per-account keys)
+from shiel.accounts import content_access  # noqa: E402  (who may use an Unfiltered adapter)
 import hostos  # noqa: E402  (config dir per OS)
 from shiel.ops import telemetry  # noqa: E402  (token usage for the admin dashboard)
 from shiel.code import code_web  # noqa: E402  (built-in web search MCP server for Code agents)
@@ -119,6 +123,7 @@ SKIP_RESPONSE = SKIP_REQUEST | {"server", "date"}
 CHAT_PATHS = ("/v1/chat/completions", "/chat/completions")
 CLIENT_POLL_S = 0.5   # how often a relay checks that its client is still connected (Handler._hangup_watch)
 CONTEXT_HEADER = "X-Shiel-Context-Size"   # context window in tokens, on /v1/chat/completions replies when known
+HEALTH_PATHS = ("/health", "/v1/health")   # the only paths that answer without a key
 MODEL_ENDPOINTS = {
     "/v1/chat/completions", "/chat/completions",
     "/v1/completions", "/completions",
@@ -448,6 +453,24 @@ def _omlx_lora_listing(reg):
     return []
 
 
+UNFILTERED_REFUSED = "This account can't use Unfiltered content. Your admin manages this."
+
+
+def _config_adapters(cfg):
+    """Whether any name in this proxy's config sets an adapter, so the upstream model has one."""
+    return any(isinstance(e, dict) and e.get("lora") for e in (cfg.get("models") or {}).values())
+
+
+def _drop_unfiltered(listing, cfg):
+    """Takes the names that turn an adapter on out of a /v1/models reply."""
+    models = cfg.get("models") or {}
+    for key, field in (("data", "id"), ("models", "name")):
+        if isinstance(listing, dict) and isinstance(listing.get(key), list):
+            listing[key] = [it for it in listing[key] if not (isinstance(it, dict) and (
+                content_access.unfiltered_name(it.get(field))
+                or content_access.adapter_on((models.get(it.get(field)) or {}).get("lora"))))]
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "shiel-api-proxy"
@@ -595,6 +618,7 @@ class Handler(BaseHTTPRequestHandler):
         self._meter = None
         self._account = None
         self._ctx_size = 0    # X-Shiel-Context-Size for this reply (chat completions only), 0 = unknown
+        self._locked = False  # an account key without Unfiltered content
         keys = getattr(self.server, "keys", None)
         key = caller_key(self.headers)
         master = _try_read_master_key(cfg)
@@ -620,6 +644,17 @@ class Handler(BaseHTTPRequestHandler):
             if master is None and broker is None:
                 return self._error(502, "The model server's key is missing on the host.", anthropic=anthropic)
 
+        # Everything else needs a valid key, whatever the path: many model servers take no key of their own
+        # and can pull and delete models. Only the health check is public.
+        if not self._account and not (self.command in ("GET", "HEAD") and path in HEALTH_PATHS):
+            if self.command == "OPTIONS" and (path in MODEL_ENDPOINTS or path == "/v1/models"):
+                # A browser's preflight carries no key. Passed on without any, so nothing is added for it.
+                headers = {k: v for k, v in self.headers.items()
+                           if k.lower() not in SKIP_REQUEST | {"authorization", "x-api-key"}}
+                return self._forward_http(cfg["upstream"], self.path, path, b"", headers)
+            if not (_constant_time_eq(key, master) if master is not None else self._keyless_ok()):
+                return self._error(401, "Invalid API Key.", anthropic=anthropic, kind="authentication_error")
+
         if self.command == "POST" and getattr(self.server, "tele", None) and path.startswith("/v1/"):
             self._meter = {"t0": time.time(), "model": None, "path": path, "tokens": None}
 
@@ -639,6 +674,13 @@ class Handler(BaseHTTPRequestHandler):
             if tracing.DIR and self.command == "POST" and (path in CHAT_PATHS or path == "/v1/messages"):
                 self._trace = tracing.start(path, doc, self.headers, anthropic)
 
+        self._locked = bool(self._account) and not content_access.allowed_from_disk(self._account)
+        if self._locked and self.command == "POST":
+            refusal = self._unfiltered_request(doc, cfg, broker)
+            if refusal:
+                return self._error(*refusal, anthropic=anthropic, kind="permission_error"
+                                   if refusal[0] == 403 else "invalid_request_error")
+
         if broker is not None:
             return self._proxy_with_broker(path, body, doc, cfg, key, master, broker, anthropic)
 
@@ -647,6 +689,8 @@ class Handler(BaseHTTPRequestHandler):
             new, err = rewrite_request(doc, cfg["models"], lora_mode(path))
             if err:
                 return self._error(400, err, anthropic=anthropic)
+            if self._locked and lora_mode(path) == "send" and ("lora" in new or _config_adapters(cfg)):
+                new = dict(new, lora=content_access.adapter_off())
             ghost = getattr(self.server, "guard", None)
             if ghost is not None and isinstance(new, dict):
                 gp = ghost.prepare(path, new, self.headers, cfg, cfg["upstream"],
@@ -658,7 +702,7 @@ class Handler(BaseHTTPRequestHandler):
             new, err = self._engine_adapt(path, new, cfg["upstream"], master if self._account else (key or master))
             if err:
                 return self._error(400, err, anthropic=anthropic)
-            if new is not doc:
+            if new is not doc or self._locked:   # locked: send exactly what was checked
                 body = json.dumps(new, ensure_ascii=False).encode()
             tracing.upstream(self._trace, new, ofilter)
             if ghost is not None:
@@ -674,6 +718,25 @@ class Handler(BaseHTTPRequestHandler):
         if body or self.command in ("POST", "PUT", "PATCH"):
             headers["Content-Length"] = str(len(body))
         self._forward_http(cfg["upstream"], self.path, path, body, headers, ofilter=ofilter)
+
+    def _unfiltered_request(self, doc, cfg, broker):
+        """(status, message) when a locked account's request asks for an adapter, else None."""
+        if not isinstance(doc, dict):
+            return 400, "Request body must be a JSON object."
+        name = doc.get("model") if isinstance(doc.get("model"), str) else ""
+        entry = (cfg.get("models") or {}).get(name)
+        lora = entry.get("lora") if isinstance(entry, dict) else None
+        if content_access.unfiltered_name(name) or content_access.adapter_on(doc.get("lora")) or content_access.adapter_on(lora):
+            return 403, UNFILTERED_REFUSED
+        if broker is not None:
+            registry = broker.registry
+            target = entry.get("model") if isinstance(entry, dict) and entry.get("model") else name
+            if content_access.adapter_on(registry.resolve(target)[1]):
+                return 403, UNFILTERED_REFUSED
+            head, sep, _ = target.rpartition(":")   # Radiance's "model:adapter"
+            if sep and registry.get_model(target) is None and registry.get_model(head) is not None:
+                return 403, UNFILTERED_REFUSED
+        return None
 
     def _handle_mcp(self, body, key, keys, master):
         """POST /mcp: the web search MCP server. An account key or the master key; nothing is forwarded."""
@@ -769,7 +832,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and clean_path == "/v1/models" and resp.status == 200:
                 data = resp.read()
                 try:
-                    data = json.dumps(add_aliases(json.loads(data), self.server.cfg["models"])).encode()
+                    listing = add_aliases(json.loads(data), self.server.cfg["models"])
+                    if self._locked:
+                        _drop_unfiltered(listing, self.server.cfg)
+                    data = json.dumps(listing).encode()
                 except ValueError:
                     pass
                 self._start(resp, length=len(data))
@@ -795,7 +861,7 @@ class Handler(BaseHTTPRequestHandler):
                     and not self.headers.get("Cf-Ray") and not self.headers.get("Cf-Connecting-Ip"))
 
     def _proxy_with_broker(self, path, body, doc, cfg, key, master, broker, anthropic):
-        if self.command in ("GET", "HEAD") and path in ("/health", "/v1/health"):
+        if self.command in ("GET", "HEAD") and path in HEALTH_PATHS:
             return self._json_response(200, {"status": "ok"})
 
         if self.command in ("GET", "HEAD") and path == "/v1/models":
@@ -903,6 +969,8 @@ class Handler(BaseHTTPRequestHandler):
                 continue
 
         add_aliases(listing, cfg.get("models") or {})
+        if self._locked:
+            _drop_unfiltered(listing, cfg)
         if self._account:   # an account sees only the provider models it may use
             listing["data"] = [it for it in listing["data"] if not (
                 isinstance(it, dict) and isinstance(it.get("shiel"), dict) and it["shiel"].get("provider")
@@ -940,6 +1008,11 @@ class Handler(BaseHTTPRequestHandler):
         spec_pre, lora_pre, resolved_pre = broker.registry.resolve(requested_model)
         if spec_pre is not None and self._provider_hidden(spec_pre):
             return self._error(403, "This model is for admins only.", anthropic=anthropic, kind="permission_error")
+        if self._locked and mode == "refuse" and isinstance(getattr(spec_pre, "lora", None), dict):
+            # llama-server ignores a per-request adapter here: one that is on by default can't be turned off
+            own = spec_pre.lora
+            if str(own.get("scale") or 0) not in ("0", "0.0") or content_access.adapter_on(own.get("default_lora")):
+                return self._error(403, UNFILTERED_REFUSED, anthropic=anthropic, kind="permission_error")
         if mode == "refuse" and "lora" not in new_doc and lora_pre:
             if any(isinstance(a, dict) and a.get("scale") for a in lora_pre):
                 return self._error(
@@ -966,6 +1039,8 @@ class Handler(BaseHTTPRequestHandler):
                 preserve_client_model = True
             else:
                 ofilter = None
+                if self._locked and mode == "send" and ("lora" in new_doc or _config_adapters(cfg)):
+                    new_doc = dict(new_doc, lora=content_access.adapter_off())
                 ghost = getattr(self.server, "guard", None)
                 if ghost is not None:
                     gp = ghost.prepare(path, new_doc, self.headers, cfg, cfg["upstream"], master)
@@ -1103,6 +1178,8 @@ class Handler(BaseHTTPRequestHandler):
                     fwd_doc["lora"] = lease.lora
                 elif isinstance(getattr(lease.spec, "lora", None), dict) and lease.spec.lora.get("default_lora") is not None:
                     fwd_doc["lora"] = lease.spec.lora["default_lora"]
+            if self._locked and mode == "send" and not remote and ("lora" in fwd_doc or getattr(lease.spec, "lora", None)):
+                fwd_doc["lora"] = content_access.adapter_off()   # over the model's and the alias's own defaults
             if mode == "send" and not remote and "lora" in fwd_doc and callable(getattr(broker, "route_lora", None)):
                 # Adapter id 0 means "the Unfiltered adapter": point it at the one picked in Admin.
                 fwd_doc["lora"] = broker.route_lora(lease, fwd_doc["lora"])

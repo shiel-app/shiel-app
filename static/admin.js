@@ -413,7 +413,7 @@
     const bits = [];
     if (d.target) bits.push(d.target);
     const ch = d.changes || {};
-    const names = { is_admin: "Admin", can_code: "Code", can_api: "API", disabled: "Disabled" };
+    const names = { is_admin: "Admin", can_code: "Code", can_api: "API", can_unfiltered: "Unfiltered content", disabled: "Disabled" };
     for (const [k, label] of Object.entries(names)) {
       if (k in ch) bits.push(`${label} ${ch[k] ? "on" : "off"}`);
     }
@@ -730,25 +730,91 @@
     const [lA, cA] = mk("is_admin", "Admin", false);
     const [lC, cC] = mk("can_code", "Code", !!opts.codeAll);
     const [lK, cK] = mk("can_api", "API", !!opts.apiAll);
-    wrap.append(lA, lC, lK);
+    const [lU, cU] = mk("can_unfiltered", "Unfiltered content", !!opts.unfilteredAll);
+    wrap.append(lA, lC, lK, lU);
     return {
       wrap,
       values: () => ({
         is_admin: cA.checked,
         ...(opts.codeAll ? {} : { can_code: cC.checked }),
         ...(opts.apiAll ? {} : { can_api: cK.checked }),
+        ...(opts.unfilteredAll ? {} : { can_unfiltered: cU.checked }),
       }),
       reset: () => {
         cA.checked = false;
         if (!opts.codeAll) cC.checked = false;
         if (!opts.apiAll) cK.checked = false;
+        if (!opts.unfilteredAll) cU.checked = false;
       },
     };
+  }
+
+  // Granting these gives power over other people or this computer, or lifts the content limits, so a single tap isn't enough
+  async function confirmGrant(field, email) {
+    const ask = {
+      is_admin: [`Make ${email} an admin? Admins can manage everyone's accounts, reset their passwords and change settings on this computer.`, "Make admin"],
+      can_code: [`Let ${email} use Code? Code mode can run commands on this computer.`, "Allow Code"],
+      can_unfiltered: [`Allow Unfiltered content for ${email}? They can use the Unfiltered adapter, turn off the image filter and see NSFW results on Civitai. Keep it off for anyone under 18.`, "Allow"],
+    }[field];
+    return !ask || Dialog.confirm(ask[0], { ok: ask[1] });
+  }
+
+  // Data with no account: made before sign-in was turned on, or kept when an account was removed
+  async function loadKeptData() {
+    let items = [];
+    try { items = (await adminReq("GET", "kept-data")).items || []; }
+    catch (e) { showAuthNotice(e.message, null, true); }
+    $("keptPanel").hidden = !items.length;
+    if (!items.length) return;
+    const nameOf = (k) => k.email ? `Data of ${k.email}` : "Chats and files from before sign-in was on";
+    const act = async (b, path, k, done) => {
+      b.disabled = true;
+      try {
+        const r = await adminReq("POST", path, { id: k.id });
+        const left = r.not_erased?.length ? ` Couldn't erase: ${r.not_erased.join(", ")}. Shiel tries again at its next start.` : "";
+        showAuthNotice(done + left, null, !!left);
+        await loadKeptData();
+      } catch (e) { showAuthNotice(e.message, null, true); b.disabled = false; }
+    };
+    table($("keptTable"), [
+      { label: "Data", cls: "first", cell: (k) => el("span", "auth-acct-email", nameOf(k)) },
+      { label: "Kept since", cls: "tnum", cell: (k) => (k.at ? ago(k.at) : "") },
+      {
+        label: "Actions",
+        cell: (k) => {
+          const g = el("div", "auth-actions");
+          if (k.can_restore) {
+            const add = el("button", "btn small", k.email ? "Restore" : "Add to my account");
+            add.type = "button";
+            add.addEventListener("click", async () => {
+              const who = k.email || "your account";
+              if (!await Dialog.confirm(`Add this data to ${who}? Nothing already in the account is replaced.`, { ok: "Restore" })) return;
+              await act(add, "kept-data/restore", k, `Restored the data to ${who}.`);
+            });
+            g.append(add);
+          } else {
+            g.append(el("span", "small-muted", `Create ${k.email} to restore`));
+          }
+          if (k.email) {
+            const gone = el("button", "btn-danger small", "Erase");
+            gone.type = "button";
+            gone.addEventListener("click", async () => {
+              if (!await Dialog.confirm(`Erase the data kept for ${k.email}? This cannot be undone.`, { ok: "Erase data", danger: true })) return;
+              await act(gone, "kept-data/erase", k, `Erased the data kept for ${k.email}.`);
+            });
+            g.append(gone);
+          }
+          return g;
+        },
+      },
+    ], items);
   }
 
   async function loadUsers() {
     const cfg = await configReady;
     const mode = cfg?.auth_mode || state.authMode || "local";
+    if (mode === "local") $("keptPanel").hidden = true;
+    else await loadKeptData();
     if (mode === "builtin") return loadBuiltinUsers();
     if (mode === "cloudflare") return loadCloudflareUsers();
     return loadLocalUsers();
@@ -778,14 +844,17 @@
     if (authBanner) showAuthNotice(authBanner.text, authBanner.copyUrl, authBanner.isError);
 
     const rolePill = (u, field, label) => {
-      const inherited = (field === "can_code" && d.policy.code_all) || (field === "can_api" && d.policy.api_all);
+      const byRole = field === "can_unfiltered" && u.is_admin;
+      const inherited = byRole || (field === "can_code" && d.policy.code_all) || (field === "can_api" && d.policy.api_all)
+        || (field === "can_unfiltered" && d.policy.unfiltered_all);
       const on = !!u[field];
       const b = el("button", "pill auth-role" + (on ? " on" : "") + (inherited ? " inherited" : ""), label);
       b.type = "button";
       b.setAttribute("aria-pressed", String(on));
       if (inherited) {
         b.disabled = true;
-        b.title = `${label} is enabled for everyone under Access policy.`;
+        if (byRole) b.setAttribute("aria-label", `${label}: admins always have it`);
+        else b.title = `${label} is enabled for everyone under Access policy.`;
       } else if (field === "is_admin" && u.email === d.self_email) {
         b.disabled = true;
         b.title = "You can't remove your own admin access.";
@@ -794,6 +863,7 @@
         b.title = "Keep at least one admin account.";
       }
       b.addEventListener("click", async () => {
+        if (!on && !await confirmGrant(field, u.email)) return;
         b.disabled = true;
         try {
           await adminReq("PUT", `accounts/${encodeURIComponent(u.email)}`, { [field]: !on });
@@ -829,8 +899,9 @@
         {
           label: "Permissions",
           cell: (u) => {
-            const g = el("div", "auth-tags");
-            g.append(rolePill(u, "is_admin", "Admin"), rolePill(u, "can_code", "Code"), rolePill(u, "can_api", "API"));
+            const g = el("div", "auth-tags auth-perms");
+            g.append(rolePill(u, "is_admin", "Admin"), rolePill(u, "can_code", "Code"), rolePill(u, "can_api", "API"),
+              rolePill(u, "can_unfiltered", "Unfiltered content"));
             return g;
           },
         },
@@ -895,7 +966,7 @@
     addSec.append(el("h3", "auth-sub-title", "Assign roles by email"));
     const addForm = el("form", "auth-inline-form");
     const addEmail = el("input", "input"); addEmail.type = "email"; addEmail.placeholder = "person@example.com"; addEmail.required = true;
-    const addRoles = makeRoleChecks({ codeAll: d.policy.code_all, apiAll: d.policy.api_all });
+    const addRoles = makeRoleChecks({ codeAll: d.policy.code_all, apiAll: d.policy.api_all, unfilteredAll: d.policy.unfiltered_all });
     const addBtn = el("button", "btn btn-primary small", "Assign roles"); addBtn.type = "submit";
     const addRow = el("div", "auth-form-row"); addRow.append(addEmail, addBtn);
     addForm.append(addRow, addRoles.wrap);
@@ -910,7 +981,7 @@
         await loadCloudflareUsers();
       } catch (err) { showAuthNotice(err.message, null, true); addBtn.disabled = false; }
     });
-    addSec.append(addForm, el("p", "field-hint", "Cloudflare Access decides who can sign in at all. Use this form to pre-assign Admin, Code, or API access for an email address."));
+    addSec.append(addForm, el("p", "field-hint", "Cloudflare Access decides who can sign in at all. Use this form to pre-assign Admin, Code, API, or Unfiltered content access for an email address."));
     onb.append(addSec);
 
     // Right tile: Wildcard access policy
@@ -967,7 +1038,11 @@
       const b = el("button", "pill auth-role" + (on ? " on" : ""), label);
       b.type = "button";
       b.setAttribute("aria-pressed", String(on));
-      if (field === "is_admin" && u.id === d.self_id) {
+      if (field === "can_unfiltered" && u.is_admin) {
+        b.disabled = true;
+        b.classList.add("inherited");
+        b.setAttribute("aria-label", `${label}: admins always have it`);
+      } else if (field === "is_admin" && u.id === d.self_id) {
         b.disabled = true;
         b.title = "You can't remove your own admin access.";
       } else if (field === "is_admin" && on && !u.disabled && activeAdmins <= 1) {
@@ -975,6 +1050,7 @@
         b.title = "Keep at least one active admin account.";
       }
       b.addEventListener("click", async () => {
+        if (!on && !await confirmGrant(field, u.email)) return;
         b.disabled = true;
         try {
           await authReq("PUT", `users/${encodeURIComponent(u.id)}`, { [field]: !on });
@@ -1015,8 +1091,9 @@
         {
           label: "Permissions",
           cell: (u) => {
-            const g = el("div", "auth-tags");
-            g.append(rolePill(u, "is_admin", "Admin"), rolePill(u, "can_code", "Code"), rolePill(u, "can_api", "API"));
+            const g = el("div", "auth-tags auth-perms");
+            g.append(rolePill(u, "is_admin", "Admin"), rolePill(u, "can_code", "Code"), rolePill(u, "can_api", "API"),
+              rolePill(u, "can_unfiltered", "Unfiltered content"));
             return g;
           },
         },
@@ -1086,12 +1163,14 @@
               const delBtn = el("button", "btn-danger small", "Delete");
               delBtn.type = "button";
               delBtn.addEventListener("click", async () => {
-                if (!await Dialog.confirm(`Delete account ${u.email}? Their sign-in access and sessions will be removed immediately. Their chats, files and memories stay under this email, and anyone who later signs up with it will see them.`, { ok: "Delete", danger: true })) return;
-                const purge = await Dialog.confirm(`Also erase ${u.email}'s chats, files, memories and settings? This cannot be undone.`, { ok: "Erase data", cancel: "Keep data", danger: true });
+                if (!await Dialog.confirm(`Delete account ${u.email}? Their sign-in access and sessions will be removed immediately.`, { ok: "Delete", danger: true })) return;
+                const purge = await Dialog.confirm(`Also erase ${u.email}'s data? This deletes their chats, files, memories, images, connectors, Code sessions and repos Shiel cloned for them alone, and cannot be undone. A vault folder they connected themselves stays on disk, as do project folders and Git branches. If you keep the data, a new account with this email starts empty and you can restore it here.`, { ok: "Erase data", cancel: "Keep data", danger: true });
                 delBtn.disabled = true;
                 try {
-                  await authReq("DELETE", `users/${encodeURIComponent(u.id)}${purge ? "?purge_data=1" : ""}`);
-                  showAuthNotice(`Deleted account ${u.email}.`);
+                  const r = await authReq("DELETE", `users/${encodeURIComponent(u.id)}${purge ? "?purge_data=1" : ""}`);
+                  const left = r?.not_erased?.length ? ` Couldn't erase: ${r.not_erased.join(", ")}. Shiel tries again at its next start.` : "";
+                  showAuthNotice(`Deleted account ${u.email}.${left}`, null, !!left);
+                  await loadKeptData();
                   await loadBuiltinUsers();
                 } catch (e) { showAuthNotice(e.message, null, true); delBtn.disabled = false; }
               });
@@ -1212,7 +1291,7 @@
       for (const w of d.whitelist) {
         const li = el("li");
         const left = el("div", "auth-list-meta");
-        const roles = [w.is_admin && "Admin", w.can_code && "Code", w.can_api && "API"].filter(Boolean).join(", ");
+        const roles = [w.is_admin && "Admin", w.can_code && "Code", w.can_api && "API", w.can_unfiltered && "Unfiltered content"].filter(Boolean).join(", ");
         left.append(el("span", "auth-acct-email", w.email), el("span", "small-muted", roles || "Standard account"));
         const rem = el("button", "btn-quiet small", "Remove"); rem.type = "button";
         rem.addEventListener("click", async () => {

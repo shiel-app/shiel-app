@@ -63,6 +63,67 @@ class Helpers(unittest.TestCase):
         self.assertTrue(telemetry.is_admin(None, {"require_access": False}))
 
 
+class SpeedFrom(unittest.TestCase):
+    LLAMA = {"choices": [], "timings": {"cache_n": 20, "prompt_n": 4, "prompt_ms": 80.0, "prompt_per_second": 50.0,
+                                        "predicted_n": 7, "predicted_per_second": 31.5}}
+    OMLX = {"choices": [], "usage": {"prompt_tokens": 24, "completion_tokens": 7, "total_tokens": 31,
+                                     "prompt_tokens_details": {"cached_tokens": 20},
+                                     "time_to_first_token": 0.35, "prompt_eval_duration": 0.3,
+                                     "generation_duration": 0.2, "prompt_tokens_per_second": 13.3,
+                                     "generation_tokens_per_second": 35.0}}
+
+    def test_llama_timings(self):
+        self.assertEqual(telemetry.speed_from(self.LLAMA),
+                         {"gen_tps": 31.5, "prompt_tps": 50.0, "ttft_s": 0.08, "cached": 20, "prompt_n": 4})
+
+    def test_omlx_final_stream_chunk_and_non_streaming(self):
+        want = {"gen_tps": 35.0, "prompt_tps": 13.3, "ttft_s": 0.35, "cached": 20, "prompt_n": 4}
+        self.assertEqual(telemetry.speed_from(self.OMLX), want)
+        full = {"choices": [{"message": {"content": "hi"}}], "usage": self.OMLX["usage"]}
+        self.assertEqual(telemetry.speed_from(full), want)
+
+    def test_missing_and_zero_fields(self):
+        u = dict(self.OMLX["usage"])
+        del u["generation_tokens_per_second"], u["time_to_first_token"]
+        sp = telemetry.speed_from({"usage": u})
+        self.assertNotIn("gen_tps", sp)
+        self.assertEqual(sp["ttft_s"], 0.3)     # falls back to prompt_eval_duration
+        self.assertEqual(telemetry.speed_from({"usage": {"prompt_tokens": 0, "completion_tokens": 0}}), {})
+        self.assertEqual(telemetry.speed_from({"usage": {"generation_tokens_per_second": "x"}}), {})
+        self.assertEqual(telemetry.speed_from({"choices": []}), {})
+        self.assertEqual(telemetry.speed_from(None), {})
+
+    def test_timings_win_over_usage(self):
+        both = {**self.LLAMA, "usage": self.OMLX["usage"]}
+        self.assertEqual(telemetry.speed_from(both)["gen_tps"], 31.5)
+
+    def test_server_job_reads_omlx_tps(self):
+        import re
+        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server.py")).read()
+        self.assertRegex(src, r"telemetry\.speed_from\(j\)")
+        self.assertIsNone(re.search(r'j\.get\("timings"\)', src))
+
+    def test_engine_bench_reads_omlx_usage(self):
+        import engine_bench
+        body = json.dumps({"choices": [{"message": {"content": "hello there"}}], "usage": self.OMLX["usage"]}).encode()
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        r = engine_bench._measure_chat_completion(f"http://127.0.0.1:{srv.server_address[1]}", "m", "hi", 8)
+        self.assertEqual(r, {"prefill_tok_s": 13.3, "decode_tok_s": 35.0, "ttft_ms": 350.0})
+
+
 class Store(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -142,8 +203,11 @@ class ProxyMetering(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.up = ThreadingHTTPServer(("127.0.0.1", 0), FakeLlama)
         threading.Thread(target=self.up.serve_forever, daemon=True).start()
+        key = os.path.join(self.dir.name, "api-key")
+        with open(key, "w") as f:
+            f.write("k\n")
         self.proxy = api_proxy.make_server("127.0.0.1", 0, {"upstream": "http://%s:%d" % self.up.server_address,
-                                                            "models": {}})
+                                                            "models": {}, "api_key_path": key})
         self.proxy.tele = telemetry.Telemetry(os.path.join(self.dir.name, "t.db"))
         threading.Thread(target=self.proxy.serve_forever, daemon=True).start()
 
@@ -156,7 +220,7 @@ class ProxyMetering(unittest.TestCase):
     def post(self, body, headers=None):
         c = http.client.HTTPConnection(*self.proxy.server_address, timeout=10)
         c.request("POST", "/v1/chat/completions", body=json.dumps(body),
-                  headers={"Content-Type": "application/json", **(headers or {})})
+                  headers={"Content-Type": "application/json", "Authorization": "Bearer k", **(headers or {})})
         r = c.getresponse()
         r.read()
         c.close()

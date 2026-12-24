@@ -1203,7 +1203,8 @@
       else if (models.length > 1) {
         const box = el("div", "field");
         box.append(el("span", "field-label", "Models"),
-          el("p", "field-hint", "The same model under different names: pick one in your tool. Names that turn on an adapter, like -unfiltered, work with OpenAI-API tools such as Qwen Code, Cursor, and Cline, not with Claude Code."));
+          el("p", "field-hint", "The same model under different names: pick one in your tool." + (models.some((m) => /-unfiltered$/.test(m))
+            ? " Names that turn on an adapter, like -unfiltered, work with OpenAI-API tools such as Qwen Code, Cursor, and Cline, not with Claude Code." : "")));
         for (const m of models) {
           const row = el("div", "copy-row");
           const c = el("button", "btn-quiet", "Copy"); c.type = "button"; c.setAttribute("aria-label", `Copy ${m}`);
@@ -1469,12 +1470,12 @@
         };
         vaultPainters.add(paintDocs); paintDocs();
         groups.append(
-          group("info", "Personal info", "Name, unfiltered adapter, what Shiel knows about you, and your instructions", [field("Name", null, nm), lora, docs]),
+          group("info", "Personal info", "Name, what Shiel knows about you, and your instructions", [field("Name", null, nm), lora, docs]),
           group("knowledge", "Knowledge", "Notes and documents Shiel reads in every chat", knowledgeFields(p, true)),
           group("memory", "Memory", "What Shiel remembers across chats, and what it suggests remembering", memoryFields(p, true)));
       } else {
         groups.append(
-          group("info", "Personal info", "Name, unfiltered adapter, what Shiel knows about you, and your instructions", [field("Name", null, nm), lora,
+          group("info", "Personal info", "Name, what Shiel knows about you, and your instructions", [field("Name", null, nm), lora,
             field("What should Shiel know about you?", "Shiel reads this at the start of every chat with this profile.", about),
             field("Instructions", "Tone, length, format, anything Shiel should always or never do.", instr)]),
           group("knowledge", "Knowledge", "Notes and documents Shiel reads in every chat", knowledgeFields(p)),

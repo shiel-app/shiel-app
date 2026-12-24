@@ -346,6 +346,7 @@
     if (started) return;
     started = true;
     delete panelNote.dataset.failed; panelNote.hidden = !!ctl.controls;
+    delete document.body.dataset.imgNoModel;
     try {
       cfg = await api("GET", "/api/image/config");
     } catch (e) {
@@ -353,8 +354,13 @@
       panelNote.dataset.failed = "1"; panelNote.hidden = true;   // the stage area says what went wrong
       createEl.innerHTML = "";
       if (/no image model is installed/i.test(e.message || "")) {
-        createEl.append(h("div", { class: "img-empty" }, h("h2", { class: "title", text: "No image model yet" }),
-          h("p", { text: "Image mode needs an image model on this computer. Run shiel setup (or open setup from Shiel Desktop) and choose one, then come back." }),
+        // nothing to set yet: the settings panel goes too (sidepanel.js reads this)
+        document.body.dataset.imgNoModel = "1";
+        const who = await api("GET", "/api/config").catch(() => ({}));
+        const member = who.auth_mode && who.auth_mode !== "local" && !who.admin;
+        createEl.append(h("div", { class: "img-empty img-failed" }, h("h2", { class: "title", text: "No image model yet" }),
+          h("p", { text: member ? "Image mode needs an image model. Ask the person who runs Shiel to add one, then come back."
+            : "Image mode needs an image model on this computer. Run shiel setup (or open setup from Shiel Desktop) and choose one, then come back." }),
           h("button", { type: "button", class: "btn-ground", onclick: () => start() }, "Check again")));
         return;
       }
@@ -416,7 +422,7 @@
     // prompt
     const prompt = h("textarea", { class: "img-prompt", rows: 2, "aria-label": "Prompt", spellcheck: natural ? "true" : "false",
       placeholder: natural ? "Describe the image you want to generate"
-        : "1girl, café window, afternoon light, coffee cup, book" });
+        : "café window, afternoon light, coffee cup, open book" });
     // the prompt sits on the drafting table, right under the preview window
     stage.insertBefore(h("div", { class: "stage-prompt" }, prompt), stage.querySelector(".stage-meta"));
     prompt.value = s.prompt || "";
@@ -466,7 +472,11 @@
     neg.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); generate(); } });
     trackSelection(neg);
     const qt = toggle("Add quality tags", `Appends “${cfg.quality_tags}”`, () => s.quality_tags, (v) => (s.quality_tags = v));
-    const sfw = toggle("Filter explicit content", "Adds “nsfw” to the negative prompt", () => s.sfw, (v) => (s.sfw = v), "sfw-row");
+    // without the "Unfiltered content" permission the filter stays on (the server enforces it)
+    const locked = cfg.unfiltered === false;
+    const sfw = toggle("Filter explicit content", locked ? "Your admin manages this" : "Adds “nsfw” to the negative prompt",
+      () => locked || s.sfw, (v) => (s.sfw = v), "sfw-row");
+    if (locked) sfw.el.querySelector("input").disabled = true;
     const reset = h("button", { type: "button", class: "link", onclick: () => {
       Object.assign(s, pick(m.defaults, PER_MODEL.filter((k) => k !== "loras")), { fixedSeed: false }); save(); syncControls(); toast(`Settings reset to ${m.name}’s defaults.`);
     } }, "Reset to defaults");
@@ -568,7 +578,9 @@
     // the controls tile: prompt first, settings under it, Generate pinned to its foot
     const controls = h("section", { class: "img-controls", "aria-label": "Prompt and settings" },
       h("div", { class: "ctl-body" },
-        hook("settingsTop"), characters, model, settings, loras),
+        hook("settingsTop"), characters, model,
+        m.sfw_filter ? null : h("p", { class: "field-hint no-filter", text: "This model has no content filter." }),
+        settings, loras),
       h("div", { class: "ctl-foot" },
         h("div", { class: "gen-row" }, h("span", { class: "count-wrap" }, countBtn), genBtn),
         eta));
@@ -1641,7 +1653,8 @@
       addBtn.disabled = false;
     } }, src, addBtn);
     const q = h("input", { type: "search", class: "input", placeholder: "Or search Civitai for a character, style, or look", "aria-label": "Search Civitai", value: civ.q });
-    const nsfw = h("label", { class: "civ-nsfw" }, h("input", { type: "checkbox", class: "switch", checked: civ.nsfw || null, onchange: (e) => { civ.nsfw = e.target.checked; } }), "Include NSFW results");
+    if (cfg.unfiltered === false) civ.nsfw = false;
+    const nsfw = cfg.unfiltered === false ? null : h("label", { class: "civ-nsfw" }, h("input", { type: "checkbox", class: "switch", checked: civ.nsfw || null, onchange: (e) => { civ.nsfw = e.target.checked; } }), "Include NSFW results");
     const searchForm = h("form", { class: "civ-search", onsubmit: (e) => { e.preventDefault(); search(q.value); } }, q, h("button", { type: "submit", class: "btn" }, "Search"), nsfw);
     const installed = h("ul", { class: "lora-installed" });
     const fam = mdl().lora_family, famLabel = mdl().lora_label || "";

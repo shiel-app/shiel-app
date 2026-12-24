@@ -376,8 +376,48 @@ class Notifier:
         with self.cond:
             return any(now - t < PRESENCE_S for t in (self.presence.get(owner) or {}).values())
 
+    # -- accounts
+    def move_owner(self, old, new):
+        """Gives old's notifications, devices and Code sessions to new (keeping what new has)."""
+        with self.cond:
+            items = self.items.pop(old, None)
+            if items:
+                self.items[new] = {**items, **self.items.get(new, {})}
+            subs = self.subs.pop(old, None)
+            if subs:
+                mine = self.subs.get(new, [])
+                have = {s["endpoint"] for s in mine}
+                self.subs[new] = ([s for s in subs if s["endpoint"] not in have] + mine)[-MAX_SUBS:]
+            for sid, who in list(self.code_owners.items()):
+                if who == old:
+                    self.code_owners[sid] = new
+            self.presence.pop(old, None)
+            self._save_subs()
+        self._save_soon()
+
+    def forget_owner(self, owner):
+        with self.cond:
+            self.items.pop(owner, None)
+            self.subs.pop(owner, None)
+            self.presence.pop(owner, None)
+            for sid in [s for s, who in self.code_owners.items() if who == owner]:
+                del self.code_owners[sid]
+            self._save_subs()
+        self._save_soon()
+
+    def drop_subscriptions(self, owner, *, keep_session=None, session=None):
+        """Stops pushes to devices that were signed out: all of the account's but keep_session's, or
+        only session's."""
+        with self.cond:
+            subs = self.subs.get(owner, [])
+            left = [s for s in subs if (s.get("session") != session if session else
+                                        bool(keep_session) and s.get("session") == keep_session)]
+            if len(left) != len(subs):
+                self.subs[owner] = left
+                self._save_subs()
+
     # -- subscriptions
-    def subscribe(self, owner, sub, device, prefs, origin):
+    def subscribe(self, owner, sub, device, prefs, origin, session=None):
         if not isinstance(sub, dict):
             raise ValueError("No subscription.")
         endpoint = sub.get("endpoint")
@@ -394,6 +434,8 @@ class Notifier:
                "device": str(device or "")[:80], "origin": origin,
                "prefs": push_prefs(prefs),
                "created": int(time.time())}
+        if session:
+            rec["session"] = session      # the sign-in it came from, so signing that out ends the pushes
         with self.cond:
             subs = [s for s in self.subs.get(owner, []) if s["endpoint"] != endpoint]
             subs.append(rec)
@@ -532,7 +574,8 @@ def handle(h, method, path, query, owner, n, read_json):
         host = h.headers.get("Host") or ""
         origin = f"https://{host}" if host and not host.startswith(("127.", "localhost")) else None
         try:
-            return h._json(200, n.subscribe(owner, b.get("subscription"), b.get("device"), b.get("prefs"), origin)) or True
+            return h._json(200, n.subscribe(owner, b.get("subscription"), b.get("device"), b.get("prefs"), origin,
+                                            (getattr(h, "_auth_session", None) or {}).get("id"))) or True
         except ValueError as e:
             return h._json(400, {"error": str(e)}) or True
     if method == "POST" and path == "/api/push/unsubscribe":

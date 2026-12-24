@@ -29,6 +29,8 @@ os.environ.update({
     # it would use the real data/ and jobs/ next to server.py
     "SHIEL_DATA_DIR": os.path.join(DIR, "data"),
     "SHIEL_JOBS_DIR": os.path.join(DIR, "jobs"),
+    # Rewind's safety copies would otherwise land in the real home folder
+    "SHIEL_REWIND_COPIES": os.path.join(DIR, "rewind-copies"),
 })
 for k in [k for k in os.environ if k.startswith("QWEN4_")] + ["SHIEL_GITHUB_TOKEN"]:
     os.environ.pop(k, None)   # names from before the rename, and a real token

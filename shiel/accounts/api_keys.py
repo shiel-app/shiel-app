@@ -174,6 +174,20 @@ class KeyFile:
                 self._write(doc)
         return gone
 
+    def rename(self, old, new):
+        """Gives old's keys to new, unless new has its own."""
+        old, new = _norm(old), _norm(new)
+        with self._lock:
+            doc = self._read()
+            moved = False
+            for part in (doc["accounts"], doc.get("internal")):
+                if isinstance(part, dict) and old in part and new not in part:
+                    part[new] = part.pop(old)
+                    moved = True
+            if moved:
+                self._write(doc)
+        return moved
+
     def prune(self, keep):
         """Deletes the keys of accounts keep(email) says no to. Returns the emails removed."""
         with self._lock:

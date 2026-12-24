@@ -23,6 +23,8 @@ Standard library only. Config: ~/.config/shiel/webui.json
     "api_key_viewers": ["you@example.com"],        (optional) accounts shown llama-server's own key in Settings
     "api_users": "*",                              (optional) "*" or a list: accounts given a model API key
                                                    of their own (api_proxy.py swaps it for the real one)
+    "unfiltered_users": ["you@example.com"],       (optional) "*" or a list: accounts besides admins with
+                                                   "Unfiltered content" (shiel/accounts/content_access.py)
     "api_models_from": "http://127.0.0.1:8081"     (optional) where Settings lists model names (api_proxy.py)
   }
 
@@ -111,6 +113,7 @@ from shiel.chat import generated_files  # noqa: E402
 from shiel.chat import tools  # noqa: E402  (web_search / fetch_url; needs the venv)
 from shiel.chat import media  # noqa: E402
 from shiel.chat import store  # noqa: E402
+from shiel.accounts import content_access  # noqa: E402  (the "Unfiltered content" permission)
 from shiel.chat import profiles  # noqa: E402  (Normal / Unfiltered / ...: instructions, knowledge, memory per profile)
 from shiel.chat import vault as obsidian  # noqa: E402
 from shiel.chat import profile_vault  # noqa: E402  (profile information as Markdown in the Obsidian vault)
@@ -122,6 +125,7 @@ from shiel.accounts import admin  # noqa: E402  (admin dashboard routes)
 from shiel.ops import sysstats  # noqa: E402  (computer telemetry for the admin System tab)
 from shiel.accounts import access  # noqa: E402  (loopback or remote? and the remote Code gate)
 from shiel.accounts import api_keys  # noqa: E402  (per-account model API keys)
+from shiel.accounts import account_data  # noqa: E402  (move or erase everything an account keeps)
 from shiel.chat import compaction  # noqa: E402  (long chats: older turns folded into a summary)
 from shiel.chat import modes  # noqa: E402  (Fast / Balanced / Quality: a mode -> model, thinking, sampling)
 from shiel.chat import answer_check  # noqa: E402  (Quality: review the draft answer, then fix what it finds)
@@ -396,6 +400,8 @@ def _models_for(payload, email):
     """payload (from _models_payload) without the provider models this account may not use (admins see all)."""
     out = dict(payload)
     out["models"] = [m for m in payload["models"] if _provider_visible(m, email)]
+    if not content_access.allowed(store.owner_key(email)):
+        out["models"] = [{**m, "lora": False} for m in out["models"]]
     out["multi_model"] = len(out["models"]) > 1
     return out
 
@@ -620,18 +626,26 @@ def _account_exists(email):
 IMPORTER = importer.Importer(STORE, CONN, DATA_DIR, lambda email: telemetry.is_admin(email, CFG), ingest=media.ingest,
                              account_exists=lambda email: _account_exists(email))
 
+class _ReplyJobs:
+    """What account_data needs of the chat replies, which live further down this file."""
+
+    def cancel(self, owner):
+        cancel_chat_jobs(owner)
+
+    def purge(self, owner):
+        purge_chat_jobs(owner)
+
+    def move(self, old, new):
+        move_chat_jobs(old, new)
+
+
+ACCOUNTS = account_data.AccountData(STORE, DATA_DIR, tele=TELE, notifier=NOTIFY, api_keys=API_KEYS,
+                                    jobs=_ReplyJobs(), importer=IMPORTER)
+
+
 def _purge_account_data(email):
-    """Erases a deleted account's chats, files, memories, proposals, routines, to-dos, settings and
-    install log (admin delete with purge_data). The Obsidian vault folder on disk is left alone."""
-    owner = store.owner_key(email)
-    with STORE.lock:
-        STORE.delete_all_chats(owner)
-        STORE.delete_routines_and_todos(owner)
-        for table in ("settings", "files", "memories", "proposals", "vaults", "code_installs"):
-            STORE.db.execute(f"DELETE FROM {table} WHERE owner=?", (owner,))
-    shutil.rmtree(os.path.join(STORE.files_dir, hashlib.sha256(owner.encode()).hexdigest()[:20]),
-                  ignore_errors=True)
-    purge_chat_jobs(owner)
+    """Erases everything a deleted account kept (admin delete with purge_data). Returns what couldn't be."""
+    return ACCOUNTS.purge(email)
 
 
 AUTH_MODE = auth.auth_mode(CFG)
@@ -644,11 +658,15 @@ if AUTH_MODE == "cloudflare":
         sys.exit("Cloudflare Access auth is enabled but cf_team_domain / cf_aud are missing in " + CONFIG_PATH)
 elif AUTH_MODE == "builtin":
     AUTH = auth.AuthController(DATA_DIR, CFG, tele=TELE, app_store=STORE, on_disable=API_KEYS.revoke,
-                               on_delete_data=_purge_account_data)
+                               on_delete_data=_purge_account_data, on_keep_data=ACCOUNTS.retire,
+                               on_signed_out=lambda email, keep=None, session=None: NOTIFY.drop_subscriptions(
+                                   store.owner_key(email), keep_session=keep, session=session),
+                               on_first_admin=ACCOUNTS.claim_local)
     telemetry.set_admin_check(AUTH.store.role_is_admin)
     codemode.set_allowed_check(AUTH.store.role_can_code)
     api_keys.set_allowed_check(AUTH.store.role_can_api)
     codemode.set_strong_check(AUTH.strong_check)
+content_access.configure(CFG, AUTH.store.role_can_unfiltered if AUTH else None)
 
 
 # ---------------------------------------------------------------- upstream
@@ -741,17 +759,39 @@ def lora_loaded():
     return _probe_lora_upstream(timeout=3)
 
 
+def for_account(owner, settings):
+    """Settings as this account may use them (shiel/accounts/content_access.py)."""
+    return settings if content_access.allowed(owner) else content_access.mask_settings(settings)
+
+
+def restrict_request(account, body):
+    """A model request from an account without Unfiltered content: the adapter off, whatever it asked for."""
+    if content_access.allowed(account):
+        return body
+    body = dict(body)
+    sent = body.pop("lora", None) is not None
+    loaded = lora_loaded()    # also says which server this is
+    model = content_access.base_name(body.get("model"))
+    if _LORA_PROTO.get("protocol") == "radiance":
+        model = model.removesuffix(f":{_LORA_PROTO.get('adapter') or 'unfiltered'}")
+    elif sent or loaded or codemode.unfiltered_ids():
+        body["lora"] = content_access.adapter_off()   # said outright: the server's own default may have it on
+    if model:
+        body["model"] = model
+    return body
+
+
 def ensure_settings(owner):
     """The account's settings, given its first profiles if it has none yet (a new account gets an
     Unfiltered profile only while the model server has the adapter)."""
     settings = STORE.get_settings(owner)
-    patch = profiles.migrate(settings, unfiltered=lora_loaded)
+    patch = profiles.migrate(settings, unfiltered=lambda: content_access.allowed(owner) and lora_loaded())
     if patch:
         settings = STORE.put_settings(owner, patch)
     # Profile information lives in the account's Obsidian vault (made on first use); text from before moves there.
     with STORE.lock:
         patch = profile_vault.prepare(STORE, owner, settings, auto=CFG.get("obsidian_default", True) is not False)
-        return STORE.put_settings(owner, patch) if patch else settings
+        return for_account(owner, STORE.put_settings(owner, patch) if patch else settings)
 
 
 def public_proposal(p):
@@ -1391,6 +1431,9 @@ def _tool_activity(owner, path):
 def chat_panel(owner, chat, prof, settings):
     """What is loaded into this chat's model context, for display. Read-only: looks at the chat's frozen
     ctx (or what a new turn would take) without saving or freezing anything."""
+    if not content_access.allowed(owner):
+        settings = content_access.mask_settings(settings)
+        prof = dict(prof, lora=0.0)
     vault = STORE.vault(owner)
     vault_mems = None
     try:
@@ -1786,11 +1829,11 @@ def make_title(chat, account=None):
     models_to_try = [fast] if fast == default_model_id() else [fast, default_model_id()]
     for mid in models_to_try:
         try:
-            st, r = upstream_json("/v1/chat/completions", "POST", {
+            st, r = upstream_json("/v1/chat/completions", "POST", restrict_request(account, {
                 "model": mid, "max_tokens": 90, "temperature": 0.3, "reasoning_effort": "off",
                 "messages": [
                     {"role": "system", "content": TITLE_PROMPT},
-                    {"role": "user", "content": f"A conversation that starts like this:\n\n{convo}"}]},
+                    {"role": "user", "content": f"A conversation that starts like this:\n\n{convo}"}]}),
                 timeout=60)
             raw = (r["choices"][0]["message"].get("content") or "").strip() if st == 200 else ""
             if st == 200 and raw:
@@ -1818,10 +1861,10 @@ def make_code_title(text, account=None):
     models_to_try = [fast] if fast == default_model_id() else [fast, default_model_id()]
     for mid in models_to_try:
         try:
-            st, r = upstream_json("/v1/chat/completions", "POST", {
+            st, r = upstream_json("/v1/chat/completions", "POST", restrict_request(account, {
                 "model": mid, "max_tokens": 24, "temperature": 0.2, "reasoning_effort": "off",
                 "messages": [{"role": "system", "content": CODE_TITLE_PROMPT},
-                             {"role": "user", "content": f"First message of the session:\n\n{text}"}]}, timeout=60)
+                             {"role": "user", "content": f"First message of the session:\n\n{text}"}]}), timeout=60)
             raw = (r["choices"][0]["message"].get("content") or "").strip() if st == 200 else ""
             if st == 200 and raw:
                 record_usage(account, "title", r, model=mid)
@@ -1846,6 +1889,7 @@ def quick_completion(messages, max_tokens, lora=None, temperature=0.4, timeout=1
                 body["model"] = f"{target_model}:{_LORA_PROTO.get('adapter') or 'unfiltered'}"
         else:
             body["lora"] = lora
+    body = restrict_request(account, body)
     st, r = upstream_json("/v1/chat/completions", "POST", body, timeout=timeout)
     if st != 200:
         raise RuntimeError(f"the model server returned {st}")
@@ -2044,6 +2088,8 @@ class Job:
         status, err = "done", None
         detail = None   # raw error text behind a plain-language err
         memory = bool(profile and profile.get("memory"))
+        if not content_access.allowed(self.account):   # every reply passes here: chat, routines, /compact
+            req = restrict_request(self.account, req)
         # SafeSearch follows the Unfiltered switch: off while the LoRA is applied, moderate otherwise
         self.safesearch = 0 if any(a.get("scale", 0) > 0 for a in req.get("lora") or []) else 1
         self.tps = None
@@ -2724,6 +2770,31 @@ def purge_chat_jobs(owner, chat_id=None):
             if isinstance(d, dict) and d.get("owner") is not None and mine(d["owner"], d.get("chat_id")):
                 os.remove(p)
         except (OSError, ValueError, TypeError):
+            pass
+
+
+def move_chat_jobs(old, new):
+    """Gives the saved replies in jobs/ of storage key old to new."""
+    with JOBS_LOCK:
+        for j in JOBS.values():
+            if j.account == old:
+                j.account = j.owner = new
+    try:
+        names = os.listdir(JOBS_DIR)
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        p = os.path.join(JOBS_DIR, name)
+        try:
+            with open(p) as f:
+                d = json.load(f)
+            if isinstance(d, dict) and "owner" in d and store.owner_key(d["owner"]) == old:
+                with open(p + ".tmp", "w") as f:
+                    json.dump(dict(d, owner=new), f, default=str)
+                os.replace(p + ".tmp", p)
+        except (OSError, ValueError, TypeError, AttributeError):
             pass
 
 
@@ -3833,7 +3904,11 @@ class Handler(BaseHTTPRequestHandler):
                         patch["profiles"] = profiles.normalize(patch["profiles"])
                         if STORE.vault(owner):   # the vault's notes are the profile's text; a page can't bring old text back
                             patch["profiles"] = [{**p, "about": "", "instructions": "", "notes": ""} for p in patch["profiles"]]
-                return self._json(200, STORE.put_settings(owner, patch))
+                if content_access.allowed(owner):
+                    return self._json(200, STORE.put_settings(owner, patch))
+                with STORE.lock:
+                    patch = content_access.mask_patch(patch, STORE.get_settings(owner))
+                    return self._json(200, content_access.mask_settings(STORE.put_settings(owner, patch)))
             except ValueError as e:
                 return self._json(413, {"error": str(e)})
         m = re.match(r"^/api/chats/([\w-]+)$", path)
@@ -3917,7 +3992,7 @@ class Handler(BaseHTTPRequestHandler):
     def _admin_ctx(self):
         return {"tele": TELE, "cfg": CFG, "auth": AUTH, "api_key": read_api_key, "jobs": JOBS, "jobs_lock": JOBS_LOCK,
                 "imagegen": imagegen, "codemode": codemode, "data_dir": DATA_DIR,
-                "store": STORE, "api_keys": API_KEYS, "save_config": save_config_updates,
+                "store": STORE, "api_keys": API_KEYS, "save_config": save_config_updates, "accounts": ACCOUNTS,
                 "html": lambda p: self._static(p, urllib.parse.urlsplit(p), admin_page=True)}
 
     def _browse_local(self):
@@ -4016,9 +4091,11 @@ class Handler(BaseHTTPRequestHandler):
                 STORE.clear_memories(owner, pid)
             except obsidian.VaultError as e:
                 return self._json(503, {"error": str(e)})
+            if not content_access.allowed(owner):
+                patch = content_access.mask_patch(patch, STORE.get_settings(owner))
             saved = STORE.put_settings(owner, patch)
             STORE.clear_proposals(owner, pid)
-        self._json(200, saved)
+        self._json(200, for_account(owner, saved))
 
     # -- routines, reminders and to-dos (shiel/chat/routines.py has the route list)
     def _routines_api(self, method, path, q, owner):
@@ -4297,6 +4374,10 @@ class Handler(BaseHTTPRequestHandler):
             html = re.sub(r'<(?:script src|link rel="stylesheet" href)="(\/?[\w./-]+\.(?:js|css))"[^>]*>(?:</script>)?\n?',
                           lambda m: m.group(0) if os.path.isfile(os.path.join(STATIC, m.group(1).lstrip("/"))) else "", html)
             html = re.sub(r'((?:src|href)=")(\/?[\w./-]+\.(?:js|css))"', stamp, html)
+            owner = (getattr(self, "_tele", None) or (None, None))[0]
+            if owner is not None:   # static/account.js keys this browser's saved state by it
+                account = hashlib.sha256(str(owner).encode()).hexdigest()[:16]
+                html = html.replace('<meta charset="utf-8">', f'<meta charset="utf-8">\n<meta name="shiel-account" content="{account}">', 1)
             return self._send(200, html.encode(), ctype, {"Cache-Control": "no-store", **PAGE_HEADERS})
         # vendor/ files carry their version in their path, so they can be cached for good
         versioned = "v=" in url.query or path.startswith("/vendor/")
@@ -4371,12 +4452,13 @@ class Handler(BaseHTTPRequestHandler):
         info = {"version": __version__, "model": CFG["model_name"], "model_id": MODEL_ID, "host": hostos.host_kind(),
                 "auth_mode": AUTH_MODE,
                 "lora_available": False, "user": email, "online": False,
+                "unfiltered": content_access.allowed(store.owner_key(email)),
                 "code": codemode.allowed(email, CFG), "admin": telemetry.is_admin(email, CFG),
                 "limits": {"upload_mb": media.MAX_UPLOAD // 1048576}, "api_access": can_view_api_key(email) or has_own_api_key(email)}
         try:
             st, _ = upstream_json("/v1/models")
             info["online"] = st == 200
-            info["lora_available"] = _probe_lora_upstream(timeout=3)
+            info["lora_available"] = info["unfiltered"] and _probe_lora_upstream(timeout=3)
         except OSError:
             pass
         models_info = _models_for(_models_payload(online=info["online"]), email)
@@ -4540,6 +4622,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(500, {"error": f"Couldn't make a key: {e}"})
             key, created = entry["key"], entry["created"]
         models = list_api_models()
+        if not content_access.allowed(store.owner_key(email)):
+            models = [m for m in models if not content_access.unfiltered_name(m)]
         self._json(200, {"url": CFG.get("api_public_url") or "", "key": key, "own": not shared, "created": created,
                          "model": models[0] if models else None, "models": models})
 
@@ -4577,6 +4661,7 @@ class Handler(BaseHTTPRequestHandler):
             settings, _ = note_zone(owner, settings, req.get("tz"), req.get("clock"))
         except (ValueError, OSError) as e:
             sys.stderr.write(f"note_zone: {e}\n")
+        settings = for_account(owner, settings)
         prof = profiles.for_chat(settings, chat, upto=idx)
         chat["profile"] = prof["id"]
         raw_model = _clean_model_id(body.get("model"))
@@ -4601,6 +4686,8 @@ class Handler(BaseHTTPRequestHandler):
             chosen_model = raw_model or chat_model or default_model_id()
             if raw_model or chat_model:
                 chat["model"] = chosen_model
+        if not content_access.allowed(owner):
+            chosen_model = content_access.base_name(chosen_model)
         body["model"] = chosen_model
         if "lora" in body:  # the page sends it only while the adapter is loaded; the profile sets the strength
             if _LORA_PROTO.get("protocol") == "radiance":
@@ -4793,6 +4880,7 @@ def main():
     codemode.configure(CFG, STORE, reopen=True, notifier=NOTIFY, github_token=CONN.github_token,
                        connectors_fn=CONN.code_exports if CONN else None,
                        slash_fn=CONN.resolve_code_slash if CONN else None)
+    ACCOUNTS.resume(account_exists=None if AUTH is None else _account_exists)   # moves or erases a crash left
     codemode.titler = make_code_title
     imagegen.ON_CHANGE = image_activity
     imagegen.ON_SUBMIT = lambda owner, jobs, source: TELE.activity(owner, "image.queued", {
