@@ -161,8 +161,8 @@ def manual_only(cfg_settings, have=False):
     return not have and cfg_settings.get("mode") != "off" and not cfg_settings.get("accept_unsandboxed")
 
 
-ACCEPT_HINT = ('Only Manual and Plan modes are available here until the sandbox works, or an admin sets '
-               '"code_sandbox": {"accept_unsandboxed": true} in webui.json.')
+ACCEPT_HINT = ('Only Manual and Plan modes are available here until the sandbox works, or an admin '
+               'allows Code without a sandbox in Admin > System.')
 
 
 def describe(cfg_settings, have=False):

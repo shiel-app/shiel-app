@@ -36,6 +36,8 @@ credentials' "web_origin" / "web_key"), the shared Qwen Code daemon through its 
 
 Projects belong to the account that added them and are private until shared (store.code_projects;
 projects from before owners are everyone's until an admin assigns them): see "who may use a project".
+Claude Code runs a project's own hooks only after its owner or an admin trusts it (PUT projects/trust {path, trusted};
+kept in code_home()/projects_trusted.json; GET status carries "trusted" per project).
 
 The Diff drawer's routes (sessions/<sid>/diff, revert, commit, worktree/merge) are in the "diff drawer" block
 below; code_diff.py documents them and the rules that keep revert and merge safe.
@@ -637,10 +639,10 @@ def _anthropic_origin():
 
 def _credentials(owner):
     """What an ACP agent needs to reach the model as the session's owner: Shiel's API proxy and the
-    owner's own API key (made for the account if it has none yet)."""
-    key = _agent_model_key(owner)
-    return {"base_url": model_api(), "api_key": key, "model": code_models(_cfg)["normal"],
-            "web_origin": _anthropic_origin(), "web_key": key}
+    owner's own API key (made for the account if it has none yet), plus a separate one for the proxy's
+    /mcp web tools."""
+    return {"base_url": model_api(), "api_key": _agent_model_key(owner), "model": code_models(_cfg)["normal"],
+            "web_origin": _anthropic_origin(), "web_key": _agent_web_key(owner)}
 
 
 def _read_model_key(path):
@@ -680,6 +682,16 @@ def _agent_model_key(owner):
         if owner and not _may_have_api_key(owner):
             return kf.get_or_issue_internal(owner)["key"]
         return kf.get_or_issue(owner or "local")["key"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def _agent_web_key(owner):
+    """The key for the proxy's /mcp web tools, which no model key an agent holds can open."""
+    if "code_model_key_path" in _cfg:
+        return _agent_model_key(owner)   # provisioned by an admin: it opens /mcp only if it is llama-server's own
+    try:
+        return api_keys.KeyFile(api_keys.PATH).get_or_issue_internal(owner or "local", web=True)["key"]
     except (OSError, ValueError, KeyError):
         return None
 
@@ -771,12 +783,12 @@ def _claude_credentials(owner):
         if cc.get("use_oauth"):
             out["use_oauth"] = True
         out["model"] = cc.get("model") or "sonnet"
-        out["web_origin"], out["web_key"] = _anthropic_origin(), _agent_model_key(owner)
+        out["web_origin"] = _anthropic_origin()
     else:
         key = _agent_model_key(owner)
         out["anthropic_url"] = _anthropic_origin()
         out["auth_token"] = key
-        out["web_origin"], out["web_key"] = out["anthropic_url"], key
+        out["web_origin"] = out["anthropic_url"]
         out["model"] = cc.get("model") or code_models(_cfg)["normal"]
     return out
 
@@ -799,7 +811,7 @@ def agents():
         elif name == "claude":
             out[name] = code_claude.ClaudeAdapter(
                 state, command=_agents_cfg().get("claude_command"),
-                credentials=_claude_credentials, pool=pool, sandbox=box,
+                credentials=_claude_credentials, pool=pool, sandbox=box, trusted_fn=project_trusted,
                 cfg_fn=lambda: _cfg, connectors_fn=_connectors_fn, sessions_fn=start_session,
             )
         else:
@@ -865,7 +877,11 @@ def hub():
     global _hub
     with _lock:
         if _hub is None:
-            _hub = code_bridge.Hub(agents(), on_install=_logged_install, on_activity=_activity,
+            built = agents()
+            for a in built.values():     # turns a restart cut off: nothing is running them any more
+                if getattr(a, "journal", None):
+                    a.journal.close_interrupted()
+            _hub = code_bridge.Hub(built, on_install=_logged_install, on_activity=_activity,
                                    prefs=FilePrefs(os.path.join(code_home(), "session-prefs.json")),
                                    rewind_copies=lambda: code_rewind.root_dir(_cfg),
                                    summaries=FileSummaries(os.path.join(code_home(), "compact-summaries.json")),
@@ -1081,6 +1097,56 @@ def _set_name(path, name):
         os.replace(tmp, p)
 
 
+# Projects whose own Claude Code hooks may run (real paths). Off until the owner or an admin turns it on.
+def trusted_projects():
+    try:
+        with open(os.path.join(code_home(), "projects_trusted.json")) as f:
+            got = json.load(f)
+        if isinstance(got, list):
+            return {p for p in got if isinstance(p, str)}
+    except (OSError, ValueError):
+        pass
+    return set()
+
+
+def project_trusted(path):
+    """Whether a session in path may run the project's hooks. A worktree goes by the project it came from."""
+    if not path:
+        return False
+    rec = envs().find_path(path)
+    if rec and rec.get("project"):
+        path = rec["project"]
+    return os.path.realpath(path) in trusted_projects()
+
+
+def _set_trusted(path, on):
+    path = os.path.realpath(path)
+    with _names_lock:
+        got = trusted_projects()
+        if (path in got) == bool(on):
+            return
+        got.symmetric_difference_update({path})
+        p = _home_file("projects_trusted.json")
+        tmp = p + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(sorted(got), f, indent=1)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+
+
+def _put_trust(h, body, owner, admin):
+    """Lets a project's own hooks run in Claude Code, or stops them: {"path", "trusted": bool}."""
+    p = _project_arg(body.get("path"), admin, owner)
+    if not p or is_self(p):
+        return h._json(404, {"error": "That isn't a Code project you can see."})
+    if not can_manage(p, owner, admin):
+        return h._json(403, {"error": "Only the project's owner or an admin can trust its hooks."})
+    if not isinstance(body.get("trusted"), bool):
+        return h._json(400, {"error": "Say whether to trust the project's hooks."})
+    _set_trusted(p, body["trusted"])
+    return h._json(200, {"path": p, "trusted": body["trusted"]})
+
+
 def _restart_service():
     name = _cfg.get("code_service", SERVICE)
     if name is None:
@@ -1132,6 +1198,7 @@ def _set_access(path, owner, shared):
 def _forget_access(path):
     """Drops what is kept about a removed project: who may use it and its display name."""
     _set_name(path, "")
+    _set_trusted(path, False)
     if _store:
         _store.forget_code_project(os.path.realpath(path))
     else:
@@ -2063,6 +2130,11 @@ def handle(h, method, path, query, email, owner, read_json):
             if body is None:
                 return True
             return _put_name(h, body, owner, admin) or True
+        if method == "PUT" and sub == "projects/trust":
+            body = body_obj()
+            if body is None:
+                return True
+            return _put_trust(h, body, owner, admin) or True
         return h._json(404, {"error": "Not found."}) or True
     except code_bridge.DaemonDown:
         return h._json(503, {"error": "Code mode isn't running right now. It may still be starting; try again in a moment."}) or True
@@ -2323,6 +2395,7 @@ def _status(h, admin=True, max_mode="full", mine=None, owner=None):
     up, version = (hub().adapter(mine[0]) if mine else hub().adapter()).health()
     recs = _records()
     names = project_names()
+    trusted = trusted_projects()
     projs = []
     for p in visible_projects(admin, owner):
         a = project_access(p, recs)
@@ -2331,6 +2404,7 @@ def _status(h, admin=True, max_mode="full", mine=None, owner=None):
                            "who": "Admins" if is_self(p) else access_label(a, owner),
                            "manage": not is_self(p) and can_manage(p, owner, admin, recs),
                            "label": names.get(os.path.realpath(p)),
+                           "trusted": os.path.realpath(p) in trusted,
                            "rename": can_manage(p, owner, admin, recs)}, **repo_info(p)))
     people = sorted({u.strip().lower() for u in _cfg.get("code_users") or [] if isinstance(u, str)} - {owner, "*"})
     box = sandbox_box()

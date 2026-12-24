@@ -146,7 +146,7 @@
       h("p", { class: "code-card-what" }, h("span", { text: ask.message || `${ask.server} needs a few details` })),
       (ask.fields || []).map((f) => field(f, values, `cc-${rid}`)));
     body.addEventListener("keydown", (e) => {
-      if (e.key !== "Enter" || e.isComposing || e.target.tagName === "TEXTAREA") return;
+      if (e.key !== "Enter" || window.Keys.composing(e) || e.target.tagName === "TEXTAREA") return;
       e.preventDefault(); if (!yes.disabled) yes.click();
     });
     return card(`${ask.server} asks`, more, body, [no, yes]);

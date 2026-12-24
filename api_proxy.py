@@ -54,7 +54,8 @@ reply that sends nothing for minutes (a non-streamed one, or output the server h
 
 The Code agents' web search is served here too: POST /mcp is a small MCP server (shiel/code/code_web.py)
 exposing Chat's web_search and fetch_url. It needs an account key or llama-server's key, is answered by the
-proxy itself (nothing goes to llama-server, no tokens are counted), and account keys may use it.
+proxy itself (nothing goes to llama-server, no tokens are counted). Of the account keys only the web-only internal
+one (api_keys.py "internal_web") opens it: a sandboxed command can read an agent's model key.
 
 Standard library only. Config: ~/.config/shiel/api-proxy.json (SHIEL_API_PROXY_CONFIG overrides)
   {"listen": "127.0.0.1", "port": 8081, "upstream": "http://127.0.0.1:8080",
@@ -739,11 +740,12 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def _handle_mcp(self, body, key, keys, master):
-        """POST /mcp: the web search MCP server. An account key or the master key; nothing is forwarded."""
+        """POST /mcp: the web search MCP server. llama-server's key or a web-only internal key; nothing is forwarded.
+        Every other account key is refused: it can be one a Code agent's sandboxed commands can read."""
         ok = bool(key) and (_constant_time_eq(key, master) or bool(keys and key.startswith(api_keys.PREFIX)
                                                                    and keys.lookup(key)
-                                                                   and (not keys.is_internal(key)
-                                                                        or self._keyless_ok())))
+                                                                   and keys.may_use_web(key)
+                                                                   and self._keyless_ok()))
         if not ok:
             data = json.dumps({"error": {"message": "A valid API key is required.", "code": 401}}).encode()
             self.send_response(401)

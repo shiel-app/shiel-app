@@ -7,7 +7,8 @@ is given it as the MCP server SERVER_NAME with no setup. Its tools are Chat's ow
 (shiel/chat/tools.py): web_search (SearXNG, Brave or keyless metasearch) and fetch_url (public
 addresses only, every redirect checked, so a page can't steer the agent into the local network).
 
-The proxy accepts an account key (the one the agent already uses for the model) or llama-server's key.
+The proxy accepts llama-server's key or a web-only internal key (api_keys "internal_web"), never a model key: a
+sandboxed command can read the one a Code agent holds. Claude Code gets these tools in-process instead (code_claude.py).
 
 Interface used by the agent adapters:
   SERVER_NAME                 the server's name in agents' MCP config (tools: mcp__shiel__web_search, ...)

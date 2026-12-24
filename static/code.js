@@ -307,12 +307,12 @@
     els.input.addEventListener("input", () => { autosize(); paintSend(); saveDraftSoon(); });
     els.input.addEventListener("keydown", (e) => {
       // ArrowUp in an empty message box takes the last queued message back to edit (as in Chat)
-      if (e.key === "ArrowUp" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.isComposing && window.Api?.settings?.defaults?.upArrowEditsQueue !== false
+      if (e.key === "ArrowUp" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !window.Keys.composing(e) && window.Api?.settings?.defaults?.upArrowEditsQueue !== false
           && !els.input.value && !st.files.length && els.input.selectionStart === 0 && els.input.selectionEnd === 0) {
         const q = st.sid && queues.get(st.sid);
         if (q?.length) { e.preventDefault(); editQueued(q[q.length - 1]); return; }
       }
-      if (e.key === "Enter" && !e.isComposing) {
+      if (e.key === "Enter" && !window.Keys.composing(e)) {
         // as in Chat: Cmd/Ctrl+Enter interrupts and sends now, Alt+Enter queues, Shift+Alt+Enter steers (idle, they send as usual)
         const mod = e.metaKey || e.ctrlKey;
         if (mod && !e.shiftKey && !e.altKey) { e.preventDefault(); submitMode = st.busy ? "interrupt" : null; els.form.requestSubmit(); }
@@ -696,7 +696,7 @@
     const g = detail?.code || window.appShell?.codeGreeting?.() || { title: "What are you working on?", sub: "" };
     els.emptyTitle.textContent = g.title || "What are you working on?";
     els.emptyText.textContent = st.up && !st.projects.length
-      ? "No projects configured yet. Add a local folder in Settings → Code, or select “Add GitHub repo…” below."
+      ? "No projects yet. Add a folder or a GitHub repo to start."
       : (g.sub || "");
     els.emptyText.hidden = !els.emptyText.textContent;
     paintGreetWhere();
@@ -719,7 +719,7 @@
       svg(ICON.chev));
   }
   // Ways to start a session: a tap fills the message box to finish; nothing is sent. With no project
-  // yet, the ways to add one instead.
+  // yet, the ways to add one instead, on every screen size.
   const CODE_STARTERS = [
     ["Explain this project", "Give me a short tour of this project: what it does, how it is laid out, and where to start reading."],
     ["Fix a bug", "Find and fix this bug. What happens, and what should happen instead: "],
@@ -737,17 +737,18 @@
     if (codeStartersFor === key) return;
     codeStartersFor = key;
     els.emptyStarters.scrollLeft = 0;
+    els.emptyStarters.classList.toggle("none", !!none);
     const b = (label, run) => h("button", { type: "button", class: "btn-quiet small", text: label, onclick: run });
     els.emptyStarters.replaceChildren(...(none
-      ? [b("Add GitHub repo", () => addRepo()), folder ? b("Add local folder", () => addFolder()) : null]
-      : CODE_STARTERS.filter(([, , ok]) => !ok || ok(p)).map(([label, text]) => b(label, () => window.CodeView.prefill(text)))));
+      ? [folder ? b("Add a folder", () => addFolder()) : null, b("Add GitHub repo", () => addRepo())]
+      : CODE_STARTERS.filter(([, , ok]) => !ok || ok(p)).map(([label, text]) => b(label, () => window.CodeView.prefill(text)))).filter(Boolean));
   }
   // the sessions touched last, newest first, across projects
   function paintGreetRecent() {
     if (!els.emptyRecent || !window.GreetHome) return;
     const many = st.projects.length > 1;
     const items = st.list
-      .filter((s) => !(s.archived > 0) && s.id !== st.sid)
+      .filter((s) => !(s.archived > 0) && s.id !== st.sid && !otherOwner(s))
       .map((s) => ({ s, at: Date.parse(s.updatedAt) || 0 }))
       .sort((a, b) => b.at - a.at)
       .slice(0, 3)
@@ -952,7 +953,7 @@
       }
       search.addEventListener("input", paint);
       search.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") { e.preventDefault(); list.querySelector('.dlg-item:not(.off)')?.click(); }
+        if (window.Keys.enter(e)) { e.preventDefault(); list.querySelector('.dlg-item:not(.off)')?.click(); }
         else if (e.key === "ArrowDown") { e.preventDefault(); list.querySelector('.dlg-item:not(.off)')?.focus(); }
       });
       list.addEventListener("keydown", (e) => {
@@ -1111,16 +1112,21 @@
   }
 
   const OFFLINE_NONE = "Sessions will show when Code mode is running.";
+  // An admin's list holds other people's sessions too (status "me" against each session's "owner"): each row is
+  // named after its owner, and they sit apart below the admin's own
+  const otherOwner = (s) => (st.me && s.owner && s.owner !== st.me && s.owner !== "local" ? s.owner : "");
   function paintSessions() {
     const q = els.search.value.trim().toLowerCase();
     const shown = st.list.filter((s) => !(s.archived > 0)).filter((s) => !q || (s.title || "").toLowerCase().includes(q) || [repoLabel(projectOf(s.project)), projectOf(s.project)?.repo || ""].some((n) => n.toLowerCase().includes(q)));
-    const out = st.groupBy === "repo" ? byRepo(shown, q) : byDate(shown);
+    const mine = shown.filter((s) => !otherOwner(s)), others = shown.filter(otherOwner);
+    const out = st.groupBy === "repo" ? byRepo(mine, q) : byDate(mine);
+    if (others.length) out.push(h("div", { class: "chat-group code-others", text: "Other people's sessions" }), ...familyRows(others, true));
     out.push(...(msgSearch?.nodes({
       accept: (r) => { const s = st.list.find((x) => x.id === r.id); return !!s && !(s.archived > 0) && !shown.includes(s); },
       pick: (r) => { window.appShell?.closeDrawer(); nav("code=" + r.id); open(r.id); },
     }) || []));
     if (!out.length) out.push(h("p", { class: "chat-none code-none", text: q ? "No sessions match."
-      : !st.projects.length ? "No projects yet. Add a folder in Settings, under Code, or a GitHub repo from the repository menu. Projects others share with you appear here too."
+      : !st.projects.length ? "No projects yet. Add a folder or a GitHub repo. Projects others share with you appear here too."
       : st.up === false ? OFFLINE_NONE
       : "No sessions yet. Start one with New session; it will appear here." }));
     els.list.replaceChildren(...out);
@@ -1181,7 +1187,21 @@
         st.sharing = open ? p.path : null; paintSessions();
         if (open) els.list.querySelector(".code-share [aria-checked=\"true\"]")?.focus();
       } } : null,
+      p.manage && st.agents.some((a) => a.name === "claude")
+        ? { label: p.trusted ? "Stop trusting hooks" : "Trust this project's hooks", key: "T", icon: ICON.plug, run: () => trustProject(p) } : null,
     ], { label: repoLabel(p) });
+  }
+  // Claude Code skips a project's own hooks, helper commands and env settings until it is trusted
+  async function trustProject(p) {
+    const trusted = !p.trusted;
+    if (trusted && !await Dialog.confirm(`Claude Code will run the commands in ${repoLabel(p)}'s .claude settings without asking. Trust only code you know.`,
+      { title: "Trust this project's hooks", ok: "Trust" })) return;
+    try {
+      await api("PUT", "/api/code/projects/trust", { path: p.path, trusted });
+      const cur = projectOf(p.path);
+      if (cur) cur.trusted = trusted;
+      toast(trusted ? `${repoLabel(p)}: hooks are trusted.` : `${repoLabel(p)}: hooks are off.`);
+    } catch (e) { toast(e.message, { error: true }); }
   }
   // only how Shiel shows it: the folder and the GitHub repo keep their names
   async function renameProject(p) {
@@ -1285,6 +1305,7 @@
     a.append(h("span", { class: "code-row-title", text: s.title || "New session" }));
     if (parent) a.append(h("span", { class: "sr-only", text: `, sub-session of ${parent.title || "New session"}` }));
     if (withRepo) a.append(h("span", { class: "code-row-repo", text: repoLabel(projectOf(s.project)) }));
+    if (otherOwner(s)) a.append(h("span", { class: "code-row-repo code-row-owner", text: otherOwner(s) }));
     if (hasSavedDraft(s.id)) a.append(h("span", { class: "tag chat-draft", text: "Draft" }));   // unsent words, kept per session
     const del = h("button", { type: "button", html: ICON.trash, "aria-label": `Delete "${s.title || "New session"}"`, "data-tooltip": "Delete" });
     del.onclick = () => deleteSessions([s.id]);
@@ -1403,7 +1424,7 @@
   function noteEdit() { if (!editTimer) editTimer = setTimeout(() => { editTimer = 0; emitCode("edit", true); }, 800); }
   const envOf = (x) => { const e = x?.environment; const kind = typeof e === "string" ? e : e?.kind; return kind ? { kind, branch: x.branch || e?.branch || null, path: x.path || e?.path || null } : null; };
   // leaving a session (or Code mode): it no longer counts as shown, so its marks stay until it's opened again
-  function close() { if (st.es) { st.es.close(); st.es = null; } window.Activity?.view("code", null); }
+  function close() { if (st.es) { st.es.close(); st.es = null; } window.Activity?.view("code", null); window.Approvals?.done("code:"); }
 
   function open(sid) {
     if (st.sid === sid && st.es) return;
@@ -2228,7 +2249,7 @@
         other);
     }));
     body.addEventListener("keydown", (e) => {
-      if (e.key !== "Enter" || e.isComposing) return;
+      if (e.key !== "Enter" || window.Keys.composing(e)) return;
       e.preventDefault();
       if (!send.disabled) reply(true);
     });
@@ -2263,8 +2284,17 @@
   // the approval card showing now (one that is fading out stays in the area, inert, until it is gone)
   const liveCard = () => [...els.pending.children].find((c) => !c.inert) || null;
   function settlePending() { if (!els.pending.children.length) els.pending.hidden = true; if (!els.pending.querySelector(":scope > [inert]")) els.pending.style.position = ""; }
+  // Each new request is said once and marks the page title (api.js Approvals); not while history replays,
+  // where a request is still "pending" until its answer arrives.
+  function announceApprovals(waiting) {
+    window.Approvals?.done("code:");
+    if (st.loading) return;
+    for (const t of waiting) window.Approvals?.ask(`code:${st.sid}:${t.perm.rid}`,
+      t.perm.questions ? "Question waiting for your answer" : t.perm.ui ? "Your input is needed" : `Approval needed: ${cardTitle(t)[0]}`);
+  }
   function paintPending() {
     const waiting = [...st.tools.values()].filter((t) => t.perm?.state === "pending");
+    announceApprovals(waiting);
     // An answered card leaves with "item" and a new request enters with it, but only once the session is
     // showing (a card already waiting when a session opens just appears). A repaint of the same request
     // (the "+N more" count) rebuilds the card without motion.
@@ -2383,7 +2413,7 @@
   // Enter is never taken, and neither is a chord typed in a field that holds text (it keeps its own meaning there).
   // Install, trust, question and plan cards have no shortcut: they need a deliberate click.
   document.addEventListener("keydown", (e) => {
-    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.isComposing || e.repeat || !["Enter", "Backspace"].includes(e.key)) return;
+    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || window.Keys.composing(e) || e.repeat || !["Enter", "Backspace"].includes(e.key)) return;
     if (!root.getClientRects().length || document.querySelector("dialog[open]")) return;
     const card = liveCard();
     const btn = card && card.querySelector(e.key === "Enter" ? ".code-allow" : ".code-reject");
@@ -2441,7 +2471,7 @@
     cancel.onclick = close;
     ta.addEventListener("keydown", (e) => {
       if (e.key === "Escape") close();
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !matchMedia("(pointer: coarse)").matches) { e.preventDefault(); save.click(); }
+      if (e.key === "Enter" && !e.shiftKey && !window.Keys.composing(e) && !matchMedia("(pointer: coarse)").matches) { e.preventDefault(); save.click(); }
     });
     save.onclick = async () => {
       const text = ta.value.trim();
@@ -2929,7 +2959,8 @@
     if (!location.hash.startsWith("#code")) { close(); return; }
     const sid = location.hash.match(/^#code=([\w-]+)/)?.[1];
     if (st.started && sid && st.list.some((s) => s.id === sid)) { open(sid); return; }
-    if (st.started && !sid) { if (st.sid) showEmpty(); return; }
+    // back from Settings, where projects may have been added: read them again
+    if (st.started && !sid) { if (st.sid) showEmpty(); refreshStatus(); return; }
     start().then(() => {
       const sid = location.hash.match(/^#code=([\w-]+)/)?.[1];
       if (sid && (sid !== st.sid || !st.es)) open(sid);

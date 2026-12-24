@@ -14,8 +14,8 @@
 //              a connected provider's model, which goes outside and names `provider`) and the open
 //              chat's model from the cached chat (app.js), else the account's default
 //   web search the Search switch (Api.settings.defaults.web)
-//   connectors Connectors.data.servers that are switched on; each one runs on this computer (a local program),
-//              stays on your network (a private address) or goes outside (anything else)
+//   connectors Connectors.data.servers that are switched on; each one goes outside (any address but this computer's)
+//              or is Unknown (a local program or a localhost server, which may call an online service itself)
 //   Code       GET /api/code/sessions/<id>/environment for the agent, and "shiel:codestate" for the sandbox
 //
 //   window.Privacy = { facts(scope), renderRows(scope), foot, refresh(), mount() }
@@ -70,19 +70,23 @@
       .catch(() => {});
   }
 
-  // where one connector runs
+  // where one connector's data goes. A program on this computer can still call an online service, and nothing
+  // says which do, so it is never "here"
   function connectorWhere(s) {
-    if (s.transport === "stdio" || s.stdio) return "here";
+    if (s.transport === "stdio" || s.stdio) return "unknown";
     let host = "";
     try { host = new URL(s.url).hostname.replace(/^\[|\]$/g, "").toLowerCase(); } catch { return "unknown"; }
     if (!host) return "unknown";
-    if (host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127\./.test(host)) return "here";
+    if (isLoopback(host)) return "unknown";
     return "outside";   // a private network address is still another computer
   }
+  const isLoopback = (host) => host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127\./.test(host);
+  const RUNS_HERE = "May use the internet";
   function connectorNote(s) {
-    if (s.transport === "stdio" || s.stdio) return "Runs on this computer";
+    if (s.transport === "stdio" || s.stdio) return RUNS_HERE;
     let host = "";
     try { host = new URL(s.url).hostname.replace(/^\[|\]$/g, "").toLowerCase(); } catch { return ""; }
+    if (isLoopback(host)) return RUNS_HERE;
     if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) || host.endsWith(".local") || (host.includes(":") && /^(fe80|f[cd])/.test(host))) return "On your network";
     return "";
   }
@@ -93,7 +97,8 @@
     const items = on.map((s) => ({ name: s.title || s.id || "Connector", state: connectorWhere(s), note: connectorNote(s) }));
     const state = items.some((i) => i.state === "outside") ? "outside" : items.some((i) => i.state === "unknown") ? "unknown" : "here";
     return { key: "connectors", label: "Connectors", value: plural(on.length, "connector") + " on", state, items,
-      note: state === "outside" ? "What they need from your messages goes to them" : "" };
+      note: state === "outside" ? "What they need from your messages goes to them"
+        : state === "unknown" ? "Shiel can't tell what a connector sends on" : "" };
   }
   function webRow(scope) {
     if (scope === "code") return { key: "web", label: "Web search", value: "Available", state: "outside", note: "Searches and page reads go to the internet" };

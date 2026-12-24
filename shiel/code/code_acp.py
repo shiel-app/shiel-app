@@ -25,7 +25,8 @@ Web search
 session/new and session/load give the agent Shiel's built-in MCP server `shiel` (code_web.py, served by the model proxy)
 beside the Connectors' servers, as an http server with the owner's model key (credentials "web_origin" / "web_key",
 addressed as the sandboxed agent sees the proxy). Agents that don't advertise mcpCapabilities.http don't get it. Its
-tools are judged like WebFetch / WebSearch (code_agents.normalize_acp).
+tools are judged like WebFetch / WebSearch (code_agents.normalize_acp). It is left out
+while the sandbox limits the network (tier "model" or "off"): the sandboxed commands could read its key and use it.
 
 Lifecycle
 ---------
@@ -558,6 +559,41 @@ class Journal:
             self.flush(sid)
             return self._lines(sid)
 
+    def close_interrupted(self):
+        """At server start, before any session is loaded: ends each turn the last run was stopped in (it has a
+        turn_start or a prompt after its last turn_end), so the session doesn't stay on "Working". Its unanswered
+        requests are settled as not allowed and its unfinished tool calls as failed."""
+        for m in self.sessions():
+            sid = str(m.get("id"))
+            try:
+                with self.lock:
+                    with open(self._p(sid, ".jsonl"), "rb") as f:
+                        data = f.read()
+                    ended = data.rfind(b'"type": "turn_end"')
+                    if max(data.rfind(b'"type": "turn_start"'), data.rfind(b'"type": "user_chunk"')) <= ended:
+                        continue
+                    tools, asked = {}, set()
+                    for fr in self._lines(sid):
+                        kind = fr.get("type")
+                        if kind == "turn_end":
+                            tools, asked = {}, set()
+                        elif kind == "tool":
+                            tools[fr.get("id")] = fr
+                        elif kind == "permission":
+                            asked.add(fr.get("rid"))
+                        elif kind == "resolved":
+                            asked.discard(fr.get("rid"))
+                    for rid in asked:
+                        self.append(sid, {"type": "resolved", "rid": rid, "allowed": False})
+                    for fr in tools.values():
+                        if fr.get("status") in ("pending", "in_progress"):
+                            self.append(sid, dict(fr, status="failed", content=[
+                                {"type": "text", "text": "Stopped when Shiel restarted."}]))
+                    self.append(sid, {"type": "turn_end", "reason": "error",
+                                      "error": "Shiel restarted during this reply. Send your message again."})
+            except (OSError, ValueError, TypeError):
+                continue
+
     def sessions(self, project=None):
         out = []
         try:
@@ -753,7 +789,9 @@ class AcpAdapter:
     def _web_server(self, owner):
         creds = (self.credentials(owner) if self.credentials else None) or {}
         origin, key = creds.get("web_origin"), creds.get("web_key")
-        if not (origin and key):
+        box = self.sandbox
+        if not (origin and key) or (box.active and box.settings["network"] != "all"):
+            # commands in the sandbox can read the agent's keys: one that opens /mcp would take them to the web
             return None
         e = code_web.entry(self.sandbox.model_url_inside(str(origin)), key)
         return {"type": "http", "name": code_web.SERVER_NAME, "url": e["url"],

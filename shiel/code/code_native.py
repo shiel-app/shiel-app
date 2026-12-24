@@ -2601,6 +2601,36 @@ class NativeAdapter:
                 return "protected path"
         return None
 
+    _OUTSIDE_TAIL = ("is outside this project. While the sandbox is on, file tools read only the project and "
+                     "the folders an admin allowed.")
+
+    def _outside_reason(self, st, path):
+        """None, or why a file tool may not read path: with the sandbox on for the session (and outside full access)
+        only the project, the session folder, the session's own agent home and temp folder, and code_sandbox's
+        "read"/"write" folders are readable. Symlinks and ".." are resolved first."""
+        box = self.sandbox
+        if box is None or not box.active or not st.sandbox or st.mode == "full":
+            return None
+        real = code_policy._resolve(path)
+        roots = [st.project, st.cwd, st.home_dir, st.tmp,
+                 *(box.settings.get("read") or []), *(box.settings.get("write") or [])]
+        for root in roots:
+            if root and code_sandbox._inside_exact(real, os.path.realpath(os.path.expanduser(root))):
+                return None
+        return "outside the project"
+
+    def _outside_msg(self, st, path):
+        return f"{_short_path(st.cwd, path)} {self._OUTSIDE_TAIL}"
+
+    def _read_block(self, st, path):
+        """The tool result tuple for a path a file tool may not read, or None."""
+        blocked = self._protected_result(st, path)
+        if blocked:
+            return blocked
+        if self._outside_reason(st, path) is None:
+            return None
+        return False, "Error: " + self._outside_msg(st, path), None, "Blocked: outside the project"
+
     def _protected_msg(self, st, path):
         return f"{_short_path(st.cwd, path)} {self._PROTECTED_TAIL}"
 
@@ -2745,6 +2775,8 @@ class NativeAdapter:
             short = _short_path(st.cwd, path)
             if self._protected_reason(st, path) is not None:
                 return self._protected_msg(st, path)
+            if name == "read_file" and self._outside_reason(st, path) is not None:
+                return self._outside_msg(st, path)
             if name == "write_file":
                 if not isinstance(args.get("content"), str):
                     return "write_file needs a `content` string (the complete file contents)."
@@ -2867,6 +2899,8 @@ class NativeAdapter:
             done = dict(tool_base, status="failed", content=[{"type": "text", "text": bad}])
             if bad.endswith(self._PROTECTED_TAIL):
                 done["blocked"] = "Blocked: protected path"
+            elif bad.endswith(self._OUTSIDE_TAIL):
+                done["blocked"] = "Blocked: outside the project"
             self._emit(st, done)
             return bad if bad.startswith("Error:") else "Error: " + bad
 
@@ -3092,7 +3126,7 @@ class NativeAdapter:
         cwd = st.cwd
         path = _resolve_path(cwd, args.get("path"))
         short = _short_path(cwd, path)
-        blocked = self._protected_result(st, path)
+        blocked = self._read_block(st, path)
         if blocked:
             return blocked
         if not os.path.isfile(path):
@@ -3153,6 +3187,8 @@ class NativeAdapter:
         short = _short_path(st.cwd, path)
         if self._protected_reason(st, path) is not None:
             return self._protected_msg(st, path)
+        if self._outside_reason(st, path) is not None:
+            return self._outside_msg(st, path)
         if not os.path.exists(path):
             return f"{short} does not exist. Check the path (relative paths start at {st.cwd})."
         for key in ("pattern", "glob"):
@@ -3272,7 +3308,7 @@ class NativeAdapter:
         """(real path, path as given, rules, None) of the folder or file a scout call looks at, or (None, None, None,
         error result tuple)."""
         path = _resolve_path(st.cwd, args.get("path"))
-        blocked = self._protected_result(st, path)
+        blocked = self._read_block(st, path)
         if blocked:
             return None, None, None, blocked
         if not os.path.exists(path):

@@ -27,9 +27,10 @@ Features supported:
   early on Stop, on the CLI's cancellation (JSON-RPC notifications/cancelled, control_cancel_request) or when the process
   exits. The tool is mcp__shiel_sessions__start_session; it asks through can_use_tool like any MCP tool (plan mode
   refuses it before asking). The entry replaces a user's server of that name and is hidden from plugins().
-- Web search and page reading: the MCP config always holds Shiel's built-in server `shiel` (code_web.py, served by the
-  model proxy; it replaces a connector of the same name). It is addressed as the sandboxed agent sees the proxy
-  (box.model_url_inside) with the account's model key (credentials "web_origin" / "web_key"), and its tools ask through
+- Web search and page reading: the MCP config holds Shiel's built-in server `shiel` (code_web.py) when the
+  credentials name a "web_origin"; it replaces a connector of the same name. It is in-process ({"type": "sdk"}, the
+  same `mcp_message` control requests as shiel_sessions), so no key for the proxy's /mcp ever reaches the agent,
+  where a sandboxed command could read it and use it to reach the web. Its tools ask through
   can_use_tool like every other. Claude's own web tools are turned off (`--disallowedTools`) where they can't work:
   WebSearch when the model is Shiel's proxy (it is an Anthropic server-side tool), WebFetch when the sandbox is on
   and the network isn't "all".
@@ -134,6 +135,53 @@ def _path_for(cmd):
 
 
 # ---------------------------------------------------------------- stdio JSON stream
+# A project's .claude settings can run commands and redirect the model before anyone approves anything. Until
+# someone trusts the project, these flag settings (which outrank the project's) switch that off. CLAUDE.md, skills
+# and permission rules still load.
+_UNTRUSTED = {"disableAllHooks": True, "apiKeyHelper": "", "awsAuthRefresh": "", "awsCredentialExport": "",
+              "gcpAuthRefresh": "", "otelHeadersHelper": ""}
+
+
+def _project_env_names(*folders):
+    """Names set by the "env" blocks of the .claude settings files in folders, or None when a file can't be read
+    whole: Claude Code may understand one that Shiel doesn't."""
+    names = set()
+    for folder in folders:
+        for name in ("settings.json", "settings.local.json"):
+            path = os.path.join(str(folder), ".claude", name)
+            try:
+                if not os.path.lexists(path):
+                    continue
+                if not os.path.isfile(path):
+                    return None
+                with open(path, encoding="utf-8-sig") as f:
+                    raw = f.read((1 << 20) + 1)
+                if len(raw) > 1 << 20:
+                    return None
+                env = json.loads(raw).get("env") if raw.strip() else None
+            except (OSError, ValueError, AttributeError, RecursionError):
+                return None
+            if isinstance(env, dict):
+                names.update(env)
+            elif env is not None:
+                return None
+    return names
+
+
+def _untrusted_args(settings_path, env, folders):
+    """(--setting-sources, --settings) for a project nobody has trusted: the launch's own settings plus _UNTRUSTED,
+    with every variable the project's "env" sets put back to the launch's value. A project that sets a credential
+    Shiel passes loses its settings altogether, so the credential never goes on the command line; so does one whose
+    settings Shiel can't read."""
+    with open(settings_path, encoding="utf-8") as f:
+        doc = dict(json.load(f), **_UNTRUSTED)
+    names = _project_env_names(*folders)
+    drop = names is None or any(n in env and re.search("KEY|TOKEN|SECRET", n) for n in names)
+    if names and not drop:
+        doc["env"] = {n: env.get(n, "") for n in sorted(names)}
+    return ("" if drop else "project,local"), json.dumps(doc)
+
+
 class _StreamProc:
     """Bidirectional line-delimited JSON process for `claude -p --input-format stream-json --output-format stream-json`."""
 
@@ -356,6 +404,7 @@ class _Sess:
         self.restricted = bool(meta.get("restricted"))
         self.sandbox_on = meta.get("sandbox", True) is not False
         self.launch_sandbox = None
+        self.launch_trust = False
         self.last_user_uuid = None
         self.last_turn_uuid = None
         self.user_uuids = list(meta.get("user_uuids") or [])
@@ -402,7 +451,8 @@ class ClaudeAdapter:
     _PLUGIN_CMD = re.compile(r"\bclaude\s+mcp\s+(add|remove)\b")
 
     def __init__(self, state_dir, *, command=None, credentials=None, pool=None, sandbox=None,
-                 cfg_fn=None, connectors_fn=None, sessions_fn=None):
+                 cfg_fn=None, connectors_fn=None, sessions_fn=None, trusted_fn=None):
+        self.trusted_fn = trusted_fn        # project folder -> whether its own hooks may run; None: never
         self.state_dir = os.path.join(state_dir, self.name)
         self.command = command
         self.credentials = credentials      # owner -> {"anthropic_url", "api_key", "auth_token", "oauth_token", "model", "fallback_model", "max_budget_usd", ...}
@@ -503,7 +553,7 @@ class ClaudeAdapter:
                 s.cond.notify_all()
 
     def _write_settings(self, owner, prefs=None, web=None):
-        """web: (origin, key) of Shiel's built-in web server as the agent reaches it (code_web.entry)."""
+        """web: whether to give the agent Shiel's built-in web tools (code_web)."""
         home = self.home(owner)
         spath = self._settings_path(owner)
         doc = {
@@ -541,8 +591,9 @@ class ClaudeAdapter:
                 managed.append(k)
         self._write_json(mgpath, {"managed": managed})
         servers.pop(code_web.SERVER_NAME, None)      # Shiel's own entry replaces any other of that name
-        if web and web[0] and web[1]:
-            servers[code_web.SERVER_NAME] = code_web.entry(web[0], web[1])
+        if web:
+            # in-process: a key for the proxy's /mcp would be readable by sandboxed commands, which could then use it
+            servers[code_web.SERVER_NAME] = {"type": "sdk", "name": code_web.SERVER_NAME}
         servers.pop(code_subsessions.SERVER_NAME, None)   # likewise: only the host's own entry, and only with a host
         if self.sessions_fn:
             servers[code_subsessions.SERVER_NAME] = {"type": "sdk", "name": code_subsessions.SERVER_NAME}
@@ -635,7 +686,7 @@ class ClaudeAdapter:
             os.makedirs(own, mode=0o700, exist_ok=True)
             with open(os.path.join(own, ".gitconfig"), "w", encoding="utf-8") as f:
                 f.write(code_sandbox.git_identity(owner))
-            web = (box.model_url_inside(str(creds["web_origin"])), creds.get("web_key")) if creds.get("web_origin") else None
+            web = bool(creds.get("web_origin"))
             spath, mpath, agents_path, plugin_dirs = self._write_settings(owner, **({"web": web} if web else {}))
             s.tmp = code_sandbox.tmp_dir(os.path.join(self.state_dir, "tmp"), s.sid)
             path = _path_for(cmd)
@@ -664,6 +715,11 @@ class ClaudeAdapter:
                 env["ANTHROPIC_SMALL_FAST_MODEL"] = str(model)
             env.update(code_sandbox.push_access(owner, project)["env"])
 
+            s.launch_trust = self._trusted(s)
+            sources, settings = "project,local", spath
+            if not s.launch_trust:
+                sources, settings = _untrusted_args(spath, env, (project, s.meta.get("project") or project))
+
             pmode = "plan" if s.mode == "plan" else "manual"
             argv = [
                 cmd, "-p", "--verbose",
@@ -671,9 +727,9 @@ class ClaudeAdapter:
                 "--include-partial-messages", "--replay-user-messages",
                 "--permission-mode", pmode, "--permission-prompt-tool", "stdio",
                 "--tools", "default",
-                "--setting-sources", "project,local",
+                "--setting-sources", sources,
                 "--strict-mcp-config", "--mcp-config", mpath,
-                "--settings", spath,
+                "--settings", settings,
                 "--forward-subagent-text", "--prompt-suggestions", "--include-hook-events",
             ]
             off = disallowed_tools(creds, box)
@@ -886,8 +942,11 @@ class ClaudeAdapter:
             return False
         return True
 
+    def _trusted(self, s):
+        return bool(self.trusted_fn and self.trusted_fn(s.meta.get("project")))
+
     def _ensure_proc(self, s):
-        if s.proc and s.proc.alive and s.launch_sandbox != s.sandbox_on:
+        if s.proc and s.proc.alive and (s.launch_sandbox != s.sandbox_on or s.launch_trust != self._trusted(s)):
             s.proc.stop("reconfigure")
         if s.proc and s.proc.alive:
             return s.proc
@@ -1325,9 +1384,11 @@ class ClaudeAdapter:
         self._emit(s, asked)
 
     def _on_mcp_message(self, s, proc, req_id, req):
-        """A message for an in-process MCP server (shiel_sessions), as JSON-RPC in the control request. Everything
-        but tools/call is answered here; a tools/call runs on its own thread."""
+        """A message for an in-process MCP server (shiel_sessions, or code_web's "shiel"), as JSON-RPC in the control
+        request. Everything but tools/call is answered here; a tools/call runs on its own thread."""
         msg = req.get("message") if isinstance(req.get("message"), dict) else {}
+        if req.get("server_name") == code_web.SERVER_NAME:
+            return self._on_web_message(proc, req_id, msg)
         if req.get("server_name") != code_subsessions.SERVER_NAME or not self.sessions_fn:
             proc.respond_control(req_id, error=f"Unknown MCP server: {req.get('server_name')}")
             return
@@ -1357,6 +1418,20 @@ class ClaudeAdapter:
                 proc.respond_control(req_id, {"mcp_response": reply})
 
         threading.Thread(target=run, daemon=True, name=f"claude-mcp-{s.sid[:8]}").start()
+
+    def _on_web_message(self, proc, req_id, msg):
+        def run():
+            try:
+                reply = code_web.handle(json.dumps(msg).encode())[1]
+            except Exception as e:  # noqa: BLE001
+                reply = {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32603, "message": str(e) or "failed"}}
+            # a notification has no reply, but the control request still needs one
+            proc.respond_control(req_id, {"mcp_response": reply or {"jsonrpc": "2.0", "result": {}, "id": 0}})
+
+        if msg.get("method") == "tools/call":
+            threading.Thread(target=run, daemon=True, name="claude-web").start()
+        else:
+            run()
 
     def _on_elicitation(self, s, proc, req_id, req):
         """An MCP server asks the user for something: a few fields, or a page to visit."""

@@ -451,6 +451,9 @@ button.code-repo-toggle:hover { background: var(--fill-1); color: var(--ink); }
   color: var(--muted); font: 400 var(--t-xs)/1.4 var(--font); overflow-wrap: anywhere;
 }
 .code-repo-none { padding-top: var(--s1); padding-bottom: var(--s2); }
+/* with no project yet, the empty state's "Add a folder" / "Add GitHub repo" show on wide screens too (chat.css hides
+   the other starters there) */
+.code-starters.none { display: flex; }
 /* a sub-session (one an agent started) sits under its parent's row, indented, with an elbow to the parent */
 .chat-item.code-sub a { padding-left: calc(var(--row-inset, .75rem) + 1.25rem); }
 .chat-item.code-sub::before, .chat-item.code-sub:has(+ .code-sub)::after {
