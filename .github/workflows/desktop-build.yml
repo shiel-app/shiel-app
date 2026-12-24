@@ -109,7 +109,7 @@ jobs:
       # github.workflow is the caller's name when release.yml calls this, so a release build never
       # shares (and cancels) a group with a branch build
       # per platform: one group for the whole matrix made the legs cancel each other
-      group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.ref }}-${{ matrix.platform }}
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || inputs.ref || github.ref }}-${{ matrix.platform }}
       cancel-in-progress: true
     strategy:
       fail-fast: false
@@ -131,26 +131,25 @@ jobs:
       # a manual test run can point its app at a branch with install_ref instead
       # a manual run with sign: true takes the release signing path below but only uploads workflow artifacts
       SHIEL_RELEASE_REF: ${{ inputs.ref || inputs.install_ref }}
-      # tauri build signs the updater artifacts with these (release builds only; empty otherwise)
-      TAURI_SIGNING_PRIVATE_KEY: ${{ (inputs.ref != '' || inputs.sign) && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ (inputs.ref != '' || inputs.sign) && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: desktop/package-lock.json
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: stable
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: desktop/src-tauri -> target
 
@@ -187,10 +186,10 @@ jobs:
       # key never reaches branch or PR builds. Secrets can't be tested in `if:`, so map to env first.
       - name: Prepare updater signing (release only)
         env:
-          UPD_KEY: ${{ (inputs.ref != '' || inputs.sign) && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          HAS_UPD_KEY: ${{ (inputs.ref != '' || inputs.sign) && secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
           UPD_PUBKEY: ${{ (inputs.ref != '' || inputs.sign) && vars.TAURI_UPDATER_PUBKEY || '' }}
         run: |
-          if [ -n "$UPD_KEY" ] && [ -n "$UPD_PUBKEY" ]; then
+          if [ "$HAS_UPD_KEY" = "true" ] && [ -n "$UPD_PUBKEY" ]; then
             cfg="$RUNNER_TEMP/updater-config.json"
             python3 -c 'import json,os,sys; json.dump({"bundle":{"createUpdaterArtifacts":True},"plugins":{"updater":{"pubkey":os.environ["UPD_PUBKEY"]}}}, open(sys.argv[1],"w"))' "$cfg"
             echo "SHIEL_UPDATER_CONFIG=$cfg" >> "$GITHUB_ENV"
@@ -233,6 +232,9 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          # tauri build signs the updater artifacts with these; only the signing steps see them
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           SHIEL_REQUIRE_NOTARIZATION: '1'
         working-directory: desktop
         run: |
@@ -265,6 +267,9 @@ jobs:
 
       - name: Build release bundle (Windows .msi + NSIS)
         if: runner.os == 'Windows'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ (inputs.ref != '' || inputs.sign) && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ (inputs.ref != '' || inputs.sign) && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         working-directory: desktop
         run: |
           args=()
@@ -283,7 +288,7 @@ jobs:
         run: python scripts/bench_desktop.py --platform ci --json bench-report.json
 
       - name: Upload test build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: shiel-desktop-${{ matrix.platform }}
           path: |

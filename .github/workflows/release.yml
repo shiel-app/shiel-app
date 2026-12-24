@@ -26,7 +26,7 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.tag || github.ref }}
       - id: v
@@ -39,8 +39,18 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
 
-  build:
+  # Nothing is built or published until the test suite passes on the tag
+  test:
     needs: verify
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/tests.yml
+    with:
+      ref: ${{ needs.verify.outputs.tag }}
+
+  build:
+    needs: [verify, test]
     uses: ./.github/workflows/desktop-build.yml
     with:
       ref: ${{ needs.verify.outputs.tag }}
@@ -58,10 +68,10 @@ jobs:
     needs: [verify, build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.verify.outputs.tag }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: shiel-desktop-*
           path: artifacts
@@ -102,7 +112,7 @@ jobs:
           test -s notes.md || echo "Shiel $v" > notes.md
           cat notes.md
       # latest.json is what installed apps poll (releases/download/updates/latest.json). Only built from
-      # signed installers; without the signing key there are none, so the release ships as before.
+      # signed installers, so it is missing when the updater key or public key is: fail, don't publish.
       - name: Update manifest (latest.json)
         env:
           TAG: ${{ needs.verify.outputs.tag }}
@@ -110,11 +120,11 @@ jobs:
         run: |
           python3 scripts/make_update_manifest.py --dist dist --tag "$TAG" \
             --repo "$REPO" --notes notes.md
-          if [ -f dist/latest.json ]; then
-            cat dist/latest.json
-          else
-            echo "::notice::No signed installers, so no latest.json. Set the TAURI_SIGNING_PRIVATE_KEY secret and the TAURI_UPDATER_PUBKEY variable to enable in-app updates."
+          if [ ! -f dist/latest.json ]; then
+            echo "::error::No signed installers, so no latest.json. Set the TAURI_SIGNING_PRIVATE_KEY secret and the TAURI_UPDATER_PUBKEY variable."
+            exit 1
           fi
+          cat dist/latest.json
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -136,7 +146,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          [ -f dist/latest.json ] || exit 0
           if ! gh release view updates >/dev/null 2>&1; then
             gh release create updates --prerelease --title "Update manifest" \
               --notes "Rolling release that holds latest.json for in-app updates. Do not delete." \
