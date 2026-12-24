@@ -7,6 +7,8 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
+import types
 import unittest
 from unittest import mock
 
@@ -83,7 +85,9 @@ class Server(unittest.TestCase):
             mock.patch.object(server.Job, "save", lambda self: None),
             mock.patch.object(server.Job, "_notify", lambda *a: None),
             mock.patch.object(server.http.client, "HTTPConnection", FakeConn),
-            mock.patch.object(server.threading, "Thread", self.capture),
+            # server.py's own name only: patching threading.Thread itself would also run the model registry's
+            # background read inline, inside the lock that read waits for
+            mock.patch.object(server, "threading", types.SimpleNamespace(**{**vars(threading), "Thread": self.capture})),
             mock.patch.object(server, "context_window", lambda: 4000),
             mock.patch.object(server, "lora_loaded", lambda: False),   # FakeConn scripts only chat replies
             mock.patch.dict(server.JOBS, clear=True),
@@ -147,6 +151,16 @@ class Server(unittest.TestCase):
         self.assertIn("how old is she?", msgs[1]["content"])
         self.assertNotIn("Nice name.", json.dumps(msgs))
         self.assertNotIn("/compact", json.dumps(msgs))
+
+    def test_reply_starts_while_the_model_list_is_due(self):
+        # over a minute into a full run the registry's next lookup starts a background read of the server's models
+        listing = server.RUNTIME_REGISTRY._server_models
+        with listing._lock:
+            listing._due = 0.0
+        self.st.put_chat(self.owner, {"id": "chat-d", "messages": []}, 0)
+        doc = self.send("chat-d", "hi", text_reply("hello"))
+        self.assertEqual(doc["messages"][-1]["content"], "hello")
+        self.assertEqual(len(self.runs), 1)   # only the reply ran inline
 
     def test_compact_with_nothing_before(self):
         self.st.put_chat(self.owner, {"id": "chat-e", "messages": []}, 0)
