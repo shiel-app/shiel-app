@@ -154,7 +154,10 @@ class Profile(unittest.TestCase):
             os.makedirs(os.path.join(proj, d))
         for f in (".git/config", ".mcp.json"):
             open(os.path.join(proj, f), "w").close()
-        a = cs.bwrap_args(self.plan(proj))
+        plan = self.plan(proj)
+        drop = cs._stand_ins(plan)
+        self.addCleanup(drop)
+        a = cs.bwrap_args(plan)
         triples = [(a[i], a[i + 1], a[i + 2]) for i in range(len(a) - 2)]
         j = lambda *x: os.path.join(proj, *x)
         for p in (".git/hooks", ".git/config", ".claude", ".mcp.json"):
@@ -162,8 +165,43 @@ class Profile(unittest.TestCase):
         for p in (".git", "sub/.git", ".claude/worktrees"):
             self.assertIn(("--bind", j(p), j(p)), triples, p)
         self.assertIn(("--tmpfs", j("sub/.git/hooks"), "--remount-ro"), triples)        # not there yet
-        self.assertIn(("--tmpfs", j(".qwen"), "--remount-ro"), triples)
+        for p in (".qwen", ".vscode", ".git/commondir"):                                # stand-ins
+            self.assertIn(("--ro-bind", j(p), j(p)), triples, p)
         self.assertGreater(a.index(j(".claude/worktrees")), a.index(j(".claude")))
+
+    def test_bwrap_stand_ins_come_and_go(self):
+        proj = os.path.join(self.root, "proj")
+        mod = os.path.join(proj, ".git/modules/libs/foo")
+        for d in (".git/hooks", mod, ".vscode"):
+            os.makedirs(os.path.join(proj, d))
+        for f in (".git/config", ".git/HEAD", mod + "/config", mod + "/HEAD"):
+            open(os.path.join(proj, f), "w").close()
+        with open(os.path.join(proj, ".git/config"), "w") as f:
+            f.write("[extensions]\n\tworktreeConfig = true\n[core]\n\thooksPath = tools/hooks\n")
+        j = lambda *x: os.path.join(proj, *x)
+        plan = self.plan(proj)
+        first, second = cs._stand_ins(plan), cs._stand_ins(plan)
+        with open(j(".git/commondir")) as f:
+            self.assertEqual(f.read(), ".\n")
+        a = cs.bwrap_args(plan)
+        for p in (j(".git/commondir"), j(".git/config.worktree"), j("tools/hooks"), j(".claude"),
+                  os.path.join(mod, "commondir"), os.path.join(mod, "config")):
+            self.assertEqual(a[a.index(p) - 1], "--ro-bind", p)
+        for p in (j(".git/modules"), j(".git/modules/libs"), mod):          # none of them can be moved aside
+            self.assertEqual(a[a.index(p) - 1], "--bind", p)
+        first()
+        self.assertTrue(os.path.exists(j(".git/commondir")), "another launch still relies on it")
+        with open(j(".claude", "settings.json"), "w") as f:                 # the user's own, made meanwhile
+            f.write("{}")
+        second()
+        for p in (".git/commondir", ".git/config.worktree", ".qwen", "tools/hooks", ".git/modules/libs/foo/commondir"):
+            self.assertFalse(os.path.exists(j(p)), p)
+        self.assertTrue(os.path.exists(j(".claude/settings.json")))
+        self.assertTrue(os.path.isdir(j(".vscode")), "the project's own")
+        with open(j(".git/commondir"), "w") as f:                           # left by a crash: taken over, then removed
+            f.write(".\n")
+        cs._stand_ins(plan)()
+        self.assertFalse(os.path.exists(j(".git/commondir")))
 
     def test_bwrap_skips_missing_secrets_in_a_read_only_folder(self):
         """~/.cargo without a credentials file: masking the missing file made bwrap fail to start."""
@@ -616,11 +654,32 @@ class RealEnforcement(unittest.TestCase):
                   "echo {} > opencode.json", "mkdir -p sub/.claude", "mkdir sub2 && git init -q sub2",
                   "mkdir st && mv st .opencode", "echo x > .vscode/tasks.json", "mkdir .husky",
                   "echo x > .qwen/settings.json", "mv .qwen q"):
+            if HAVE == "bwrap" and c in ("mkdir .Claude", "echo {} > .mcp.json", "echo {} > opencode.json",
+                                         "mkdir -p sub/.claude", "mkdir sub2 && git init -q sub2"):
+                continue      # bwrap can't refuse these: see "Not covered there" above GUARDED_DIRS
             r = self.sh(c)
             self.assertNotEqual(r.returncode, 0, c)
         hooks = os.listdir(os.path.join(self.proj, ".git", "hooks"))
         self.assertEqual([h for h in hooks if not h.endswith(".sample")], [])
         self.assertFalse(os.path.exists(os.path.join(self.proj, ".claude", "settings.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.proj, ".git", "commondir")))      # nothing left behind
+
+    def test_a_submodule_cannot_be_made_to_run_something_later(self):
+        lib = os.path.join(self.r, "lib")
+        os.makedirs(lib)
+        run = lambda cwd, *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c",
+                                              "protocol.file.allow=always", *a], cwd=cwd, check=True, capture_output=True)
+        run(lib, "init", "-q")
+        run(lib, "commit", "-q", "--allow-empty", "-m", "x")
+        self.git("init", "-q", "-b", "main")
+        run(self.proj, "submodule", "add", "-q", lib, "libs/foo")
+        self.git("commit", "-qm", "init")
+        r = self.sh("cd libs/foo && echo a > a && git add a && git commit -qm two && git status --short")
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        m = ".git/modules/libs/foo"
+        for c in (f"echo x > {m}/hooks/pre-commit", f"echo x >> {m}/config", f"mv {m} {m}2", "mv .git/modules m",
+                  "mv .git/modules/libs l") + ((f"echo x > {m}/commondir",) if HAVE == "bwrap" else ()):
+            self.assertNotEqual(self.sh(c).returncode, 0, c)
 
     def test_git_commit_in_the_project(self):
         self.git("init", "-q")             # inside the sandbox it can't: .git/config and hooks are read-only there

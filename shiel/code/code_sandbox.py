@@ -330,11 +330,13 @@ def plan(project, tmp, agent_dir, s, *, home=None, exe=None, path_dirs=(), prote
 # read-only inside, so git add / commit / branch / worktree work and planting does not.
 # Not covered: a new folder with such files moved into the project as a whole (only the moved folder's own
 # name is checked), and files that are the project's own code (package.json scripts, Makefile).
-# Because of this, "git init" and "git clone" into the project fail inside the sandbox.
+# Because of this, "git init" and "git clone" into the project fail inside the sandbox on macOS.
+# On Linux bwrap can only lock what exists, so Shiel puts empty stand-ins there for the length of a launch
+# (_stand_ins). Not covered there: a new GUARDED_FILES file (an empty one would be committed by "git add -A"),
+# and a new agent or editor folder, or a new repository, below the project's top folder.
 GUARDED_DIRS = (".claude", ".qwen", ".opencode", ".codex", ".gemini", ".agents", ".vscode", ".husky", ".githooks")
 GUARDED_FILES = ("opencode.json", "opencode.jsonc", ".mcp.json")
-# bwrap can't protect a folder that isn't there without making it: these are made (empty) in a project
-_MADE_ON_LINUX = (".claude", ".qwen", ".opencode", ".codex", ".gemini")
+_NO_COMMONDIR = ".\n"      # a commondir file that changes nothing: the git folder is its own common folder
 
 
 def _guarded_names():
@@ -415,6 +417,7 @@ def _seatbelt_guards(p, ref):
         # a folder is refused: "git worktree add" writes a .git file
         lines.append(f"(deny file-write* {literal(os.path.join(root, '.git'))} {rx(f'/{git}$')})")
         lines.append(f"(deny file-write* (require-all {rx(f'/(.*/)?{git}$')} (vnode-type DIRECTORY)))")
+        lines += [f"(deny file-write* {literal(step)})" for step in _module_steps(os.path.join(root, ".git"))]
         extras = _git_extras(root)
         if ".git" in root.split("/"):        # a granted folder inside a repository (worktree sessions)
             extras += [(os.path.join(root, n), n == "hooks") for n in ("hooks", "config", "config.worktree", "commondir")]
@@ -451,6 +454,126 @@ def _walk_guarded(root, depth=4, limit=6000):
     return gits, guarded
 
 
+def _module_dirs(git):
+    """The git folders of submodules, .git/modules/<name> (a name may hold slashes, and they nest). Known by their
+    config alone: it is the file an agent can't delete to make the folder go unnoticed at the next launch."""
+    out = []
+    for top, subs, names in os.walk(os.path.join(git, "modules")):
+        if "config" in names:
+            out.append(top)
+            subs[:] = [n for n in subs if n == "modules"]
+        if len(out) > 200:
+            break
+    return out
+
+
+def _top_gits(root, gits):
+    """gits (found under root), and root itself when what was granted is a repository's git folder."""
+    own = ".git" in root.split("/") and os.path.isfile(os.path.join(root, "HEAD")) \
+        and os.path.isdir(os.path.join(root, "objects"))
+    return [*gits, root] if own else list(gits)
+
+
+def _module_steps(git):
+    """Every folder from git down to each submodule's git folder: moving one aside would swap what is in it."""
+    out = []
+    for mod in _module_dirs(git):
+        step = git
+        for part in os.path.relpath(mod, git).split(os.sep):
+            step = os.path.join(step, part)
+            out.append(step)
+    return list(dict.fromkeys(out))
+
+
+_HELD = {}                      # stand-in path -> [its text, None for a folder; launches relying on it]
+_HELD_LOCK = threading.Lock()
+
+
+def _stand_ins(p):
+    """bwrap can't lock a file or folder that isn't there, so an agent could create it: a commondir that sends git
+    to a config of the agent's own, an agent's settings folder, a missing hooks folder. This makes harmless ones
+    before the launch, for _bwrap_guards to lock. Returns a function that removes them again (when no other launch
+    relies on them, and only while they are still what was made here)."""
+    want = {}
+    for root in dict.fromkeys([p.project] + list(p.write)):
+        if not os.path.isdir(root):
+            continue
+        gits, _ = _walk_guarded(root)
+        for d in [d for g in _top_gits(root, gits) for d in [g, *_module_dirs(g)]]:
+            want[os.path.join(d, "commondir")] = _NO_COMMONDIR
+            try:
+                with open(os.path.join(d, "config"), encoding="utf-8", errors="replace") as f:
+                    if re.search(r"(?im)^\s*worktreeconfig\s*(=\s*(true|yes|on|1)\s*)?$", f.read(200_000)):
+                        want[os.path.join(d, "config.worktree")] = ""
+            except OSError:
+                pass
+        for path, is_dir in _git_extras(root):
+            if is_dir and _inside_exact(path, root):
+                want[path] = None
+        if root == p.project:
+            want.update({os.path.join(root, n): None for n in _guarded_names()[0]})
+    mine = []
+    with _HELD_LOCK:
+        for path, text in want.items():
+            if path in _HELD:
+                _HELD[path][1] += 1
+                mine.append(path)
+                continue
+            try:
+                if text is None:
+                    os.makedirs(path)
+                else:
+                    with open(path, "x", encoding="utf-8") as f:
+                        f.write(text)
+            except FileExistsError:
+                if text != _NO_COMMONDIR or _read_text(path) != text:
+                    continue         # the project's own; a commondir like ours was left by a crash
+            except OSError:
+                continue
+            _HELD[path] = [text, 1]
+            mine.append(path)
+
+    def drop():
+        with _HELD_LOCK:
+            for path in mine:
+                held = _HELD.get(path)
+                if not held:
+                    continue
+                held[1] -= 1
+                if held[1] > 0:
+                    continue
+                del _HELD[path]
+                try:
+                    if held[0] is None:
+                        os.rmdir(path)               # only when empty
+                    elif _read_text(path) == held[0]:
+                        os.unlink(path)
+                except OSError:
+                    pass
+            mine.clear()
+    return drop
+
+
+def _read_text(path):
+    try:
+        if os.path.islink(path):
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(4096)
+    except OSError:
+        return None
+
+
+class _Cleanup:
+    """What launch() returns in place of a HostRelay when there is only something to put away."""
+
+    def __init__(self, drop):
+        self._drop = drop
+
+    def close(self):
+        self._drop()
+
+
 def _bwrap_guards(p):
     a = []
 
@@ -463,18 +586,22 @@ def _bwrap_guards(p):
         if not os.path.isdir(root):
             continue
         gits, guarded = _walk_guarded(root)
-        if root == p.project:
-            guarded += [os.path.join(root, n) for n in _MADE_ON_LINUX if not os.path.lexists(os.path.join(root, n))]
         for path in guarded:
-            hold(path, os.path.isdir(path) or os.path.basename(path) in _MADE_ON_LINUX)
+            hold(path, os.path.isdir(path))
             trees = os.path.join(path, "worktrees")
             if os.path.isdir(trees):
                 a.extend(["--bind", trees, trees])
-        for git in gits:
+        for git in _top_gits(root, gits):
             a.extend(["--bind", git, git])          # a mount point can't be moved aside
             hold(os.path.join(git, "hooks"), True)
             for n in ("config", "config.worktree", "commondir"):
                 hold(os.path.join(git, n), False)
+            for step in _module_steps(git):
+                a.extend(["--bind", step, step])
+            for mod in _module_dirs(git):
+                hold(os.path.join(mod, "hooks"), True)
+                for n in ("config", "config.worktree", "commondir"):
+                    hold(os.path.join(mod, n), False)
         inside = [(os.path.join(root, n), n == "hooks") for n in ("hooks", "config", "config.worktree", "commondir")] \
             if ".git" in root.split("/") else []
         for path, is_dir in _git_extras(root) + inside:
@@ -560,7 +687,7 @@ def seatbelt(p):
 
 # ---------------------------------------------------------------- Linux: bubblewrap
 def bwrap_args(p, relay_script=None):
-    """bwrap's arguments before the agent's argv (Linux; not verified on a Linux machine here)."""
+    """bwrap's arguments before the agent's argv (Linux)."""
     a = ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
          "--unshare-cgroup-try", "--cap-drop", "ALL", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
          "--tmpfs", "/tmp", "--tmpfs", "/var/tmp", "--tmpfs", "/run", "--tmpfs", p.home]
@@ -626,6 +753,7 @@ class HostRelay:
 
     def __init__(self, path, port):
         self.path, self.port = path, port
+        self.drop = None           # puts away what _stand_ins made for this launch
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.bind(path)
         os.chmod(path, 0o600)
@@ -652,6 +780,8 @@ class HostRelay:
             os.unlink(self.path)
         except OSError:
             pass
+        if self.drop:
+            self.drop()
 
 
 def _pipe(a, b):
@@ -776,8 +906,9 @@ class Box:
 
     def launch(self, argv, project, tmp, agent_dir, agents_root, exe=None, path_dirs=(), relay_dir=None,
                worktrees=None):
-        """(argv to run, Plan or None, HostRelay or None). Files the agent's own arguments name (a
-        script it runs) are readable."""
+        """(argv to run, Plan or None, something to close() when the agent has ended, or None: a HostRelay on Linux
+        with network "model", else what puts away the stand-ins). Files the agent's own arguments name (a script it
+        runs) are readable."""
         self.check()
         if not self.active:
             return list(argv), None, None
@@ -796,6 +927,12 @@ class Box:
             except OSError:
                 pass
             relay = HostRelay(p.relay, p.ports[0])
+        if self.have == "bwrap":
+            drop = _stand_ins(p)
+            if relay:
+                relay.drop = drop
+            else:
+                relay = _Cleanup(drop)
         return wrap(argv, p, self.have, relay_script=os.path.abspath(__file__)), p, relay
 
 
