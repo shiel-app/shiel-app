@@ -32,6 +32,9 @@ Routes (server.py, signed in, same-origin, scoped to the caller's account):
                                        -> 201 doc (the user's own form, so no proposal)
   PUT    /api/routines/<id>            partial: enabled, title, text, schedule, tz, mode, web, quiet_ok
   DELETE /api/routines/<id>            the routine goes; its chat stays, as an ordinary chat
+  GET    /api/routines/unseen          {"reminders": [{"id", "title", "text", "due": ms}]}: sent reminders not
+                                       dismissed yet
+  POST   /api/routines/<id>/seen       dismisses one ("last": {"unseen"} is cleared)
   POST   /api/routines/<id>/run        run now / send now; not late, doesn't move next_at
   POST   /api/routines/preview         {"schedule" | "when", "tz"?, "kind"?} -> {"ok", "schedule", "describe",
                                         "upcoming": [ms x3], "problems": [str]}

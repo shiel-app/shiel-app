@@ -68,9 +68,9 @@ TOOLS = [
     {"type": "function", "function": {
         "name": "fetch_url",
         "description": "Read a web page or PDF and return its main text as Markdown. Long documents "
-                       "come in parts: call again with start set to next_start to continue reading. "
-                       "Only addresses from the user, from search results or from pages you have read "
-                       "can be opened, so search first rather than guessing URLs.",
+                       "come in parts: call again with the same url and start set to next_start to continue "
+                       "reading. Addresses the user typed or a search returned open right away. Any other "
+                       "address (a link on a page, a guess) waits for the user to allow it, so search first.",
         "parameters": {"type": "object", "properties": {
             "url": {"type": "string", "description": "An http or https URL."},
             "start": {"type": "integer", "minimum": 0, "description": "Character offset to read from. Default 0."},
@@ -80,7 +80,11 @@ TOOLS = [
 
 
 class ToolError(Exception):
-    pass
+    shown = None    # what the user sees, when the model is told something else
+
+    def __init__(self, message, shown=None):
+        super().__init__(message)
+        self.shown = shown
 
 
 # ---------------------------------------------------------------- media helpers
@@ -392,68 +396,138 @@ def _download(url, should_stop=None):
         raise ToolError("the site took too long to respond")
 
 
+# A link as a person writes one: http(s)://… or www.… A bare name (notes.md, main.rs, example.com)
+# is not one, so it opens only with approval.
+_TYPED = re.compile(r"(?<![\w.@/-])(?:https?://|www\.)[^\s<>`\\\"。、，！？：；（）「」『』【】《》…“”‘’]+", re.I)
+_CJK = re.compile("[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+MAX_URL = 8000
+
+
+def typed_urls(text):
+    """The links written out in text, without the punctuation around them."""
+    out = []
+    for u in _TYPED.findall(str(text or "")):
+        cjk = _CJK.search(u)    # Japanese or Chinese text often follows a link with no space
+        for u in ([u, u[:cjk.start()]] if cjk else [u]):
+            while u:
+                opener = {")": "(", "]": "[", "}": "{"}.get(u[-1])
+                if u[-1] not in ".,;:!?'*|" and not (opener and u.count(u[-1]) > u.count(opener)):
+                    break
+                u = u[:-1]
+            if u.lower().startswith("www."):
+                u = "https://" + u
+            if u:
+                out.append(u)
+    return out
+
+
+def searched_urls(messages):
+    """Addresses that earlier web searches in these stored chat messages returned."""
+    out = []
+    for m in messages or []:
+        if m.get("role") != "assistant":
+            continue
+        for step in m.get("steps") or []:
+            if isinstance(step, dict) and step.get("name") == "web_search" and step.get("ok"):
+                out += [r["url"] for r in (step.get("sources") or []) + (step.get("media") or [])
+                        if isinstance(r, dict) and isinstance(r.get("url"), str)]
+    return out
+
+
 def _norm(u):
-    p = urllib.parse.urlsplit(u.strip())
-    return urllib.parse.urlunsplit((p.scheme.lower(), p.netloc.lower(), p.path.rstrip("/") or "/", p.query, ""))
+    """An address as compared: only what never changes the request is folded (the case of the scheme and
+    host, a default port, an empty path and the fragment). None if it isn't an http(s) address."""
+    try:
+        p = urllib.parse.urlsplit(u.strip())
+    except ValueError:
+        return None
+    scheme = p.scheme.lower()
+    if scheme not in ("http", "https") or not p.netloc:
+        return None
+    user, at, host = p.netloc.rpartition("@")
+    if host.isascii():
+        host = host.lower()
+    default = ":80" if scheme == "http" else ":443"
+    host = host.removesuffix(default).removesuffix(":")
+    return urllib.parse.urlunsplit((scheme, user + at + host, p.path or "/", p.query, ""))
 
 
-def urls_in(text, base=None):
-    """Absolute http(s) URLs in text, including Markdown links (resolved against base)."""
-    text = str(text or "")
-    out = set()
-    for u in re.findall(r"https?://[^\s\"'<>\]\\]+", text):
-        out.add(u.rstrip(".,;:!?)"))
-        out.add(u.rstrip(".,;:!?"))
-    if base:
-        for u in re.findall(r"\]\(([^)\s]+)\)", text):
-            if not u.startswith(("http://", "https://", "#", "mailto:", "javascript:", "data:")):
-                out.add(urllib.parse.urljoin(base, u))
-    return {u for u in out if urllib.parse.urlsplit(u).scheme in ("http", "https")}
+def shown_url(u):
+    """The whole address in plain ASCII, for the approval card: a look-alike letter in a host shows as
+    punycode, and spaces, direction marks and other non-ASCII characters as percent codes."""
+    p = urllib.parse.urlsplit(u)
+    safe = "!$%&'()*+,/:;=?@[]-._~"
+    user, at, host = p.netloc.rpartition("@")
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode()
+        except UnicodeError:
+            pass
+    return urllib.parse.urlunsplit((p.scheme, urllib.parse.quote(user, safe=safe) + at
+                                    + urllib.parse.quote(host, safe=safe), urllib.parse.quote(p.path, safe=safe),
+                                    urllib.parse.quote(p.query, safe=safe), ""))
 
 
 class LinkPolicy:
-    """Which addresses fetch_url may open, so a prompt-injected page can't make the model send
-    conversation text somewhere by building a URL out of it. Allowed: any page on a site the
-    user typed, and exact links that came from the user, a search result or a page already read."""
+    """Which addresses fetch_url may open without asking, so a prompt-injected page can't make the model
+    send conversation text somewhere by building a URL out of it: exactly the links the user typed and
+    the ones a search returned. Nothing read from a page, a file, a memory or a reply counts."""
 
     def __init__(self, user_texts=()):
-        self.hosts, self.urls = set(), set()
+        self.urls, self.denied = set(), set()
         for t in user_texts:
-            self.hosts |= hosts_in(t)
-            self.urls |= {_norm(u) for u in urls_in(t)}
+            self.learn(t)
 
-    def learn(self, text, base=None):
-        self.urls |= {_norm(u) for u in urls_in(text, base)}
+    def add(self, url):
+        n = _norm(url)
+        if n:
+            self.urls.add(n)
+
+    def learn(self, text):
+        """Adds the links in text that came from the user or a search (never page content)."""
+        for u in typed_urls(text):
+            self.add(u)
 
     def allows(self, url):
-        host = (urllib.parse.urlsplit(url).hostname or "").lower()
-        return _known(host, self.hosts) or _norm(url) in self.urls
+        return _norm(url) in self.urls
+
+    def check(self, url, ask=None):
+        """Raises ToolError unless url may be opened. ask(url) -> "once" | "always" | "deny" | "timeout"
+        asks the user; None means there is nobody to ask (a scheduled run)."""
+        if self.allows(url):
+            return
+        if _norm(url) is None or len(url) > MAX_URL:
+            raise ToolError("that isn't an address that can be opened")
+        if ask is None:
+            raise ToolError("this address can't be opened in a scheduled run. It isn't written in the routine "
+                            "and no search returned it, so opening it needs the user's approval and nobody is "
+                            "there to give it. Search and open a result, or say you couldn't read the page",
+                            "Needs your approval, so a scheduled run can't open it")
+        if _norm(url) in self.denied:
+            raise ToolError("the user already declined this address. Don't try it again", "You didn't allow this page")
+        decision = ask(url)
+        if decision not in ("once", "always"):
+            self.denied.add(_norm(url))
+            why = "nobody answered the request to open" if decision == "timeout" else "the user didn't allow opening"
+            raise ToolError(f"{why} this address. Don't try it or a variation of it again; answer with what you "
+                            "have and say which page you couldn't read",
+                            "Nobody answered in time" if decision == "timeout" else "You didn't allow this page")
+        self.add(url)
 
 
-def hosts_in(text):
-    """Host names mentioned in text (full URLs or bare domains like example.com)."""
-    text = str(text or "")
-    hosts = {h.lower().split(":")[0].strip(".") for h in re.findall(r"https?://([^/\s\"'<>)\]\\]+)", text)}
-    hosts |= {h.lower() for h in re.findall(r"\b((?:[a-z0-9-]+\.)+[a-z]{2,24})\b", text, re.I)}
-    return {h for h in hosts if h and "." in h}
-
-
-def _known(host, allowed):
-    host = host.lower().strip(".")
-    return any(host == h or host.endswith("." + h) or h.endswith("." + host) for h in allowed)
-
-
-def fetch_url(url, start=0, should_stop=None, links=None, **_):
+def fetch_url(url, start=0, should_stop=None, links=None, ask=None, **_):
     url = str(url or "").strip()
     if not urllib.parse.urlsplit(url).scheme:
         url = "https://" + url
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        raise ToolError("that isn't an address that can be opened")
     if parts.scheme not in ("http", "https"):
         raise ToolError("only http and https URLs can be read")
     url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
-    if links is not None and not links.allows(url):
-        raise ToolError("this address didn't come from the user, a search result or a page you read, so it "
-                        "can't be opened. Search for the page first, then open a link from the results")
+    if links is not None:
+        links.check(url, ask)
     note = None
     final, ctype, charset, data = _download(url, should_stop)
     truncated = len(data) > MAX_DOWNLOAD
@@ -490,7 +564,7 @@ def fetch_url(url, start=0, should_stop=None, links=None, **_):
     start = max(0, int(start or 0))
     part = text[start:start + PAGE_CHARS]
     nxt = start + PAGE_CHARS if start + PAGE_CHARS < len(text) else None
-    out = {"url": final, "title": title, "total_chars": len(text), "start": start, "next_start": nxt,
+    out = {"url": final, "requested": url, "title": title, "total_chars": len(text), "start": start, "next_start": nxt,
            "download_truncated": truncated, "content": part}
     if note:
         out["note"] = note
@@ -498,17 +572,19 @@ def fetch_url(url, start=0, should_stop=None, links=None, **_):
 
 
 # ---------------------------------------------------------------- dispatch
-def run_tool(name, args, safesearch=1, should_stop=None, links=None):
+def run_tool(name, args, safesearch=1, should_stop=None, links=None, ask=None):
     """Returns (text_for_model, ui_info). safesearch comes from the user's settings, not the model;
     should_stop lets a long download end when the user presses Stop; links (a LinkPolicy) limits
-    which addresses fetch_url may open, and learns the links each result offers (None = no limit)."""
-    args = {k: v for k, v in args.items() if k not in ("safesearch", "should_stop", "links")}
+    which addresses fetch_url may open and learns the ones a search returns (None = no limit), and
+    ask(url) asks the user about any other (see LinkPolicy.check)."""
+    args = {k: v for k, v in args.items() if k not in ("safesearch", "should_stop", "links", "ask")}
     try:
         if name == "web_search":
             out = web_search(**args, safesearch=0 if safesearch == 0 else 1)
             text = json.dumps(out, ensure_ascii=False)
             if links is not None:
-                links.learn(text)
+                for r in out["results"]:    # the result addresses only, never links inside a snippet
+                    links.add(r.get("url") or "")
             kind = args.get("type") if args.get("type") in ("images", "videos") else None
             ui = {"summary": f"{len(out['results'])} {kind or 'results'}",
                   "sources": [{"title": r.get("title") or r["url"], "url": r["url"]} for r in out["results"]]}
@@ -522,14 +598,12 @@ def run_tool(name, args, safesearch=1, should_stop=None, links=None):
                          "see all of these results as a gallery above your answer, so only embed the few "
                          "that best support what you are saying.") 
         elif name == "fetch_url":
-            out = fetch_url(**args, should_stop=should_stop, links=links)
-            if links is not None:
-                links.learn(out["url"])
-                links.learn(out["content"], base=out["url"])
+            out = fetch_url(**args, should_stop=should_stop, links=links, ask=ask)
             head = (f"URL: {out['url']}\nTitle: {out['title'] or '-'}\n"
                     + (f"Note: {out['note']}\n" if out.get("note") else "")
                     + f"Characters {out['start']}–{out['start'] + len(out['content'])} of {out['total_chars']}"
-                    + (f" (more: call fetch_url with start={out['next_start']})" if out["next_start"] else "")
+                    + (f" (more: call fetch_url with url={out.get('requested') or out['url']} and start={out['next_start']})"
+                       if out["next_start"] else "")
                     + "\n\n")
             text = head + out["content"]
             ui = {"summary": f"{out['total_chars']:,} characters",
@@ -538,7 +612,7 @@ def run_tool(name, args, safesearch=1, should_stop=None, links=None):
             raise ToolError(f"unknown tool {name}")
         return text, {"ok": True, **ui}
     except ToolError as e:
-        return f"Error: {e}", {"ok": False, "error": str(e)}
+        return f"Error: {e}", {"ok": False, "error": e.shown or str(e)}
     except TypeError as e:
         return f"Error: bad arguments: {e}", {"ok": False, "error": "bad arguments"}
     except Exception as e:

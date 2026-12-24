@@ -111,6 +111,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shiel.chat import generated_files  # noqa: E402
 from shiel.chat import tools  # noqa: E402  (web_search / fetch_url; needs the venv)
+from shiel.guard import tokens as guard_tokens  # noqa: E402  (Chat: no text becomes a control token)
 from shiel.chat import media  # noqa: E402
 from shiel.chat import store  # noqa: E402
 from shiel.accounts import content_access  # noqa: E402  (the "Unfiltered content" permission)
@@ -328,6 +329,31 @@ def _chat_upstream_parts():
     return UP
 
 
+def chat_reaches_providers():
+    """Whether Chat's model requests go through the API proxy, which is what sends a provider model's
+    conversation to its provider. Without it they go to the local model server, which would answer
+    under the provider's name, so Chat doesn't offer those models."""
+    if _chat_upstream_parts() is not UP:
+        return True
+    origin = broker_origin()      # "upstream" may itself be the proxy
+    if not origin:
+        return False
+    local = {"localhost", "127.0.0.1", "::1"}
+    proxy = urllib.parse.urlsplit(origin)
+    return proxy.port == UP.port and (proxy.hostname == UP.hostname or {proxy.hostname, UP.hostname} <= local)
+
+
+def _chat_cannot_serve(model_id):
+    """True for a provider model while Chat talks to the local model server directly."""
+    if not model_id or chat_reaches_providers():
+        return False
+    try:
+        spec = _resolve_registry_spec(model_id)
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(spec is not None and spec.provider)
+
+
 def _release_chat_job(job_id):
     """Tell the Model Broker a chat reply is done, so the model it kept loaded between the reply's
     tool rounds can swap out for another chat right away (else the hold lapses after job_gap_s).
@@ -403,6 +429,18 @@ def _models_for(payload, email):
     if not content_access.allowed(store.owner_key(email)):
         out["models"] = [{**m, "lora": False} for m in out["models"]]
     out["multi_model"] = len(out["models"]) > 1
+    return out
+
+
+def _chat_models(payload):
+    """payload (from _models_payload) as Chat may offer it (see chat_reaches_providers)."""
+    if chat_reaches_providers():
+        return payload
+    out = dict(payload)
+    out["models"] = [m for m in payload["models"] if not m.get("remote")]
+    out["multi_model"] = len(out["models"]) > 1
+    if any(m.get("remote") and m["id"] == out.get("default") for m in payload["models"]):
+        out["default"] = MODEL_ID
     return out
 
 
@@ -689,6 +727,16 @@ def _engine_body(body):
     return json.dumps(compat.adapt_chat(doc)).encode()
 
 
+def _guard_body(body):
+    """(body, cleaned): an encoded chat request in which no text can turn into the model's control tokens
+    (a page, a file or a memory planting a fake turn). Only this copy changes; what is stored and shown
+    doesn't. cleaned: replies must have the invisible mark taken out (tokens.strip_text)."""
+    if not body:
+        return body, False
+    doc, n = guard_tokens.neutralize_request(json.loads(body))
+    return (json.dumps(doc).encode(), True) if n else (body, False)
+
+
 def upstream(method, path, body=None, timeout=900):
     if method == "POST" and path.endswith("/chat/completions"):
         body = _engine_body(body)
@@ -705,9 +753,18 @@ def upstream(method, path, body=None, timeout=900):
 
 
 def upstream_json(path, method="GET", body=None, timeout=10):
-    conn, r = upstream(method, path, body=json.dumps(body).encode() if body is not None else None, timeout=timeout)
+    data, cleaned = json.dumps(body).encode() if body is not None else None, False
+    if method == "POST" and path.endswith("/chat/completions"):
+        data, cleaned = _guard_body(data)
+    conn, r = upstream(method, path, body=data, timeout=timeout)
     try:
-        return r.status, json.loads(r.read() or b"null")
+        out = json.loads(r.read() or b"null")
+        if cleaned and isinstance(out, dict):
+            for choice in out.get("choices") or []:
+                msg = choice.get("message") or {}
+                if isinstance(msg.get("content"), str):
+                    msg["content"] = guard_tokens.strip_text(msg["content"])
+        return r.status, out
     finally:
         conn.close()
 
@@ -1266,7 +1323,10 @@ def resolve_chat_mode(mode, msgs, uses_lora):
         loaded = _broker_ready_models()
     except Exception:  # noqa: BLE001
         loaded = frozenset()
-    return modes.resolve(mode, default_model=default_model_id(), fast_model=fast, quality_model=quality,
+    fast, quality, vision = (None if _chat_cannot_serve(m) else m for m in (fast, quality, vision))
+    default = default_model_id()
+    return modes.resolve(mode, default_model=MODEL_ID if _chat_cannot_serve(default) else default,
+                         fast_model=fast, quality_model=quality,
                          vision_model=vision, loaded=loaded, vision_models=vision_ids,
                          needs_vision=_turn_has_images(msgs), uses_lora=uses_lora,
                          effort_levels=_effort_levels, thinks=_model_thinks)
@@ -2028,6 +2088,7 @@ class Job:
         self.routine = None                    # a routine run: the routine's id (start_routine_run sets the rest)
         self.quiet_ok = False                  # a routine run may end in [nothing] (stored as quiet, no push)
         self.quiet = False
+        self.found = ()                        # addresses earlier searches in this chat returned
 
     def emit(self, ev, final=False):
         with self.cond:
@@ -2046,7 +2107,8 @@ class Job:
         self.approvals[call_id] = slot
         self.emit({"tool_progress": {"id": call_id, "approval": info}})
         key = f"chat:{self.chat_id}"
-        NOTIFY.update(self.account, key, "waiting", body=f"{info.get('app')} wants to use {info.get('tool')}",
+        NOTIFY.update(self.account, key, "waiting",
+                      body=info.get("notice") or f"{info.get('app')} wants to use {info.get('tool')}",
                       push="waiting")
         deadline = time.time() + connectors.APPROVAL_WAIT_S
         while not slot["event"].wait(1):
@@ -2096,9 +2158,11 @@ class Job:
         self.think_start = self.think_ms = None
         self.content_len = 0
         self.model = _clean_model_id(req.get("model")) or default_model_id()
-        # Where fetch_url may go: sites the user typed, and exact links from the user, search results
-        # and pages already read — so a prompt-injected page can't smuggle the conversation out in a URL.
+        # Where fetch_url may go without asking: exact links the user typed or a search returned, so a
+        # prompt-injected page can't smuggle the conversation out in a URL.
         self.links = tools.LinkPolicy(user_texts or ())
+        for u in self.found:
+            self.links.add(u)
         rounds = trims = 0
         effort_retried = False
         try:
@@ -2235,8 +2299,12 @@ class Job:
                         elif not web and name in ("web_search", "fetch_url"):
                             text, ui = "Error: internet access is off.", {"ok": False, "error": "internet is off"}
                         else:
+                            # a scheduled run has nobody to ask
+                            ask = None if self.routine else (lambda url, cid=call["id"]: self.approve(cid, {
+                                "app": "Web", "tool": "Open page", "name": "fetch_url", "once_only": True,
+                                "url": tools.shown_url(url), "notice": "Your OK is needed to open a web page"}))
                             text, ui = tools.run_tool(name, args, safesearch=self.safesearch,
-                                                      should_stop=lambda: self.cancelled, links=self.links)
+                                                      should_stop=lambda: self.cancelled, links=self.links, ask=ask)
                     finally:
                         self.in_tool = False
                     self.emit({"tool_done": {"id": call["id"], **sign_ui(ui)}})
@@ -2354,7 +2422,7 @@ class Job:
                 changed = True
             return changed
         try:
-            STORE.update_chat(self.account, self.chat_id, apply)
+            STORE.update_chat(self.account, self.chat_id, apply, naming=True)
         except Exception as e:
             sys.stderr.write(f"job {self.id}: could not store title: {e}\n")
 
@@ -2546,6 +2614,8 @@ class Job:
         if self.chat_id:
             headers["X-Shiel-Chat-Id"] = str(self.chat_id)
         headers["X-Shiel-Job-Id"] = str(self.id)   # the broker keeps this reply's model between rounds
+        body, cleaned = _guard_body(body)
+        strip = guard_tokens.strip_text if cleaned else (lambda s: s)
         self.conn.request("POST", "/v1/chat/completions", body=_engine_body(body), headers=headers)
         if self.cancelled or self.steered:
             raise ConnectionAbortedError
@@ -2591,8 +2661,7 @@ class Job:
             delta = choice.get("delta") or {}
             # llama-server says reasoning_content; vLLM, Ollama and others say reasoning
             think = delta.get("reasoning_content") or delta.get("reasoning")
-            if not isinstance(think, str):
-                think = ""
+            think = strip(think) if isinstance(think, str) else ""
             if think and quiet:
                 reasoning += think
             elif think:
@@ -2601,7 +2670,7 @@ class Job:
                 reasoning += think
                 self.emit({"r": think})
             if delta.get("content") and not stray:
-                piece, pending = pending + delta["content"], ""
+                piece, pending = pending + strip(delta["content"]), ""
                 cut = piece.find(TOOL_TAG)
                 if cut >= 0:
                     stray, piece = True, piece[:cut].rstrip()
@@ -2646,6 +2715,10 @@ class Job:
         for i in sorted(calls):
             c = calls[i]
             c["id"] = c["id"] or f"call_{secrets.token_hex(4)}"
+            if cleaned:   # the model may copy the mark into what it writes, raw or as a JSON escape
+                scrub = guard_tokens.OutputFilter()
+                c["function"]["arguments"] = (scrub.feed(c["function"]["arguments"].encode()) + scrub.flush()).decode()
+                c["function"]["name"] = strip(c["function"]["name"])
             if c["function"]["name"]:
                 out.append(c)
         return content, reasoning, out, finish, stray
@@ -2840,7 +2913,8 @@ def janitor_tick(now=None):
         for owner, doc in STORE.all_routines():   # once-reminders listed under Earlier, then gone
             last = doc.get("last") or {}
             if doc.get("kind") == "reminder" and not doc.get("enabled") and (doc.get("schedule") or {}).get("repeat") == "once" \
-                    and last.get("status") == "done" and now - (last.get("ran") or now) > routines.EARLIER_S:
+                    and last.get("status") == "done" and not last.get("unseen") \
+                    and now - (last.get("ran") or now) > routines.EARLIER_S:
                 STORE.delete_routine(owner, doc["id"])
     except Exception as e:  # noqa: BLE001
         sys.stderr.write(f"janitor: routines: {type(e).__name__}: {e}\n")
@@ -3089,7 +3163,10 @@ def send_reminder(owner, doc, due, now, manual=False):
     key = f"reminder:{doc['id']}"
     NOTIFY.update(owner, key, "done", title=doc["title"], body=body, url=url)
     NOTIFY.push(owner, "done", doc["title"], body, url, tag=key, presence=False)
-    return {"due": due, "ran": now, "status": "done", "late": late > routines.GRACE_S, "late_ms": round(max(0, late) * 1000)}
+    last = {"due": due, "ran": now, "status": "done", "late": late > routines.GRACE_S, "late_ms": round(max(0, late) * 1000)}
+    if not manual:
+        last["unseen"] = True   # the page shows a card until it is dismissed (POST /api/routines/<id>/seen)
+    return last
 
 
 def _skip_note(owner, doc, due, now):
@@ -3665,7 +3742,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/config":
             return self._config(email)
         if path == "/api/models":
-            return self._json(200, _models_for(_models_payload(), email))
+            return self._json(200, _chat_models(_models_for(_models_payload(), email)))
         if path == "/api/runtime/status":
             return self._runtime_status(email)
         if path == "/api/update-check":   # the user pressed "Check for updates"; answers are cached for an hour
@@ -4110,6 +4187,12 @@ class Handler(BaseHTTPRequestHandler):
         clock = (q.get("clock") or [""])[0] if method == "GET" else None
         if clock in ("12", "24"):   # the page's clock, so descriptions match the times it shows
             settings, _ = note_zone(owner, settings, None, clock)
+        if method == "GET" and path == "/api/routines/unseen":
+            fired = [{"id": d["id"], "title": d["title"], "text": d["text"], "due": round(d["last"]["due"] * 1000)}
+                     for d in STORE.list_routines(owner)
+                     if d["kind"] == "reminder" and (d.get("last") or {}).get("unseen")]
+            self._json(200, {"reminders": sorted(fired, key=lambda r: r["due"])})
+            return True
         if method == "GET" and path == "/api/routines":
             docs = STORE.list_routines(owner)
             h12 = _h12(settings)
@@ -4169,6 +4252,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": str(e)})
                 return True
             self._json(201, routine_out(owner, doc, settings))
+            return True
+        seen = re.match(r"^/api/routines/(r_[\w-]+)/seen$", path)
+        if method == "POST" and seen:
+            with ROUTINE_LOCK:
+                if STORE.get_routine(owner, seen.group(1)):
+                    STORE.update_routine(owner, seen.group(1), lambda d: (d.get("last") or {}).pop("unseen", None))
+                    NOTIFY.update(owner, f"reminder:{seen.group(1)}", None)
+            self._json(200, {"ok": True})
             return True
         m = re.match(r"^/api/routines/(r_[\w-]+)(/run)?$", path)
         if not m:
@@ -4461,7 +4552,7 @@ class Handler(BaseHTTPRequestHandler):
             info["lora_available"] = info["unfiltered"] and _probe_lora_upstream(timeout=3)
         except OSError:
             pass
-        models_info = _models_for(_models_payload(online=info["online"]), email)
+        models_info = _chat_models(_models_for(_models_payload(online=info["online"]), email))
         info["models"] = models_info["models"]
         info["multi_model"] = models_info["multi_model"]
         # the broker's default (Admin > Models > Make default), not the static webui.json model
@@ -4666,6 +4757,12 @@ class Handler(BaseHTTPRequestHandler):
         chat["profile"] = prof["id"]
         raw_model = _clean_model_id(body.get("model"))
         chat_model = _clean_model_id(chat.get("model"))
+        # a provider model Chat can't reach is not used: the reply comes from the local model, under its name
+        if _chat_cannot_serve(raw_model):
+            raw_model = None
+        if _chat_cannot_serve(chat_model):
+            chat_model = None
+            chat.pop("model", None)
         wanted = raw_model or chat_model   # a provider model its admin keeps to admins
         if wanted and _model_hidden_from(wanted, email):
             return self._json(403, {"error": "This model is for admins only."})
@@ -4684,6 +4781,8 @@ class Handler(BaseHTTPRequestHandler):
             msgs[idx]["mode"] = resolved["mode"]
         else:
             chosen_model = raw_model or chat_model or default_model_id()
+            if _chat_cannot_serve(chosen_model):
+                chosen_model = MODEL_ID
             if raw_model or chat_model:
                 chat["model"] = chosen_model
         if not content_access.allowed(owner):
@@ -4739,6 +4838,7 @@ class Handler(BaseHTTPRequestHandler):
         job.session = (getattr(self, "_tele", None) or (None, None))[1]
         job.check = focus is None and answer_check.wanted((resolved or {}).get("mode"), settings.get("defaults"))
         job.tz = account_tz(settings, req.get("tz"))
+        job.found = tools.searched_urls(msgs[:idx])
 
         def mark(doc):
             m = find_message(doc.get("messages"), msg_id)

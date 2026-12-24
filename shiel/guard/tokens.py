@@ -30,7 +30,9 @@ Standard library only.
 """
 import json
 import re
+from types import SimpleNamespace
 
+from shiel.guard import core
 from shiel.guard.core import ANTHROPIC, OPENAI  # noqa: F401
 
 NEUTRAL = "⁣"
@@ -60,6 +62,11 @@ CANDIDATES = (
     "<|end|>", "<|user|>", "<|assistant|>", "<|system|>",
     # GLM
     "[gMASK]", "[MASK]", "<sop>", "<|observation|>",
+    # Gemma 4
+    "<|turn>", "<turn|>", "<|channel>", "<channel|>", "<|tool>", "<tool|>", "<|tool_call>", "<tool_call|>",
+    "<|tool_response>", "<tool_response|>",
+    # llama-server's default media marker
+    "<__media__>",
     # Qwen and relatives
     "<tool_response>", "</tool_response>", "<|box_start|>", "<|quad_start|>", "<|object_ref_start|>",
     "<|audio_start|>", "<|im_sep|>",
@@ -95,6 +102,13 @@ class Special:
         return _DEFAULT
 
     @classmethod
+    def every(cls):
+        """Every family's control strings, for Chat, which talks to whatever engine is configured without
+        probing it: the added mark is invisible and Chat takes it out of replies, so a match the model
+        would not have treated as special costs nothing."""
+        return _EVERY
+
+    @classmethod
     def probe(cls, tokenize, extra=()):
         """Special for a model server. tokenize(text) -> list of token ids (special tokens parsed), or None
         when the server can't be asked. A candidate counts when it is exactly one token. Strings in `extra`
@@ -120,6 +134,7 @@ class Special:
 
 
 _DEFAULT = Special(QWEN)
+_EVERY = Special(QWEN + CANDIDATES)
 
 
 def _neutralize_group(texts, special):
@@ -244,6 +259,20 @@ def neutralize_json(doc, special=None):
     text = json.dumps(doc, ensure_ascii=False)
     out, n = _neutralize_group([text], special)
     return (json.loads(out[0]), n) if n else (doc, 0)
+
+
+def neutralize_request(doc, special=None):
+    """(doc, count): a chat-completions request with every string the model server renders neutralized,
+    for Chat (server.py), which needs only this stage. `doc` is not changed. Falls back to the request's
+    JSON text if the request view can't be built, and raises if neither works."""
+    special = special or _EVERY
+    try:
+        small, _ = core.limit_tool_depth(doc)
+        conv = core.Conv.load(small, OPENAI)
+        n = neutralize(conv, SimpleNamespace(special=special))
+        return (conv.doc, n) if n else (doc, 0)
+    except Exception:  # noqa: BLE001  (never send it unchecked)
+        return neutralize_json(doc, special)
 
 
 def _group_parts(parts, special):

@@ -225,7 +225,7 @@
   // a mouse press and for a finished tap, never for a scroll) so focus, caret and keyboard stay put;
   // the action itself is still on click.
   addEventListener("mousedown", (e) => {
-    if (!e.target.closest?.(".composer button, .composer label.attach, .pill-menu button, .jump-bottom")) return;
+    if (!e.target.closest?.(".composer button, .pill-menu button, .jump-bottom")) return;
     if (document.activeElement?.matches?.("textarea, input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=file])")) e.preventDefault();
   }, true);
 
@@ -837,7 +837,7 @@
       if (save && t && t !== c.title) mutateChat(c.id, (d) => { d.title = t; delete d.autoTitle; });
       else renderList();
     };
-    input.addEventListener("keydown", (e) => { if (e.key === "Enter") finish(true); if (e.key === "Escape") finish(false); });
+    input.addEventListener("keydown", (e) => { if (window.Keys.enter(e)) finish(true); if (e.key === "Escape" && !window.Keys.composing(e)) finish(false); });
     input.addEventListener("blur", () => finish(true));
   }
 
@@ -1009,7 +1009,42 @@
 
   let refreshing = null;
   let listLoaded = false;   // the chat list has come back at least once (an empty one means a first-time user)
+  // Reminders that were sent and not dismissed, so one that fired while Shiel was closed isn't lost.
+  const dueBox = $("#dueReminders");
+  async function refreshReminders() {
+    let due;
+    try { due = await window.Api.dueReminders(); } catch { return; }
+    const have = new Map([...dueBox.children].map((n) => [n.dataset.key, n]));
+    for (const r of due) {
+      const key = r.id + ":" + r.due;
+      if (have.delete(key)) continue;
+      const card = el("div", "due-card");
+      card.dataset.key = key;
+      const text = el("div", "due-text");
+      const when = new Date(r.due).toLocaleString(UI_LANG, { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+      text.append(el("p", "due-title", r.title), ...(r.text && r.text !== r.title ? [el("p", "due-body", r.text)] : []),
+        el("p", "due-when", `Reminder · ${when}`));
+      const dismiss = el("button", "btn-quiet", "Dismiss");
+      dismiss.type = "button";
+      dismiss.setAttribute("aria-label", `Dismiss reminder: ${r.title}`);
+      dismiss.onclick = async () => {
+        dismiss.disabled = true;
+        try { await window.Api.dismissReminder(r.id); }
+        catch (e) { dismiss.disabled = false; toast(e.message, { error: true }); return; }
+        const gone = () => { card.remove(); dueBox.hidden = !dueBox.children.length; };
+        if (window.Anim) window.Anim.leave(card, "pop", { then: gone }); else gone();
+      };
+      card.append(text, dismiss);
+      dueBox.append(card);
+      dueBox.hidden = false;
+      window.Anim?.enter(card, "pop");
+    }
+    for (const n of have.values()) n.remove();   // dismissed on another device
+    dueBox.hidden = !dueBox.children.length;
+  }
+
   async function refreshList() {
+    refreshReminders();
     if (refreshing) return refreshing;
     refreshing = (async () => {
       try {
@@ -1063,7 +1098,7 @@
       current = d;
       followMode(d);
       settleQueue(d);
-      document.title = "Shiel";
+      window.Approvals.paint();
       renderThread(); renderList(); updateBusy(); scrollToBottom(true);
       followAll(d);
       applyJump();
@@ -1154,7 +1189,7 @@
     loadDraft("new");
     current = null;
     greetingSeed = Math.random(); greetingSeed2 = Math.random();
-    document.title = "Shiel";
+    window.Approvals.paint();
     if (!keepHash && location.hash && !location.hash.startsWith("#image")) history.replaceState(null, "", location.pathname);
     renderThread({ greet: !keepHash }); renderList(); closeDrawer(); updateBusy();
     if (!coarse) els.input.focus({ preventScroll: true });
@@ -1610,6 +1645,36 @@
     if (window.Connectors?.isStep(st.name)) return "connector";
     return "other";
   }
+  // fetch_url waiting for your OK: an address you didn't type and no search returned (server: LinkPolicy)
+  function pageQuestion(st, m) {
+    const box = el("div", "step-app-body asking");
+    const card = el("div", "approve");
+    card.setAttribute("role", "group"); card.setAttribute("aria-label", "Approval needed");
+    const head = el("div", "approve-head");
+    head.append(el("span", "approve-dot"), el("span", "approve-label", "Approval needed"));
+    let site = "";
+    try { site = new URL(st.approval.url).host; } catch {}
+    card.append(head, el("p", "approve-q", site ? `Open this page on ${site}?` : "Open this page?"),
+      el("p", "approve-why", "You didn't type this address and no search returned it. Opening it sends the whole address to that site"),
+      el("pre", "step-args", st.approval.url));
+    const row = el("div", "btn-row approve-acts");
+    for (const [decision, label, cls] of [["once", "Allow once", "btn-primary small"], ["deny", "Deny", "btn-quiet small approve-deny"]]) {
+      const b = el("button", cls, label);
+      b.type = "button";
+      b.onclick = async () => {
+        for (const x of row.children) x.disabled = true;
+        try { await window.Api.answerApproval(m.jobId, st.id, decision); }
+        catch (e) { for (const x of row.children) x.disabled = false; toast(e.message, { error: true }); return; }
+        card.classList.add("answered");
+        row.replaceChildren(el("p", "approve-done", decision === "once" ? "Allowed once." : "Denied."));
+      };
+      row.append(b);
+    }
+    card.append(row);
+    box.append(card);
+    return box;
+  }
+
   // think: the reply's thinking row, if it has one; thinkAlone: it stood on its own until now
   function renderSteps(steps, m, think, thinkAlone) {
     const box = el("div", "steps");
@@ -1652,7 +1717,7 @@
         const verb = st.running ? "Searching" : st.ok === false ? "Couldn't search" : "Searched";
         label.textContent = `${verb} ${what} “${st.args?.query || ""}”`.replace("  ", " ");
       } else if (st.name === "fetch_url") {
-        label.textContent = `${st.running ? "Reading" : st.ok === false ? "Couldn't open" : "Read"} ${host(st.args?.url || "")}`;
+        label.textContent = `${st.approval ? "Waiting for your OK:" : st.running ? "Reading" : st.ok === false ? "Couldn't open" : "Read"} ${host(st.args?.url || "")}`;
       } else if (st.name === "read_file") {
         label.textContent = `${st.running ? "Reading" : "Read"} ${st.summary || "your document"}`;
       } else if (st.name === "search_vault") {
@@ -1721,7 +1786,8 @@
         if (meta.textContent) sum.append(meta);
       }
       d.append(sum);
-      const extra = window.Connectors?.isStep(st.name) ? window.Connectors.stepBody(st, m) : null;
+      const extra = window.Connectors?.isStep(st.name) ? window.Connectors.stepBody(st, m)
+        : st.name === "fetch_url" && st.approval ? pageQuestion(st, m) : null;
       if (extra) { d.append(extra); if (st.approval) { d.open = true; d._auto = true; } }   // opened for the question only
       if (st.name === "search_chat" && st.chats?.length) {
         // each chat it found or read, as a link that opens it (at the message, in the right version)
@@ -2650,8 +2716,8 @@
     ta.setSelectionRange(ta.value.length, ta.value.length);
     cancel.onclick = () => renderThread();
     ta.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") renderThread();
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !coarse && S().display?.enterSends !== false) { e.preventDefault(); save.click(); }
+      if (e.key === "Escape" && !window.Keys.composing(e)) renderThread();
+      if (window.Keys.enter(e) && !e.shiftKey && !coarse && S().display?.enterSends !== false) { e.preventDefault(); save.click(); }
     });
     save.onclick = () => {
       const text = ta.value.trim();
@@ -2722,6 +2788,12 @@
     if (ev.tool_progress) {
       const st = (m.steps || []).find((x) => x.id === ev.tool_progress.id);
       if (st) Object.assign(st, ev.tool_progress);
+      if ("approval" in ev.tool_progress) {
+        const key = `${m.jobId}:${ev.tool_progress.id}`, a = ev.tool_progress.approval;
+        if (!a) window.Approvals.done(key);
+        else window.Approvals.ask(key, a.name === "fetch_url" ? "Approval needed to open a web page"
+          : `Approval needed: ${a.app} wants to use ${a.tool}`);
+      }
     }
     if (ev.tool_done) {
       const st = (m.steps || []).find((x) => x.id === ev.tool_done.id);
@@ -2731,6 +2803,7 @@
       if (st && ["remove_lora", "add_lora"].includes(st.name) && ev.tool_done.ok) window.refreshImageLoras?.();
     }
     if (ev.done) {
+      window.Approvals.done(`${m.jobId}:`);
       delete m.swapStatus;
       m.streaming = false; m.thinkingLive = false;
       if (ev.status === "cancelled") m.stopped = true;
@@ -2804,6 +2877,7 @@
       }
     }
     followers.delete(m);
+    window.Approvals.done(`${m.jobId}:`);
     if (raf) cancelAnimationFrame(raf);
     if (!m.reconnecting?.startsWith("You've been signed out")) m.reconnecting = null;
     delete m.thinkingOpen; delete m.seen; delete m.swapStatus;
@@ -3141,7 +3215,7 @@
   window.visualViewport?.addEventListener("resize", () => { if (els.input.value) autosize(); });
   els.input.addEventListener("input", () => { autosize(); updateSend(); saveDraftSoon(); });
   els.input.addEventListener("keydown", (e) => {
-    if (e.isComposing) return;
+    if (window.Keys.composing(e)) return;
     const mod = e.metaKey || e.ctrlKey;
     if (e.key === "Enter") {
       if (!e.shiftKey && !e.altKey && !mod && !coarse && S().display?.enterSends !== false) {
@@ -3404,6 +3478,7 @@
   }
 
   // ---------------------------------------------------------------- attachments
+  $("#attachBtn").addEventListener("click", () => els.file.click());
   els.file.addEventListener("change", () => { addFiles([...els.file.files]); els.file.value = ""; });
   els.input.addEventListener("paste", (e) => {
     const files = [...(e.clipboardData?.files || [])];

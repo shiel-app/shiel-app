@@ -450,25 +450,42 @@ class Store:
             raise ValueError("bad chat id")
         if not isinstance(doc.get("messages"), list):
             raise ValueError("chat has no message list")
-        doc = {k: v for k, v in doc.items() if k != "rev"}
+        doc = {k: v for k, v in doc.items() if k not in ("rev", "named")}
         doc.setdefault("created", time.time() * 1000)
         doc["updated"] = doc.get("updated") or time.time() * 1000
         with self.lock:
             cur = self.get_chat(owner, doc["id"])
             if cur is None and (base_rev or 0) > 0:
                 raise Gone()
-            if cur is not None and (base_rev or 0) != cur["rev"]:
+            # behind only by the server naming the chat: not a change from another device
+            if cur is not None and (base_rev or 0) != cur["rev"] and not self._only_named_since(cur, base_rev or 0):
                 raise Conflict(cur)
+            # a page that hasn't seen the server's title yet still has its placeholder: keep the server's
+            if cur is not None and doc.get("autoTitle") and not cur.get("autoTitle") and cur.get("title"):
+                doc["title"] = cur["title"]
+                del doc["autoTitle"]
             return self._write(owner, doc, (cur["rev"] if cur else 0) + 1)
 
-    def update_chat(self, owner, chat_id, fn):
-        """Server-side change: fn(doc) edits the stored chat in place. Returns the new doc or None."""
+    @staticmethod
+    def _only_named_since(cur, rev):
+        """doc["named"] = [first, last]: the revisions after `first` up to `last` only set the title and
+        gist (update_chat with naming=True)."""
+        named = cur.get("named")
+        return isinstance(named, list) and named[1] == cur["rev"] and 0 < named[0] <= rev < cur["rev"]
+
+    def update_chat(self, owner, chat_id, fn, naming=False):
+        """Server-side change: fn(doc) edits the stored chat in place. Returns the new doc or None.
+        naming: fn only sets the title and gist, so a page one step behind may still save over it."""
         with self.lock:
             cur = self.get_chat(owner, chat_id)
             if cur is None:
                 return None
             if fn(cur) is False:
                 return cur
+            if naming:
+                since = cur.get("named")
+                first = since[0] if isinstance(since, list) and since[1] == cur["rev"] else cur["rev"]
+                cur["named"] = [first, cur["rev"] + 1]
             return self._write(owner, cur, cur["rev"] + 1)
 
     def delete_chat(self, owner, chat_id):

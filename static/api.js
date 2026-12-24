@@ -35,6 +35,37 @@
   window.nav = nav;
 })();
 
+// Shared by Chat and Code: the Enter check that leaves input method text alone, and approvals waiting.
+(() => {
+  "use strict";
+  // Japanese, Chinese and Korean input uses Enter to accept the text being composed. Safari fires that
+  // keydown after compositionend, with isComposing false, and only keyCode 229 says what it was.
+  const composing = (e) => !!e.isComposing || e.keyCode === 229;
+  window.Keys = { composing, enter: (e) => e.key === "Enter" && !composing(e) };
+
+  // Approvals waiting for an answer: each is said once (index.html #approvalLive) and marks the page title.
+  // ask(key, sentence) when one appears, done(key or key prefix) when it is answered or its reply ends.
+  const waiting = new Set(), said = new Set();
+  const paint = () => { document.title = waiting.size ? "Approval needed · Shiel" : "Shiel"; };
+  window.Approvals = {
+    paint,
+    ask(key, sentence) {
+      waiting.add(key);
+      paint();
+      if (said.has(key)) return;
+      said.add(key);
+      const live = document.getElementById("approvalLive");
+      if (!live) return;
+      live.textContent = "";
+      setTimeout(() => { live.textContent = sentence; }, 50);
+    },
+    done(prefix) {
+      for (const key of [...waiting]) if (key === prefix || (prefix.endsWith(":") && key.startsWith(prefix))) waiting.delete(key);
+      paint();
+    },
+  };
+})();
+
 // Talks to the server: settings and chats per account, file uploads.
 // Keeps a small local copy so the page opens instantly and still shows chats offline.
 (() => {
@@ -201,6 +232,13 @@
     emit();
     return settings;
   }
+
+  // ------------------------------------------------------------ reminders sent and not dismissed yet
+  const dueReminders = () => req("GET", "/api/routines/unseen").then((r) => r.reminders);
+  const dismissReminder = (id) => req("POST", `/api/routines/${encodeURIComponent(id)}/seen`, {});
+
+  // ------------------------------------------------------------ tool approvals in a reply
+  const answerApproval = (job, call, decision) => req("POST", `/api/jobs/${encodeURIComponent(job)}/approve`, { call, decision });
 
   // ------------------------------------------------------------ local cache
   function readCache() { try { return JSON.parse(localStorage.getItem(acct(CACHE))) || {}; } catch { return {}; } }
@@ -374,5 +412,6 @@
     upload, fileRef, fileUrl, imgUrl, importLocalChats,
     listMemories, greetingLine, addMemory, deleteMemory, clearMemories, deleteProfile,
     listProposals, approveProposal, dismissProposal, decideProposals,
+    dueReminders, dismissReminder, answerApproval,
   };
 })();

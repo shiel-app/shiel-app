@@ -1156,6 +1156,7 @@
     background: var(--tile); border-radius: var(--r-tile);
     -webkit-mask-image: none; mask-image: none;
   }
+  #view-chat > .due-reminders { background: var(--tile); border-radius: var(--r-tile); padding: var(--s3); }
   .column { padding-top: var(--s6); padding-bottom: var(--s6); }
   .model-loading.in-thread { padding-bottom: var(--s6); }
   .chat-title-in { min-height: 3rem; padding: var(--s2) var(--pad, 1.25rem); gap: var(--s3); }
@@ -1424,3 +1425,17 @@
 
 /* Right-to-left replies read right-to-left (dir="auto"); code stays left-to-right */
 .body pre, .body code { direction: ltr; unicode-bidi: isolate; text-align: left; }
+
+/* ======================================================================== reminders not dismissed yet, above the thread */
+.due-reminders { flex: none; display: flex; flex-direction: column; gap: var(--s2); max-height: 40%; overflow-y: auto; overscroll-behavior: contain;
+  width: 100%; max-width: calc(var(--col) + 2 * var(--pad, 2rem)); margin: 0 auto; padding: var(--s3) var(--pad) 0; box-sizing: border-box; }
+.due-reminders[hidden] { display: none; }
+.due-card { display: flex; align-items: center; gap: var(--s3); padding: var(--s3) var(--s4); border-radius: var(--r-ctl); background: var(--fill-1); }
+.due-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.due-text p { margin: 0; }
+.due-title { font: 500 var(--t-sm)/1.4 var(--font); color: var(--ink); }
+.due-body { font-size: var(--t-sm); color: var(--ink-2); }
+.due-when { font-size: var(--t-xs); color: var(--muted); }
+.due-card > .btn-quiet { flex: none; min-height: 2.5rem; }
+.approve-why { margin: 0; color: var(--muted); font-size: var(--t-sm); }
+.approve-acts > .btn-primary, .approve-acts > .btn-quiet { min-height: 2.5rem; }

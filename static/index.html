@@ -46,6 +46,7 @@
 <link rel="stylesheet" href="findbar.css">
 </head>
 <body data-mode="chat">
+<p class="sr-only" role="status" aria-live="assertive" id="approvalLive"></p>
 <div class="shell">
   <!-- the strip on the ground: brand over the drawer column; modes, status and new chat over the work area -->
   <header class="topbar">
@@ -129,6 +130,7 @@
 
   <main class="main">
     <section class="view" data-view="chat" id="view-chat">
+      <section class="due-reminders" id="dueReminders" aria-label="Reminders" hidden></section>
       <section class="thread" id="thread">
         <p class="sr-only" role="status" aria-live="polite" id="threadLive"></p>
         <header class="chat-title" id="chatTitle" aria-live="off" hidden>
@@ -190,10 +192,10 @@
         </div>
         <div class="box">
           <div class="attachments" id="attachments" hidden></div>
-          <label class="icon-btn attach" aria-label="Attach photos, videos, or files" data-tooltip="Attach files">
-            <input type="file" id="fileInput" multiple hidden>
+          <button type="button" class="icon-btn attach" id="attachBtn" aria-label="Attach photos, videos, or files" data-tooltip="Attach files">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 11.5l-8.2 8.2a5 5 0 01-7.1-7.1l8.5-8.5a3.3 3.3 0 014.7 4.7l-8.5 8.5a1.7 1.7 0 01-2.4-2.4l7.8-7.8"/></svg>
-          </label>
+          </button>
+          <input type="file" id="fileInput" multiple hidden>
           <textarea id="input" dir="auto" rows="1" placeholder="Ask anything, or type / for more" enterkeyhint="send" aria-label="Message"></textarea>
           <div class="box-actions">
             <button type="button" class="icon-btn stop-inline" id="stopReply" aria-label="Stop" data-tooltip="Stop" hidden>
