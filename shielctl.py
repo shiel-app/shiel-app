@@ -153,6 +153,8 @@ def _service_names(stack):
         names.append(("local.shiel.apiproxy", "shiel-apiproxy"))
     if stack and stack.get("code"):
         names.append(("local.shiel.code", "shiel-code"))
+    if stack and stack.get("comfy"):
+        names.append(setup_apply.COMFY_SERVICE)
     return names
 
 
@@ -268,6 +270,14 @@ def cmd_start(paths, stack):
     if up and any(p.poll() is not None for p, _ in procs.values()):
         up = False
 
+    # Started after the check above: a broken image engine must not report Shiel itself as down
+    comfy = setup_apply.comfy_service_spec(stack, paths)
+    if up and comfy and not setup_apply.comfy_answers():
+        try:
+            spawn("comfy", comfy["argv"], setup_apply.COMFY_LOG, comfy["working_dir"], env)
+        except OSError as e:
+            print(f"The image engine (ComfyUI) did not start: {e}")
+
     running = {name: p.pid for name, (p, _) in procs.items() if p.poll() is None}
     setup_apply._write_json(pid_path, running)   # never a pid that already exited
     if up:
@@ -354,6 +364,8 @@ def cmd_status(paths, stack):
         api = _api_url(paths)
         api_ok = _ping(api + "/health") or _ping(api + "/v1/models")
         print(f"API port      : {'running' if api_ok else 'stopped'} ({api})")
+    if stack and stack.get("comfy"):
+        print(f"Image engine  : {'running' if setup_apply.comfy_answers() else 'stopped'} ({setup_apply.COMFY_URL})")
     if stack:
         print(f"Model         : {stack.get('model_name') or stack.get('model_id')}")
         eng = stack.get("engine") or {}

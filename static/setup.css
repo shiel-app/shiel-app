@@ -424,6 +424,13 @@ body[data-step="done"] .pane-col { max-width: 64rem; padding: var(--s16) var(--s
 .done-hero .display.hero .dim { color: var(--field-dim); }
 .done-hero .lead { max-width: 54ch; margin-top: var(--s6); color: var(--on-accent); }
 .done-hero .lead code { background: color-mix(in srgb, var(--ground) 24%, transparent); color: var(--on-accent); }
+.done-sandbox { max-width: 40rem; margin-top: var(--s6); }
+.done-hero .done-sandbox .group-hint { margin: var(--s3) 0; color: var(--on-accent); }
+.done-cmd {
+  margin: 0; padding: var(--s3); border-radius: var(--r-ctl); overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  background: color-mix(in srgb, var(--ground) 24%, transparent); color: var(--on-accent); font: 400 var(--t-xs)/1.6 var(--mono);
+}
+.done-cmd code { padding: 0; background: none; color: inherit; font: inherit; }
 .done-go { margin: var(--s10) 0 0; }
 .btn-lg { min-height: 3rem; padding: 0 var(--s6); font-size: var(--t-base); }
 .done-go .btn-ground svg { width: 1rem; height: 1rem; }

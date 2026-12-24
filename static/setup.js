@@ -33,7 +33,7 @@
         ["Models", "~/.local/share/shiel-app/models"], ["Logs", "~/Library/Logs/shiel"]],
       ip: "192.168.1.23", tailscaleDns: "macbook.your-tailnet.ts.net",
       ollamaTags: [{ tag: "qwen3:30b-a3b", gb: 18.6 }, { tag: "gemma3:27b", gb: 17.4 }],
-      defaults: { model: "qwen4-35b-a3b", ctx: 128, parallel: 2, images: ["wai", "flux2"], comfy: "install" },
+      defaults: { model: "qwen4-35b-a3b", ctx: 128, parallel: 2, images: ["flux2"], comfy: "install" },
     },
     rtx: {
       name: "Desktop, RTX 4090, 64 GB RAM", os: "Ubuntu 24.04", osKind: "linux", host: "desktop",
@@ -129,7 +129,7 @@
       ["Create an access token of type Read, and paste it here."]] },
       links: [["https://huggingface.co/settings/tokens", "Hugging Face access tokens"]] },
     brave: { title: "How to get a Brave Search API key", steps: { any: [
-      ["Sign up for the Brave Search API. The free plan is enough for a household."], ["Create a key in the dashboard and paste it here."]] },
+      ["Sign up for the Brave Search API. The free plan is enough for a few people."], ["Create a key in the dashboard and paste it here."]] },
       links: [["https://brave.com/search/api/", "Brave Search API"]] },
     searxng: { title: "Running SearXNG yourself", steps: { any: [
       ["Run it with Docker, and turn on JSON results in its settings.yml (search: formats: [html, json]). Then enter its address here."]] },
@@ -159,7 +159,8 @@
   let CTX = [MIN_CTX_K, 16, 32, 64, 128, 256, 512];
   let IMAGE_MODELS = [
     { id: "wai", name: "WAI-Illustrious v17", base: "SDXL", license: "unknown", commercial_ok: false, desc: "Anime and illustration. Prompted with Danbooru tags.",
-      variants: { mac: { engine: "drawthings", label: "Draw Things, fp16", dl: 6.8, peak: 2.5 }, cuda: { engine: "comfy", label: "ComfyUI, fp16", dl: 7.3, peak: 8.5 },
+      none: "Not set up automatically on a Mac yet. You can add it by hand: see the image generation guide.",
+      variants: { cuda: { engine: "comfy", label: "ComfyUI, fp16", dl: 7.3, peak: 8.5 },
         rocm: { engine: "comfy", label: "ComfyUI, fp16", dl: 7.3, peak: 8.5 }, cpu: { engine: "comfy", label: "ComfyUI on the processor", dl: 7.3, peak: 9, slow: true } } },
     { id: "flux2", name: "FLUX.2 klein 9B", base: "FLUX.2", gated: true, page: "https://huggingface.co/black-forest-labs/FLUX.2-klein-9B",
       license: "FLUX Non-Commercial License", commercial_ok: false, terms: "It doesn't allow commercial use.",
@@ -190,6 +191,7 @@
 
   // ------------------------------------------------------------------ mode & state
   let LIVE = false;
+  let CURRENT_ACCESS = null;   // setup state "currentAccess": who can use an install that already exists
   let CAN_BROWSE = false;   // the setup service can show the OS file chooser (this browser is on the computer)
   let EMBEDDED = false;
   // True when this page was opened from another computer than the one running setup (a headless server).
@@ -213,18 +215,47 @@
   const WAIT_TIPS = [
     "Attach a photo or a file to a message, then ask about it.",
     "Answers has three settings: Fast, Balanced and Quality. Pick Quality for harder questions.",
-    "Your chats stay on this computer. Nothing is sent to anyone.",
+    "Chats are saved on this computer. Web search, when on, sends search words to the web.",
     "Web search is optional. You can turn it on or off for any message.",
     "You can set up picture making later, whenever you want.",
   ];
   const M = () => MACHINES[S.machine];
+  // Only say a session is sandboxed where it is: on a Mac, or on Linux after setup's own check passed.
+  function sandboxWord() {
+    const os = M().osKind;
+    if (os === "mac") return ", sandboxed per session";
+    if (os === "linux") return S.sandbox === "ok" ? ", sandboxed per session" : S.sandbox ? ", not sandboxed" : "";
+    return ", not sandboxed";
+  }
+  function sandboxNote() {
+    const os = M().osKind;
+    return os === "mac" ? "Sessions run in the macOS sandbox."
+      : os === "linux" ? "Sessions are sandboxed once bubblewrap works; setup checks this." : "Sessions are not sandboxed on this system.";
+  }
+  const APPARMOR_FIX = `sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}
+EOF
+sudo systemctl reload apparmor`;
+  function sandboxHelp(state) {
+    const cmd = (text) => `<pre class="done-cmd"><code>${esc(text)}</code></pre>`;
+    return `<div class="done-sandbox"><p class="group-hint"><b>Code mode is not sandboxed yet.</b> Until it is, sessions run in Manual mode only.
+      ${state === "missing" ? "Install bubblewrap:" : "Bubblewrap is installed but can't start. On Ubuntu 24.04, allow it in AppArmor:"}</p>
+      ${state === "missing" ? cmd("sudo apt install bubblewrap") + '<p class="group-hint">On Ubuntu 24.04, also allow it in AppArmor:</p>' : ""}${cmd(APPARMOR_FIX)}
+      <p class="group-hint">No restart is needed: start a new Code session and check that it no longer says Not sandboxed.</p></div>`;
+  }
 
   function fresh(machine) {
     const mc = MACHINES[machine], d = mc.defaults;
     const oTags = mc.ollamaTags || [];
     S = {
       machine, step: 0, maxStep: 0, fixed: new Set(), checking: "", openHowto: new Set(), reveal: null,
-      access: "local", cfDomain: "", cfAud: "", cfAdmin: "", cfTested: false, cfMsg: "", cfErr: "",
+      access: defaultAccess(), cfDomain: "", cfAud: "", cfAdmin: "", cfTested: false, cfMsg: "", cfErr: "",
       backend: "managed", engine: "auto", autoBench: mc.osKind === "linux" && (mc.accel === "cuda" || mc.accel === "rocm"),
       benchProfile: "balanced", radianceVulkan: false, engineUse: {},
       model: d.model, quant: null, quantTouched: false, ctx: d.ctx, parallel: d.parallel, vision: !!CHAT_MODELS.find((x) => x.id === d.model)?.vision, lora: false,
@@ -245,6 +276,16 @@
     fitContext(d.ctx, d.parallel);
     S.quant = recommend();
   }
+
+  // An existing install's address and sign-in (live setup only). "keep" leaves them as they are.
+  const currentAccess = () => (LIVE ? CURRENT_ACCESS : null);
+  const defaultAccess = () => (currentAccess() ? "keep" : "local");
+  const effectiveAccess = () => (S.access === "keep" ? currentAccess()?.mode || "local" : S.access);
+  const currentAccessText = () => {
+    const c = currentAccess() || {};
+    const how = { cloudflare: `Cloudflare Access${c.cfDomain ? `, ${c.cfDomain}` : ""}`, tailscale: "My Tailscale network", builtin: "Sign-in with Shiel accounts", local: "Only this computer" }[c.mode] || "Only this computer";
+    return c.url ? `${how}, at ${c.url}` : how;
+  };
 
   function applyChoices(c) {
     if (!c || typeof c !== "object") return;
@@ -279,7 +320,7 @@
       model: S.model, quant: S.quant, ctx: S.ctx, parallel: S.parallel, cpuOnly: !!S.cpuOnly, kvType: S.kvType || undefined,
       vision: !!(S.vision && chatModel().vision), lora: S.lora, customModel: S.customModel, useLocal: S.useLocal,
       ollamaTag: S.ollamaTag, serverUrl: S.serverUrl, serverKey: S.serverKey, serverModel: S.serverModel,
-      wantImages: S.wantImages, images: Array.from(S.images), comfy: S.comfy,
+      wantImages: S.wantImages, images: Array.from(S.images).filter((id) => IMAGE_MODELS.some((im) => im.id === id && variant(im))), comfy: S.comfy,
       dt: S.dt, dtPath: S.dtPath, dtLoras: S.dtLoras,
       comfyDir: S.comfyDir, comfyUrl: S.comfyUrl, hfToken: S.hfToken, licenses: Array.from(S.licenses),
       code: S.code, codeHarness: S.codeHarness, claudeProvider: S.claudeProvider, claudeApiKey: S.claudeApiKey,
@@ -721,12 +762,8 @@
     }
     for (const im of selectedImages()) {
       const v = variant(im);
-      if (v.engine === "drawthings" && v.dt_manual) {
-        a.push({ id: "img-" + im.id, what: `Note ${im.name} for Draw Things`, detail: "Import once in the Draw Things app (epsilon prediction) or use ComfyUI" });
-      } else {
-        if (v.engine === "comfy" && S.comfy === "url") a.push({ id: "img-" + im.id, what: `Put ${im.name} on your ComfyUI computer`, detail: v.label });
-        else a.push({ id: "img-" + im.id, what: `Download ${im.name}`, detail: v.engine === "drawthings" ? `${v.label}, via draw-things-cli models ensure` : `${v.label}, into ~/ComfyUI-Shared/models`, gb: v.dl });
-      }
+      if (v.engine === "comfy" && S.comfy === "url") a.push({ id: "img-" + im.id, what: `Put ${im.name} on your ComfyUI computer`, detail: v.label });
+      else a.push({ id: "img-" + im.id, what: `Download ${im.name}`, detail: v.engine === "drawthings" ? `${v.label}, via draw-things-cli models ensure` : `${v.label}, into ~/ComfyUI-Shared/models`, gb: v.dl });
     }
     const needsNative = S.code && S.codeHarness === "native";
     const needsClaude = S.code && (S.codeHarness === "claude" || S.codeHarness === "both");
@@ -795,7 +832,7 @@
     const gb = withState({ backend: "managed", model: m.id, quant: q, ctx: d.ctx, parallel: d.parallel, vision: !!m.vision, lora: false, wantImages: false, code: false, search: "builtin", access: "local", autostart: true }, () => downloadGb());
     return {
       gb, plan: { total_gb: gb, model_name: m.name },
-      choices: { access: "local", backend: "managed", model: m.id, quant: q, ctx: d.ctx, parallel: d.parallel,
+      choices: { access: defaultAccess(), backend: "managed", model: m.id, quant: q, ctx: d.ctx, parallel: d.parallel,
         vision: !!m.vision, lora: false, wantImages: false, images: [], code: false, search: "builtin", api: false, autostart: true },
     };
   }
@@ -833,7 +870,7 @@
     const m = CHAT_MODELS.find((x) => x.id === choices.model) || CHAT_MODELS[0];
     const oTags = ollamaTags();
     const ollama = LIVE ? LIVE_EXPRESS_OLLAMA : (oTags.length ? {
-      choices: { access: "local", backend: "ollama", ollamaTag: oTags[0].tag, wantImages: false, images: [], code: false, search: "builtin", api: false, autostart: true },
+      choices: { access: defaultAccess(), backend: "ollama", ollamaTag: oTags[0].tag, wantImages: false, images: [], code: false, search: "builtin", api: false, autostart: true },
       plan: { total_gb: 0, model_name: oTags[0].tag },
     } : null);
     return { modelName: m.name, modelLabel: `${m.name} (${choices.quant})`, gb, choices, plan, ollama, tiers: list, tier: pick ? pick.tier : "" };
@@ -982,6 +1019,8 @@
         ${ex.choices.tooSmall
           ? `<p class="express-desc">${esc(ex.choices.tooSmallMsg || "This computer doesn't have enough memory for a chat model.")}</p>`
           : `<p class="express-desc">Shiel will download a private AI model that runs only on this computer. ${bits.join(", ")}. You can add more later.${ex.gb > 10 ? " Keep this computer plugged in and on Wi-Fi." : ""}</p>
+            ${ex.plan?.disk_ok === false ? `<p class="why">${ico("alert")}<span>Not enough free disk space: this needs about ${fmt(Math.ceil(ex.gb + 5))} and ${fmtDisk(mc.disk)} is free. Free some up, then press Check again.</span></p>
+              <p><button type="button" class="btn" data-act="express-recheck" ${S.checkingAgain ? 'aria-busy="true" disabled' : ""}>${ico("retry")} ${S.checkingAgain ? "Checking" : "Check again"}</button></p>` : ""}
             ${tiers}${techLine}${ex.plan?.found_engine?.summary ? `<p class="express-quiet found-engine-line">${esc(ex.plan.found_engine.summary)}</p>` : ""}`}
         <div class="express-actions">
           ${ex.choices.tooSmall
@@ -1034,7 +1073,8 @@
         : `<p class="why">${ico("alert")}<span>Tailscale isn't signed in on this computer yet.</span></p>${howto("tailscale", { open: true, after: `<p>${recheck("tailscale")}</p>` })}`;
       return head("Who can use it", "Pick who can open Shiel. Everything stays private on your own hardware. You can change this later.") + `
         <fieldset class="group"><legend class="sr-only">Access</legend><div class="choices">
-          ${choice("access", "local", "Only this computer", `Open it at <code>http://127.0.0.1:8090</code>. Nobody else can reach it, so there's no sign-in needed.${viewedRemotely() ? ` You are viewing this setup from another computer, so you'll reach it through an SSH tunnel after setup.` : ""}`, { checked: S.access === "local", tag: "Simplest", tagCls: "accent" })}
+          ${currentAccess() ? choice("access", "keep", "Keep the current setting", `${esc(currentAccessText())}. Sign-in and the listen address stay as they are.`, { checked: S.access === "keep", tag: "Current", tagCls: "ok" }) : ""}
+          ${choice("access", "local", "Only this computer", `Open it at <code>http://127.0.0.1:8090</code>. Nobody else can reach it, so there's no sign-in needed.${viewedRemotely() ? ` You are viewing this setup from another computer, so you'll reach it through an SSH tunnel after setup.` : ""}`, { checked: S.access === "local", tag: currentAccess() ? "" : "Simplest", tagCls: "accent" })}
           ${choice("access", "tailscale", "My Tailscale network (phones &amp; laptops)", "Private HTTPS across your devices, at home or away, with automatic app install and notifications.", { checked: S.access === "tailscale", tag: has("tailscale") ? "Found" : "", tagCls: "ok", more: S.access === "tailscale" ? tsMore : "" })}
           ${choice("access", "cloudflare", "Anywhere, through Cloudflare Access", "A Cloudflare Tunnel brings invited people in, and Access signs them in with their email.", { checked: S.access === "cloudflare", more: S.access === "cloudflare" ? cfMore : "" })}
         </div></fieldset>`;
@@ -1211,7 +1251,7 @@
             checked: S.claudeProvider === "anthropic",
             more: S.claudeProvider === "anthropic" ? field("claudeApiKey", "Anthropic API key (optional if signed in)", { type: "password", value: S.claudeApiKey, ph: "sk-ant-…", hint: "Leave empty to use an existing Claude login, or paste an API key." }) : "" })}
         </div>`;
-      const qwenMore = has("node") || mc.osKind === "windows" ? "" : `<p class="field-hint">Setup bundles standalone Node.js 22 automatically into <code>~/.local/share/shiel-app/node</code> (no sudo, works inside the sandbox).</p>`;
+      const qwenMore = has("node") || mc.osKind === "windows" ? "" : `<p class="field-hint">Setup bundles standalone Node.js 22 automatically into <code>~/.local/share/shiel-app/node</code> (no sudo).</p>`;
       const customMore = S.codeHarness !== "custom" ? "" : `
         ${field("customAgentId", "Harness ID", { value: S.customAgentId, ph: "opencode", hint: "Lowercase letters, numbers, or hyphens." })}
         ${field("customAgentLabel", "Display name", { value: S.customAgentLabel, ph: "OpenCode" })}
@@ -1219,10 +1259,10 @@
         ${field("customAgentArgs", "Arguments", { value: S.customAgentArgs, ph: "--acp", hint: "Space-separated flags to launch the agent in ACP mode." })}`;
       const harnessGroup = !S.code ? "" : `
         <fieldset class="group"><legend class="group-title">Coding harness</legend>
-          <p class="group-hint">Shiel Code is Shiel's built-in sandboxed coding harness. You can also use Claude Code, Qwen Code, or bring any Agent Client Protocol (ACP) harness.</p>
+          <p class="group-hint">Shiel Code is Shiel's built-in coding harness. You can also use Claude Code, Qwen Code, or bring any Agent Client Protocol (ACP) harness.</p>
           <div class="choices">
-            ${choice("codeHarness", "native", "Shiel Code", "Built-in local coding harness tuned for local models with Context Guard and OS sandboxing. Zero external downloads.", { checked: S.codeHarness === "native", tag: "Recommended", tagCls: "accent" })}
-            ${choice("codeHarness", "claude", "Claude Code", "Dedicated per-session sandboxed agent with Plan mode, subagents, rewind, fork, and Connectors.", { checked: S.codeHarness === "claude", more: claudeMore })}
+            ${choice("codeHarness", "native", "Shiel Code", `Built-in local coding harness tuned for local models with Context Guard. Zero external downloads. ${sandboxNote()}`, { checked: S.codeHarness === "native", tag: "Recommended", tagCls: "accent" })}
+            ${choice("codeHarness", "claude", "Claude Code", "Dedicated per-session agent with Plan mode, subagents, rewind, fork, and Connectors.", { checked: S.codeHarness === "claude", more: claudeMore })}
             ${choice("codeHarness", "both", "Claude Code + Qwen Code", "Claude Code as the default, with Qwen Code available in the session agent picker.", { checked: S.codeHarness === "both", more: S.codeHarness === "both" ? claudeMore + qwenMore : "" })}
             ${choice("codeHarness", "qwen", "Qwen Code", "Shared Qwen Code daemon (port 4170) pointed at your local model.", { checked: S.codeHarness === "qwen", more: S.codeHarness === "qwen" ? qwenMore : "" })}
             ${choice("codeHarness", "custom", "Bring your own harness (ACP)", "Connect any coding agent that speaks the Agent Client Protocol.", { checked: S.codeHarness === "custom", more: customMore })}
@@ -1259,15 +1299,16 @@
       if (S.express) {
         const dErr = S.diskErr
           ? `<div class="notice bad">${ico("fail")}<div><p><b>Not enough free disk space.</b> ${esc(S.installErr)}</p>
-              <p><button type="button" class="btn-quiet" data-act="leave-express">Choose options myself</button></p></div></div>`
+              <p><button type="button" class="btn" data-act="express-again">${ico("retry")} Try again</button> <button type="button" class="btn-quiet" data-act="leave-express">Choose options myself</button></p></div></div>`
           : S.installErr
             ? `<div class="notice bad">${ico("fail")}<div><p><b>Setup couldn't start.</b> ${esc(S.installErr)}</p>
               <p><button type="button" class="btn" data-act="express-again">${ico("retry")} Try again</button> <button type="button" class="btn-quiet" data-act="leave-express">Choose options myself</button></p></div></div>`
             : "";
-        return head("Setting up Shiel", "Getting ready. This takes a moment.") + dErr;
+        return (S.diskErr ? head("Free up some space", "Setup needs more free disk space than this computer has now.")
+          : head("Setting up Shiel", "Getting ready. This takes a moment.")) + dErr;
       }
       const acts = actions(), dl = downloadGb(), m = chatModel();
-      const accessText = { local: "Only this computer", cloudflare: `Cloudflare Access, ${esc(S.cfDomain)}`, tailscale: "My Tailscale network" }[S.access] || "Only this computer";
+      const accessText = S.access === "keep" ? esc(currentAccessText()) : { local: "Only this computer", cloudflare: `Cloudflare Access, ${esc(S.cfDomain)}`, tailscale: "My Tailscale network" }[S.access] || "Only this computer";
       const engPlan = selectedEngines();
       const om = omlxState();
       const engLabel = om.use ? "oMLX" : engPlan.autoBench ? `auto-benchmark (${engPlan.list.map((e) => e.name).join(" vs ")})`
@@ -1283,7 +1324,9 @@
       let extras = [hLabel, wantsApi && "Model API", { builtin: "built-in search", brave: "Brave Search", searxng: "SearXNG search" }[S.search], S.autostart && "starts with the computer"].filter(Boolean).join(", ");
       extras = extras.charAt(0).toUpperCase() + extras.slice(1);
       const row = (k, v, step) => `<div class="kv"><dt>${k}</dt><dd>${v}</dd><dd class="kv-act"><button type="button" class="link" data-goto="${step}">Change</button></dd></div>`;
-      const errBanner = S.installErr ? `<div class="notice bad">${ico("fail")}<div><p><b>${S.diskErr ? "Not enough free disk space." : "Could not start install."}</b> ${esc(S.installErr)}</p></div></div>` : "";
+      const lowDisk = S.diskErr || (M().disk > 0 && dl > M().disk - 5);
+      const againBtn = lowDisk ? `<p><button type="button" class="btn" data-act="express-recheck" ${S.checkingAgain ? 'aria-busy="true" disabled' : ""}>${ico("retry")} ${S.checkingAgain ? "Checking" : "Check again"}</button></p>` : "";
+      const errBanner = S.installErr || lowDisk ? `<div class="notice bad">${ico("fail")}<div><p><b>${lowDisk ? "Not enough free disk space." : "Could not start install."}</b> ${esc(S.installErr || `This needs ${fmt(dl)} and ${fmtDisk(M().disk)} is free.`)}</p>${againBtn}</div></div>` : "";
       return head("Review", "Check the plan. Nothing changes on this computer until you press Install.", "and install") + errBanner + `
         <section class="group"><dl class="summary">
           ${row("Who can use it", accessText, 1)}${row("Chat model", chatText, 2)}${row("Images", imgText, 3)}${row("Extras", extras || "None", 4)}
@@ -1298,23 +1341,30 @@
 
     done() {
       const mc = M();
-      const host = S.accessUrl || ({ tailscale: `https://${mc.tailscaleDns || mc.host + ".your-tailnet.ts.net"}` }[S.access]) || "http://127.0.0.1:8090";
+      const host = S.accessUrl || ({ tailscale: `https://${mc.tailscaleDns || mc.host + ".your-tailnet.ts.net"}` }[effectiveAccess()]) || "http://127.0.0.1:8090";
       const webPort = S.ports?.web || 8090;
       // Shiel binds to the server's own loopback unless Tailscale is on, so a loopback link is dead when this page was opened from another machine.
       const loopbackHost = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/.test(host);
-      const remoteLoopback = !EMBEDDED && viewedRemotely() && loopbackHost && S.access !== "tailscale";
+      const remoteLoopback = !EMBEDDED && viewedRemotely() && loopbackHost && effectiveAccess() !== "tailscale";
       const tsAdmin = !EMBEDDED && S.access === "tailscale";
       const localSetupUrl = `http://127.0.0.1:${webPort}/auth/setup`;
       const sshCmd = `ssh -L ${webPort}:127.0.0.1:${webPort} <user>@${location.hostname}`;
+      // live setup says whether ComfyUI answered; the static preview has nothing to ask
+      const comfyDown = LIVE && usesComfy() && S.comfyStatus !== "running";
+      const todo = [
+        comfyDown && "ComfyUI isn't running, so images won't work yet. Start it, then open the Image tab.",
+        usesComfy() && S.comfy === "url" && `Put these image models on your ComfyUI computer: ${selectedImages().filter((im) => variant(im).engine === "comfy").map((im) => im.name).join(", ")}.`,
+      ].filter(Boolean);
+      const sandboxFix = S.code && (S.sandbox === "missing" || S.sandbox === "blocked") ? sandboxHelp(S.sandbox) : "";
       const svcs = [
         S.backend === "managed" && ["Model server", `llama.cpp, port ${S.ports?.model || 8080}`],
         S.backend === "ollama" && ["Model server", `Ollama (${S.ollamaTag})`],
         S.backend === "server" && ["Model server", S.serverUrl],
         ["Web app", `port ${S.ports?.web || 8090}`],
-        usesComfy() && ["ComfyUI", S.comfy === "url" ? S.comfyUrl : "port 8188"],
+        usesComfy() && !comfyDown && ["ComfyUI", S.comfy === "url" ? S.comfyUrl : "port 8188"],
         usesDt() && ["Draw Things", "draw-things-cli, started per picture"],
-        S.code && S.codeHarness === "native" && ["Shiel Code", "built-in, sandboxed per session"],
-        S.code && (S.codeHarness === "claude" || S.codeHarness === "both") && ["Claude Code", "sandboxed per session"],
+        S.code && S.codeHarness === "native" && ["Shiel Code", "built-in" + sandboxWord()],
+        S.code && (S.codeHarness === "claude" || S.codeHarness === "both") && ["Claude Code", "per session" + sandboxWord()],
         S.code && (S.codeHarness === "qwen" || S.codeHarness === "both") && ["Qwen Code", "port 4170"],
         S.code && S.codeHarness === "custom" && [S.customAgentLabel || S.customAgentId || "Custom agent", "ACP"],
         (S.api || (S.code && S.codeHarness === "native") || (S.code && (S.codeHarness === "claude" || S.codeHarness === "both") && S.claudeProvider === "proxy")) && ["Model API", "port 8081"],
@@ -1333,10 +1383,12 @@
               ? `Shiel listens only on the server's own address, <code>127.0.0.1</code>, so a link from this computer would open nothing. Run this on the computer you are using now, then open <code>http://127.0.0.1:${esc(webPort)}</code>.`
             : tsAdmin
               ? `Create the admin account first, on the computer that runs Shiel, at <code>${esc(localSetupUrl)}</code>. No setup token is needed there. Then share <code>${esc(host)}</code> with the people who'll use it.`
-            : TECH || S.access !== "local"
-              ? `Open it at <code>${esc(host)}</code>. ${S.access === "local" ? "Bookmark it, or add it to your Dock or Home Screen from the browser's menu." : "Share that address with the people who'll use it."}`
+            : TECH || effectiveAccess() !== "local"
+              ? `Open it at <code>${esc(host)}</code>. ${effectiveAccess() === "local" ? "Bookmark it, or add it to your Dock or Home Screen from the browser's menu." : "Share that address with the people who'll use it."}`
               : "Your private assistant runs on this computer. Press Open Shiel, then bookmark the page so it's easy to find next time."}</p>
           ${S.portNotice ? `<p class="group-hint">${esc(S.portNotice)}</p>` : ""}
+          ${todo.map((t) => `<p class="group-hint">${esc(t)}</p>`).join("")}
+          ${sandboxFix}
           ${remoteLoopback ? `<p class="done-go"><code>${esc(sshCmd)}</code></p>` : ""}
           <p class="done-go">${EMBEDDED
             ? `<button type="button" class="btn-ground btn-lg" data-act="open-embedded">Open Shiel ${ico("arrow")}</button>`
@@ -1425,6 +1477,8 @@
     S.install = { items: snap.items || [], log: snap.log || [] };
     if (snap.access_url) { S.accessUrl = snap.access_url; S.accessKnown = true; }
     S.ports = snap.ports || null; S.portNotice = snap.port_notice || "";
+    S.comfyStatus = snap.comfy || "";
+    S.sandbox = snap.sandbox || "";
     paintInstall();
   }
 
@@ -1783,7 +1837,7 @@
     if (t.dataset.lic) { t.checked ? S.licenses.add(t.dataset.lic) : S.licenses.delete(t.dataset.lic); paintNav(); return; }
     if (!k) return;
     if (k === "img") { if (t.checked) { S.images.add(t.value); S.reveal = t.value; } else S.images.delete(t.value); refit(); }
-    else if (k === "wantImages") { S.wantImages = t.value === "yes"; if (S.wantImages && !S.images.size) S.images.add("wai"); refit(); }
+    else if (k === "wantImages") { S.wantImages = t.value === "yes"; if (S.wantImages && !selectedImages().length) { const im = IMAGE_MODELS.find((x) => variant(x) && !x.terms && !needsHf(x)); if (im) S.images.add(im.id); } refit(); }
     else if (t.type === "checkbox") {
       S[k] = t.checked;
       if (k === "vision") S.visionTouched = true;
@@ -1861,7 +1915,7 @@
       return;
     }
     if (name === "express-recheck") {
-      S.checkingAgain = true; render();
+      S.checkingAgain = true; S.installErr = ""; S.diskErr = false; render();
       try {
         if (LIVE) {
           try { await apiPost("/api/setup/recheck", { what: "all" }); } catch (_) {}
@@ -2034,6 +2088,7 @@
           const data = await r.json();
           if (data.live && data.probe) {
             LIVE = true;
+            CURRENT_ACCESS = data.currentAccess || null;
             if (window.Browse) {
               Browse.useBase("/api/setup/browse");
               Browse.available().then((ok) => { if (ok) { CAN_BROWSE = true; render(); } });

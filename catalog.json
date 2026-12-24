@@ -651,15 +651,8 @@
       "name": "WAI-Illustrious v17",
       "base": "SDXL",
       "desc": "Anime and illustration. Prompted with Danbooru tags.",
+      "none": "Not set up automatically on a Mac yet. You can add it by hand: see the image generation guide.",
       "variants": {
-        "mac": {
-          "engine": "drawthings",
-          "label": "Draw Things, fp16",
-          "dl": 6.8,
-          "peak": 2.5,
-          "dt_model": "waiillustrioussdxl_v170_f16.ckpt",
-          "dt_manual": true
-        },
         "cuda": {
           "engine": "comfy",
           "label": "ComfyUI, fp16",

@@ -1276,6 +1276,70 @@ def _python_bin(app_dir):
     return sys.executable
 
 
+# ------------------------------------------------------------------ ComfyUI (the image engine off the Mac)
+#
+# stack.json "comfy" records a ComfyUI that setup installed or linked: {"dir", "cpu", "base_directory"}.
+# Setup registers it as a user service ("shiel-comfyui" / "local.shiel.comfyui"), or starts it with the other
+# parts where there is no service manager; `shiel start/stop/status` handle it the same way.
+
+COMFY_URL = "http://127.0.0.1:8188"
+COMFY_LOG = "comfyui.log"
+COMFY_SERVICE = ("local.shiel.comfyui", "shiel-comfyui")   # (launchd label, systemd unit)
+
+
+def comfy_python(cdir):
+    """The Python ComfyUI in `cdir` runs with: its own venv, or the Windows portable build's, else None."""
+    for rel in ("venv/bin/python", ".venv/bin/python", "venv/Scripts/python.exe", ".venv/Scripts/python.exe",
+                "../python_embeded/python.exe"):
+        cand = os.path.normpath(os.path.join(cdir, rel))
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def comfy_service_spec(stack, paths=None):
+    """{"argv", "working_dir"} for the ComfyUI that setup manages, or None (none, or it can't be started)."""
+    rec = (stack or {}).get("comfy")
+    if not isinstance(rec, dict) or not rec.get("dir"):
+        return None
+    cdir = rec["dir"]
+    py, main = comfy_python(cdir), os.path.join(cdir, "main.py")
+    if not py or not os.path.isfile(main):
+        return None
+    # main.py by its full path: command_is_shiel recognizes the process by it
+    argv = [py, main, "--listen", "127.0.0.1", "--port", "8188", "--preview-method", "taesd", "--preview-size", "512"]
+    if rec.get("base_directory"):
+        argv += ["--base-directory", rec["base_directory"]]
+    if rec.get("cpu"):
+        argv.append("--cpu")
+    return {"argv": argv, "working_dir": cdir}
+
+
+def comfy_answers(url=COMFY_URL):
+    return _answers_json(url.rstrip("/") + "/system_stats")
+
+
+# ------------------------------------------------------------------ who can use an existing install
+
+def current_access(config_dir):
+    """How an existing install is reached, from webui.json: {"mode": "local" | "builtin" | "tailscale" |
+    "cloudflare", "listen", "url", "cfDomain"}, or None when there is no configuration yet. Running setup again
+    keeps it unless the user picks another. The mode follows shiel/accounts/auth.auth_mode."""
+    cfg = _read_json(os.path.join(config_dir, "webui.json"), {})
+    if not isinstance(cfg, dict) or not cfg:
+        return None
+    mode = str(cfg.get("auth_mode") or "").strip().lower()
+    if not mode:
+        cf = cfg.get("require_access") or (cfg.get("cf_team_domain") and cfg.get("cf_aud"))
+        mode = "cloudflare" if cf else "local"
+    url = str(cfg.get("public_url") or "")
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if mode == "builtin" and host.endswith(".ts.net"):
+        mode = "tailscale"
+    return {"mode": mode, "listen": str(cfg.get("listen") or "127.0.0.1"), "url": url,
+            "cfDomain": str(cfg.get("cf_team_domain") or "")}
+
+
 # ------------------------------------------------------------------ Shiel runtime (bootstrap) handoff
 #
 # The wizard can open before Shiel's own venv exists (Shiel Desktop runs setup_server.py on any
@@ -1346,8 +1410,13 @@ def command_is_shiel(command, paths=None):
     names = {t.rsplit("/", 1)[-1] for t in tokens}
     if names & {"server.py", "api_proxy.py"} or any(n.startswith("llama-server") for n in names):
         return True
-    return any(d and d in command for d in ((paths or {}).get("config_dir"), (paths or {}).get("app_dir"),
-                                           (paths or {}).get("bin_dir")))
+    if any(d and d in command for d in ((paths or {}).get("config_dir"), (paths or {}).get("app_dir"),
+                                        (paths or {}).get("bin_dir"))):
+        return True
+    cfg = (paths or {}).get("config_dir")
+    comfy = _read_json(os.path.join(cfg, "stack.json"), {}).get("comfy") if cfg else None
+    cdir = comfy.get("dir") if isinstance(comfy, dict) else None
+    return bool(cdir) and os.path.join(cdir, "main.py").replace("\\", "/") in command.replace("\\", "/")
 
 
 def pid_is_shiel(pid, paths=None):
@@ -1388,6 +1457,23 @@ def read_bootstrap_status(app_dir):
             return f.read().strip()
     except OSError:
         return ""
+
+
+def linux_sandbox_status():
+    """"ok", "missing" (no bwrap) or "blocked" (bwrap can't start, as under Ubuntu 24.04's AppArmor rule):
+    whether Code sessions on this Linux computer will be sandboxed. "" on any other system. Runs the same
+    probe as shiel/code/code_sandbox.py's backend()."""
+    if not sys.platform.startswith("linux"):
+        return ""
+    bw = shutil.which("bwrap")
+    if not bw:
+        return "missing"
+    try:
+        r = subprocess.run([bw, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-all",
+                            "--die-with-parent", "true"], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return "blocked"
+    return "ok" if r.returncode == 0 else "blocked"
 
 
 def runtime_ready(app_dir):
@@ -1601,6 +1687,8 @@ class InstallJob:
                 "items": [{k: v for k, v in x.items() if k != "params"} for x in self.items],
                 "log": list(self.log),
                 "access_url": self.plan.get("access_url", "http://127.0.0.1:8090"),
+                "comfy": self.state_ctx.get("comfy_status", ""),   # "running" | "stopped" | "" (not checked)
+                "sandbox": self.state_ctx.get("sandbox", ""),      # Linux: "ok" | "missing" | "blocked"; "" (not checked)
                 "ports": {k: v for k, v in (self.state_ctx.get("ports") or {}).items() if k in ("web", "model")},
                 "port_notice": " ".join((self.state_ctx.get("ports") or {}).get("notes") or []),
                 "done": all(x["state"] == "done" for x in self.items),
@@ -2890,14 +2978,22 @@ class InstallJob:
 
         webui_path = os.path.join(cfg_dir, "webui.json")
         webui = _read_json(webui_path, {})
+        old_stack = _read_json(os.path.join(cfg_dir, "stack.json"), {})
+        current = current_access(cfg_dir)
+        # A re-run keeps who can use Shiel (listen address and sign-in) unless the user picked something else
+        keep = bool(current) and c.get("access") in (None, "", "keep")
+        if c.get("access") == "local":
+            webui["listen"] = "127.0.0.1"   # "Only this computer"
+        webui.setdefault("listen", "127.0.0.1")
         webui.update({
-            "listen": "127.0.0.1",
             "port": int(self.state_ctx.get("ports", {}).get("web") or webui.get("port", 8090)),
             "upstream": p["upstream"],
             "model_id": p["model_id"],
             "model_name": p["model_name"],
         })
-        if c.get("access") == "cloudflare":
+        if keep:
+            pass
+        elif c.get("access") == "cloudflare":
             webui["auth_mode"] = "cloudflare"
             webui["require_access"] = True
             webui["cf_team_domain"] = c.get("cfDomain", "").strip()
@@ -3043,6 +3139,17 @@ class InstallJob:
                     _write_json(proxy_path, proxy)
 
         active_engine = self.state_ctx.get("omlx_engine") if omlx_run else self.state_ctx.get("active_engine")
+        access, access_url = c.get("access") or "local", p.get("access_url", "http://127.0.0.1:8090")
+        if keep:
+            access = old_stack.get("access") or current["mode"]
+            old_url = str(old_stack.get("access_url") or current["url"] or "")
+            if old_url.startswith("https://"):   # a loopback address follows this run's port instead
+                access_url = old_url
+                with self.lock:
+                    self.plan["access_url"] = old_url
+        elif access == "keep":
+            access = "local"
+
         llama_bin = self.state_ctx.get("llama_bin", "")
         if not llama_bin and active_engine and active_engine.get("family") == "llama":
             llama_bin = active_engine.get("bin", "")
@@ -3058,8 +3165,8 @@ class InstallJob:
             "model_id": p["model_id"],
             "model_name": p["model_name"],
             "upstream": p["upstream"],
-            "access": c.get("access", "local"),
-            "access_url": p.get("access_url", "http://127.0.0.1:8090"),
+            "access": access,
+            "access_url": access_url,
             "autostart": bool(c.get("autostart", True)),
             "code": bool(c.get("code")),
             "code_qwen": needs_qwen,
@@ -3071,6 +3178,11 @@ class InstallJob:
             "lora_path": self.state_ctx.get("lora_path", ""),
             "llama_run": p.get("llama_run"),
         }
+        if c.get("code"):
+            state = self.state_ctx["sandbox"] = linux_sandbox_status()
+            if state and state != "ok":
+                self._log("  Code mode is not sandboxed: " + ("bubblewrap isn't installed." if state == "missing"
+                          else "bubblewrap is installed but can't start.") + " The last screen says how to fix it.")
         if self.state_ctx.get("lora_info"):
             stack["lora_info"] = self.state_ctx["lora_info"]
         if active_engine:
@@ -3081,6 +3193,9 @@ class InstallJob:
             spec_type = llama_spec_type(llama_bin, self.paths)
             if spec_type:
                 stack["spec_type"] = spec_type
+        comfy = self._comfy_record(p, c, old_stack)
+        if comfy:
+            stack["comfy"] = comfy
         _write_json(os.path.join(cfg_dir, "stack.json"), stack)
         self.state_ctx["stack"] = stack
         self._write_omlx_models(cfg_dir, p, omlx_run, stack, webui_path, webui)
@@ -3110,6 +3225,25 @@ class InstallJob:
                     f"PORT={model_port(stack)}\n"
                     f"EXTRA_ARGS={' '.join(extra)}\n"
                 )
+
+    def _comfy_record(self, p, c, old_stack):
+        """stack.json "comfy" for the ComfyUI this run installed or linked; an earlier run's stays unless the
+        user now points Shiel at a ComfyUI on another computer."""
+        cdir = None
+        for it in self.items:
+            if it["kind"] == "comfy_install":
+                cdir = self.paths["comfy_dir"]
+            elif it["kind"] == "comfy_link":
+                cdir = os.path.expanduser(it["params"]["dir"])
+        if not cdir:
+            return None if p.get("uses_comfy") and c.get("comfy") == "url" else old_stack.get("comfy")
+        base = ""
+        if os.path.isfile(os.path.join(cdir, INSTALL_MARKER)):
+            # Shiel's own clone keeps everything in the shared folder; a user's ComfyUI keeps its own layout
+            base = self.paths["comfy_shared"]
+            for sub in ("custom_nodes", "input", "output", "temp", "user"):
+                os.makedirs(os.path.join(base, sub), exist_ok=True)
+        return {"dir": cdir, "cpu": self.probe.get("accel") == "cpu", "base_directory": base}
 
     def _write_omlx_models(self, cfg_dir, p, omlx_run, stack, webui_path, webui):
         """models.json for an oMLX install: the chat model as an `omlx` entry (pinned, so it stays loaded like the
@@ -3194,6 +3328,24 @@ class InstallJob:
                              [os.path.join(app_dir, "deploy", "shiel-code.sh")], os.path.join(self.paths["logs_dir"], "code.log"),
                              {}, app_dir))
 
+        comfy = comfy_service_spec(stack, self.paths)
+        own = (os.path.join(self.paths["launch_agents"], "local.comfyui.engine.plist"),
+               os.path.join(self.paths["systemd_user"], "comfyui.service"))
+        if comfy and any(os.path.isfile(f) for f in own):
+            self._log("  ComfyUI already has its own service; Shiel leaves it as it is")
+            comfy = None
+        if comfy:
+            registered = (os.path.join(self.paths["launch_agents"], f"{COMFY_SERVICE[0]}.plist"),
+                          os.path.join(self.paths["systemd_user"], f"{COMFY_SERVICE[1]}.service"))
+            managed_before = any(os.path.isfile(f) for f in registered)
+            recorded = _read_json(os.path.join(self.paths["config_dir"], "pids.json"), {}).get("comfy")
+            if not managed_before and not recorded and comfy_answers():
+                self._log("  ComfyUI is already running on port 8188; Shiel does not start a second one")
+            else:
+                services.append(("comfy", *COMFY_SERVICE, "ComfyUI image engine for Shiel", comfy["argv"],
+                                 os.path.join(self.paths["logs_dir"], COMFY_LOG), {}, comfy["working_dir"]))
+                self.state_ctx["comfy_started"] = True
+
         base_env = {"SHIEL_CONFIG_DIR": self.paths["config_dir"]}
         autostart_failed = False
         if autostart and os_kind == "mac" and shutil.which("launchctl"):
@@ -3256,6 +3408,8 @@ class InstallJob:
         self._stop_recorded(pid_file)
         pids = {}
         for role, _, _, _, argv, logf, extra_env, wdir in services:
+            if role == "comfy" and comfy_answers():   # not the copy stopped above: someone else's
+                continue
             with open(logf, "ab") as lf:
                 proc_env = {**os.environ, **base_env, **extra_env}
                 kwargs = {"cwd": wdir, "stdout": lf, "stderr": lf, "env": proc_env}
@@ -3365,8 +3519,45 @@ class InstallJob:
     HEALTH_WEB_SECONDS = 45
     HEALTH_MODEL_SECONDS = 180
 
+    HEALTH_COMFY_SECONDS = 180
+
     def _do_health_check(self, idx, p):
+        self._check_shiel(idx, p)
+        self._check_comfy(idx)
+
+    def _check_comfy(self, idx):
+        """When images run in ComfyUI, say whether it really answers: a ComfyUI that setup starts must, or the
+        step fails; one the user runs only gets a note."""
+        save = next((it["params"] for it in self.items if it["kind"] == "write_config"), {})
+        if not save.get("uses_comfy"):
+            return
+        choices = save.get("choices") or {}
+        remote = choices.get("comfy") == "url" and (choices.get("comfyUrl") or "").strip()
+        url = remote or COMFY_URL
+        managed = not remote and self.state_ctx.get("comfy_started")
+        deadline = time.time() + (self.HEALTH_COMFY_SECONDS if managed else 0)
+        while not comfy_answers(url):
+            if time.time() >= deadline:
+                self.state_ctx["comfy_status"] = "stopped"
+                if not managed:
+                    self._log(f"  ComfyUI did not answer at {url}")
+                    self._update_item(idx, note="ComfyUI isn't running, so images won't work until you start it")
+                    return
+                tail = self._log_tail(os.path.join(self.paths["logs_dir"], COMFY_LOG), 20)
+                raise SetupError(
+                    f"ComfyUI did not answer at {url} within {self.HEALTH_COMFY_SECONDS} s."
+                    + (f"\nLast lines of its log:\n{tail}" if tail else ""), kind="engine",
+                    plain=f"ComfyUI, which makes the pictures, didn't start. Its log is {COMFY_LOG} in "
+                          f"{self.paths['logs_dir']}. Press Try again to check once more.")
+            time.sleep(2.0)
+        self.state_ctx["comfy_status"] = "running"
+
+    def _check_shiel(self, idx, p):
         webui_url = p["webui_url"].rstrip("/") + "/api/config"
+        listen = str(_read_json(os.path.join(self.paths["config_dir"], "webui.json"), {}).get("listen") or "")
+        if listen not in ("", "127.0.0.1", "0.0.0.0", "::", "::1", "localhost"):   # kept from before: a LAN address
+            host = f"[{listen}]" if ":" in listen else listen
+            webui_url = webui_url.replace("//127.0.0.1:", f"//{host}:")
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         deadline = time.time() + self.HEALTH_WEB_SECONDS
         last_err = "no response"
@@ -3375,6 +3566,10 @@ class InstallJob:
                 with opener.open(webui_url, timeout=2) as r:
                     if r.status < 500:
                         break
+            except urllib.error.HTTPError as e:
+                if e.code < 500:
+                    break   # answering: sign-in is on
+                last_err = f"HTTP {e.code}"
             except Exception as e:
                 last_err = str(e)
             if time.time() >= deadline:

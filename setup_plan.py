@@ -1033,13 +1033,18 @@ def validate_choices(probe, choices, catalog):
 
     imgs = selected_images(probe, choices, catalog)
     if choices.get("wantImages"):
+        accel = probe.get("accel", "cpu")
+        # never drop a chosen model quietly: the install would report ready without it
+        missing = [im["name"] for im in catalog.get("image_models") or []
+                   if im["id"] in (choices.get("images") or []) and not _image_variant(im, accel)]
+        if missing:
+            return f"{' and '.join(missing)} can't be set up automatically on this computer. Untick it."
         if not imgs:
             return "Pick at least one image model, or choose Not now."
         accepted = set(choices.get("licenses") or [])
         missing_lic = [im["name"] for im in imgs if image_needs_license(im) and im["id"] not in accepted]
         if missing_lic:
             return f"Accept the license for {' and '.join(missing_lic)}, or untick it."
-        accel = probe.get("accel", "cpu")
         needs_hf = [im for im in imgs if im.get("gated") and _image_variant(im, accel)["engine"] != "drawthings"]
         if needs_hf and len((choices.get("hfToken") or "").strip()) < 8:
             return "Paste a Hugging Face token for the gated image models."
@@ -1634,24 +1639,14 @@ def build_plan(probe, choices, catalog):
             })
         for im in dt_imgs:
             v = _image_variant(im, accel)
-            if v.get("dt_manual"):
-                actions.append({
-                    "id": f"img-{im['id']}",
-                    "kind": "noop",
-                    "what": f"Note {im['name']} for Draw Things",
-                    "detail": "Import the Civitai checkpoint once in the Draw Things app (epsilon prediction) or use ComfyUI",
-                    "gb": 0.0,
-                    "params": {"model": v.get("dt_model", "")},
-                })
-            else:
-                actions.append({
-                    "id": f"img-{im['id']}",
-                    "kind": "drawthings_model",
-                    "what": f"Download {im['name']}",
-                    "detail": f"{v['label']}, via draw-things-cli models ensure",
-                    "gb": float(v["dl"]),
-                    "params": {"dt_model": v["dt_model"]},
-                })
+            actions.append({
+                "id": f"img-{im['id']}",
+                "kind": "drawthings_model",
+                "what": f"Download {im['name']}",
+                "detail": f"{v['label']}, via draw-things-cli models ensure",
+                "gb": float(v["dl"]),
+                "params": {"dt_model": v["dt_model"]},
+            })
 
     if comfy_imgs:
         cmode = c.get("comfy", "existing" if has.get("comfy") else "install")

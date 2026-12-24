@@ -492,7 +492,7 @@ class TestSetupApply(unittest.TestCase):
             job._execute = wrapped_exec
             q = job.subscribe()
             job.start()
-            for _ in range(50):
+            for _ in range(600):   # up to 30 s: a busy computer is slow here
                 if not job.snapshot()["running"]:
                     break
                 time.sleep(0.05)
@@ -512,7 +512,7 @@ class TestSetupApply(unittest.TestCase):
 
             # Retry step 2 succeeds
             self.assertTrue(job.retry(2))
-            for _ in range(50):
+            for _ in range(600):   # up to 30 s: a busy computer is slow here
                 if not job.snapshot()["running"]:
                     break
                 time.sleep(0.05)

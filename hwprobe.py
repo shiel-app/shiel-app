@@ -1620,7 +1620,7 @@ def recommend_defaults(probe, catalog=None):
     comfy_def = "existing" if has.get("comfy") else "install"
     if accel == "mac":
         if main >= 48:
-            return {"model": "qwen4-35b-a3b", "ctx": 128, "parallel": 2, "images": ["wai", "flux2"], "comfy": comfy_def}
+            return {"model": "qwen4-35b-a3b", "ctx": 128, "parallel": 2, "images": ["flux2"], "comfy": comfy_def}
         if main >= 28:
             return {"model": "gemma-4-26b-a4b", "ctx": 64, "parallel": 2, "images": [], "comfy": comfy_def}
         if main >= 14:

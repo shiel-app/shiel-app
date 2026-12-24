@@ -5,7 +5,10 @@ trafilatura>=2.4    # page text as Markdown (shiel/chat/tools.py)
 pypdf>=7.2          # PDFs: fetch_url and uploads (shiel/chat/tools.py, shiel/chat/media.py)
 pillow>=13.0        # image checks, thumbnails, gallery (shiel/chat/media.py, shiel/image/imagegen.py)
 websocket-client>=1.9   # ComfyUI progress and previews (shiel/image/imagegen.py)
-cryptography>=44    # Web Push encryption and VAPID signing (shiel/ops/notify.py)
+# Web Push encryption and VAPID signing (shiel/ops/notify.py). From 49.0 there is no wheel for Intel Macs
+# (building it needs Rust), so they stop at 48.x; everyone else takes the newest release.
+cryptography>=44; sys_platform != "darwin" or platform_machine != "x86_64"
+cryptography>=44,<49; sys_platform == "darwin" and platform_machine == "x86_64"
 tzdata; sys_platform == "win32"   # time zones for routines and reminders: Windows has none built in (shiel/chat/routines.py)
 
 # mlx_engine.py runs in a separate venv on Apple Silicon: pip install mlx mflux numpy

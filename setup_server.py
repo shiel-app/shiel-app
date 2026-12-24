@@ -82,12 +82,15 @@ class SetupState:
     """Holds live probe results, catalog, active InstallJob, and auth token for one setup session."""
 
     def __init__(self, paths=None, catalog=None, probe_fn=None, token=None, job_factory=None,
-                 async_probe=False, bootstrap_script=None):
+                 async_probe=False, bootstrap_script=None, disk_fn=None):
         self.paths = paths or setup_apply.default_paths(app_dir=resolve_app_dir())
         self.catalog = catalog or hwprobe.load_catalog()
         # measure free space where the downloads go, not in the home folder
-        self.probe_fn = probe_fn or (lambda: hwprobe.probe_machine(
-            self.catalog, disk_path=self.paths.get("models_dir") or self.paths.get("app_dir")))
+        disk_path = self.paths.get("models_dir") or self.paths.get("app_dir")
+        self.probe_fn = probe_fn or (lambda: hwprobe.probe_machine(self.catalog, disk_path=disk_path))
+        # free space changes while the wizard is open (that is what "free up space" asks for), so it is re-read;
+        # a test's fake probe keeps its own figure unless it passes disk_fn too
+        self.disk_fn = disk_fn or (None if probe_fn else (lambda: hwprobe._disk_free(disk_path)[0]))
         self.token = token or secrets.token_urlsafe(24)
         self.bootstrap_script = bootstrap_script
         self.job_factory = job_factory or self._default_job
@@ -146,6 +149,17 @@ class SetupState:
             self.probe = p
         return p
 
+    def refresh_disk(self):
+        """The probe with the free disk space as it is now."""
+        probe = self.probe
+        disk_fn = getattr(self, "disk_fn", None)
+        if disk_fn and probe:
+            probe["disk"] = disk_fn()
+            for row in probe.get("facts") or []:   # "412 GB on Macintosh HD": the hardware list shows it too
+                if row[0] == "Free disk":
+                    row[1] = f"{hwprobe._fmt_disk(probe['disk'])} on {str(row[1]).partition(' on ')[2]}"
+        return probe
+
     def draft_path(self):
         return os.path.join(self.paths["config_dir"], "setup-draft.json")
 
@@ -178,28 +192,34 @@ class SetupState:
             pass
 
     def state_payload(self):
-        probe = self.probe  # may wait for the background probe; never under self.lock
+        probe = self.refresh_disk()  # may wait for the background probe; never under self.lock
         with self.lock:
             job = self.job
         snap = job.snapshot() if job else None
         if snap and snap["done"] and not snap["running"] and not snap["failed"]:
             self.discard_draft()  # the install finished; the draft is no longer needed
         express = setup_plan.express_choices(probe, self.catalog, use_ollama=False)
+        # Running setup again keeps who can use Shiel unless the user picks another option
+        current = setup_apply.current_access(self.paths["config_dir"])
+        kept = {"access": "keep"} if current else {}
+        express = dict(express, **kept)
         express_plan = setup_plan.build_plan(probe, express, self.catalog)
         express_ollama = None
         if probe.get("ollamaTags"):
-            eo = setup_plan.express_choices(probe, self.catalog, use_ollama=True)
+            eo = dict(setup_plan.express_choices(probe, self.catalog, use_ollama=True), **kept)
             express_ollama = {
                 "choices": eo,
                 "plan": setup_plan.build_plan(probe, eo, self.catalog),
             }
         express_tiers = []
         for t in setup_plan.express_tiers(probe, self.catalog):
+            t = dict(t, choices=dict(t["choices"], **kept))
             tier_plan = express_plan if t["choices"] == express else setup_plan.build_plan(probe, t["choices"], self.catalog)
             express_tiers.append(dict(t, plan=tier_plan, gb=tier_plan["total_gb"]))
         return {
             "live": True,
             "probe": probe,
+            "currentAccess": current,
             "catalog": self.catalog,
             "express": {"choices": express, "plan": express_plan},
             "expressTiers": express_tiers,
@@ -500,6 +520,9 @@ def make_handler(state):
                         self._json(400, {"error": err})
                         return
                     plan = setup_plan.build_plan(probe, choices, state.catalog)
+                    if not plan["disk_ok"]:   # read the free space again: the user may just have made room
+                        probe = state.refresh_disk()
+                        plan = setup_plan.build_plan(probe, choices, state.catalog)
                     if not plan["disk_ok"]:
                         # build_plan keeps 5 GB spare, so the free space needed is the download plus that
                         need_gb = math.ceil(float(plan.get("total_gb") or 0.0) + 5.0)

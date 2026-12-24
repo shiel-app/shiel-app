@@ -78,7 +78,8 @@
         ],
         "recommends": [
           "git",
-          "zenity"
+          "zenity",
+          "bubblewrap"
         ]
       }
     },
