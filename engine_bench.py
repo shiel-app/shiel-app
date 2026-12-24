@@ -1154,6 +1154,40 @@ def _docker_group_args():
     return out
 
 
+def llama_cache_ram_args(exe, paths, run=subprocess.run):
+    """`["--cache-ram", N]` for a managed llama-server launch, else []. llama.cpp's prompt cache is 8 GiB by
+    default, so it gets the broker's cap for this computer's RAM (shiel.runtime.engines). A value the user set
+    wins: LLAMA_ARG_CACHE_RAM, or models.json policy "cache_ram_mib". Builds without the flag get nothing."""
+    if os.environ.get("LLAMA_ARG_CACHE_RAM"):
+        return []
+    try:
+        if paths["app_dir"] not in sys.path:   # Shiel Desktop runs the wizard from its bundle, which has no shiel/
+            sys.path.append(paths["app_dir"])
+        from shiel.runtime import engines, memctl
+        try:
+            with open(os.path.join(paths["config_dir"], "models.json"), encoding="utf-8") as f:
+                override = json.load(f)["policy"]["cache_ram_mib"]
+        except (OSError, ValueError, KeyError, TypeError):
+            override = None
+        if not isinstance(override, int):
+            override = None
+        args = engines._cache_ram_args(None, engines._host_ram_gb(memctl), override)
+    except Exception:
+        return []
+    if not args:
+        return []
+    env = dict(os.environ)
+    if sys.platform.startswith("linux"):
+        ld = _merge_ld_library_path(paths, extra_dirs=[os.path.dirname(exe)])
+        if ld:
+            env["LD_LIBRARY_PATH"] = ld
+    try:
+        out = run([exe, "--help"], capture_output=True, text=True, errors="replace", timeout=30, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return args if "--cache-ram" in f"{out.stdout}{out.stderr}" else []
+
+
 def engine_launch_spec(engine_meta, stack, paths, *, host="127.0.0.1", port=8080, api_key_file=None, container_name=None):
     """Build `{argv, env, working_dir, health_url, api_base, cleanup_cmd}` to run `engine_meta`."""
     family = engine_meta.get("family", "llama")
@@ -1209,6 +1243,7 @@ def engine_launch_spec(engine_meta, stack, paths, *, host="127.0.0.1", port=8080
         argv.extend(["-ctk", kv_type, "-ctv", kv_type])
         if stack.get("spec_type"):
             argv.extend(["--spec-type", stack["spec_type"]])
+        argv.extend(llama_cache_ram_args(exe, paths))
         return {
             "argv": argv, "env": env, "working_dir": edir,
             "health_url": f"{api_base}/health", "api_base": api_base, "cleanup_cmd": None,

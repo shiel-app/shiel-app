@@ -31,6 +31,8 @@ Standard library only.
 import argparse
 import json
 import os
+import plistlib
+import shlex
 import signal
 import shutil
 import subprocess
@@ -184,12 +186,55 @@ def _managed_started(manager, paths, errors, hint):
     return 1
 
 
+def _add_cache_ram(paths, mgr):
+    """Installs made before setup capped llama-server's prompt cache have no --cache-ram in their model service.
+    Add it once (engine_bench.llama_cache_ram_args), unless the service already names a value."""
+    launchd = mgr == "launchd"
+    path = (os.path.join(paths["launch_agents"], "local.shiel.server.plist") if launchd
+            else os.path.join(paths["systemd_user"], "shiel-server.service"))
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        if launchd:
+            unit = plistlib.loads(raw)
+            argv = unit["ProgramArguments"]
+        else:
+            lines = raw.decode("utf-8").split("\n")
+            i = next(n for n, line in enumerate(lines) if line.startswith("ExecStart="))
+            argv = shlex.split(lines[i][len("ExecStart="):])
+    except Exception:   # no model service, or not one Shiel can read
+        return
+    if not argv or not os.path.basename(argv[0]).startswith("llama-server"):
+        return
+    if (b"LLAMA_ARG_CACHE_RAM" in raw
+            or any(a in ("--cache-ram", "-cram") or a.startswith("--cache-ram=") for a in argv)):
+        return
+    extra = engine_bench.llama_cache_ram_args(argv[0], paths)
+    if not extra:
+        return
+    if launchd:
+        unit["ProgramArguments"] = [*argv, *extra]
+        data = plistlib.dumps(unit)
+    else:
+        lines[i] = f"{lines[i]} {' '.join(extra)}"
+        data = "\n".join(lines).encode("utf-8")
+    try:
+        with open(path, "wb") as f:
+            f.write(data)
+    except OSError:
+        return
+    if not launchd:
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, check=False)
+
+
 def cmd_start(paths, stack):
     if not stack and not os.path.isfile(os.path.join(paths["config_dir"], "webui.json")):
         print("Shiel isn't set up yet. Opening the Setup Wizard…")
         return cmd_setup(paths)
 
     mgr = hostos.service_manager()
+    if mgr in ("launchd", "systemd"):
+        _add_cache_ram(paths, mgr)
     if mgr == "launchd":
         uid = os.getuid()
         started = False

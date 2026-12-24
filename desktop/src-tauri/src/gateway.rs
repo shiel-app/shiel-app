@@ -36,6 +36,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .merge(crate::terminal::routes())
         .merge(crate::updater::routes())
+        .merge(crate::server_update::routes())
         .route("/_desktop/desktop.css", get(serve_desktop_css))
         .route("/_desktop/desktop.js", get(serve_desktop_js))
         .route("/_desktop/status", get(desktop_status))

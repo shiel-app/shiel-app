@@ -704,6 +704,7 @@ def _express_base(probe, catalog, use_ollama=False):
         "searxUrl": "",
         "api": False,
         "autostart": True,
+        "cfUrl": "",
         "cfDomain": "",
         "cfAud": "",
         "cfAdmin": "",
@@ -996,6 +997,12 @@ def express_tiers(probe, catalog):
     return out
 
 
+def public_url(raw):
+    """The public address behind Cloudflare as "https://host", or "" when `raw` isn't one."""
+    host = re.sub(r"^https://", "", str(raw or "").strip(), flags=re.I).rstrip("/")
+    return f"https://{host}" if re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:\d+)?", host) else ""
+
+
 def validate_choices(probe, choices, catalog):
     """Return a user-friendly error message if choices are incomplete or invalid, else empty string."""
     access = choices.get("access", "local")
@@ -1004,6 +1011,8 @@ def validate_choices(probe, choices, catalog):
             return "Enter your Cloudflare Access team domain."
         if len((choices.get("cfAud") or "").strip()) < 8:
             return "Enter your Cloudflare Access application AUD tag."
+        if str(choices.get("cfUrl") or "").strip() and not public_url(choices.get("cfUrl")):
+            return "Enter the public address, such as https://chat.example.com."
         admin = (choices.get("cfAdmin") or "").strip()
         if "@" not in admin or admin.startswith("@") or admin.endswith("@"):
             return "Enter the email you sign in with through Cloudflare Access. It becomes the admin."
@@ -1845,7 +1854,7 @@ def build_plan(probe, choices, catalog):
             "gb": 0.0,
             "params": {"domain": c.get("cfDomain", ""), "aud": c.get("cfAud", "")},
         })
-        access_url = "http://127.0.0.1:8090"
+        access_url = public_url(c.get("cfUrl")) or "http://127.0.0.1:8090"
     else:
         access_url = "http://127.0.0.1:8090"
 

@@ -1133,6 +1133,8 @@ def llama_server_args(stack, paths):
     args.extend(["-ctk", kv_type, "-ctv", kv_type])
     if stack.get("spec_type"):
         args.extend(["--spec-type", stack["spec_type"]])
+    if engine_bench:
+        args.extend(engine_bench.llama_cache_ram_args(exe, paths))
     return args
 
 
@@ -3003,6 +3005,8 @@ class InstallJob:
                 if c["cfAdmin"].strip() not in admins:
                     admins.append(c["cfAdmin"].strip())
                 webui["admins"] = admins
+            if str(p.get("access_url") or "").startswith("https://"):
+                webui["public_url"] = p["access_url"]
         elif c.get("access") == "tailscale":
             # Tailscale Serve is a proxy: a no-sign-in server refuses proxied requests, so use built-in
             # sign-in (the first account is made at /auth/setup) with the tailnet address as its origin
@@ -3060,11 +3064,10 @@ class InstallJob:
                     }],
                 }
             if needs_claude:
-                cprov = c.get("claudeProvider", "proxy")
                 ckey = (c.get("claudeApiKey") or "").strip()
-                if cprov == "anthropic":
+                if c.get("claudeProvider") == "anthropic":
                     webui["claude"] = {"provider": "anthropic", **({"api_key": ckey} if ckey else {"use_oauth": True})}
-                else:
+                elif (webui.get("claude") or {}).get("provider") != "anthropic":   # no longer offered: keep it
                     webui["claude"] = {"provider": "proxy", "model": p["model_id"]}
 
         # Code mode: no sign-in (local) and the first built-in account may already use it; behind
@@ -3213,6 +3216,8 @@ class InstallJob:
             extra.extend(["-ctk", kv_type, "-ctv", kv_type])
             if stack.get("spec_type"):
                 extra.extend(["--spec-type", stack["spec_type"]])
+            if engine_bench:
+                extra.extend(engine_bench.llama_cache_ram_args(stack["llama_bin"], self.paths))
             env_path = os.path.join(cfg_dir, "llama-server.env")
             with open(env_path, "w", encoding="utf-8") as f:
                 f.write(

@@ -42,6 +42,8 @@ hex = "0.4"
 rand = "0.8"
 mime_guess = "2"
 chrono = "0.4"
+# Comparing the app's version with the server's (src/server_update.rs). Already built for tauri.
+semver = "1"
 dirs = "5"
 portable-pty = "0.9"
 tracing = "0.1"

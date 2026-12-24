@@ -326,6 +326,11 @@ impl SetupManager {
         candidates.into_iter().find(|d| has_shiel_checkout(d))
     }
 
+    /// The Shiel install on this computer, if there is one.
+    pub fn existing_app_dir(&self) -> Option<PathBuf> {
+        self.resolve_existing_app_dir()
+    }
+
     /// The install dir the bootstrap targets: an existing checkout, else the default location.
     fn target_app_dir(&self) -> PathBuf {
         self.resolve_existing_app_dir()
@@ -689,7 +694,7 @@ fn strip_appimage_env(cmd: &mut Command) {
 }
 
 #[allow(unused_variables)]
-fn no_console_window(cmd: &mut Command) {
+pub(crate) fn no_console_window(cmd: &mut Command) {
     strip_appimage_env(cmd);
     #[cfg(target_os = "windows")]
     {
@@ -725,7 +730,7 @@ pub fn bootstrap_lock_paths(app_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     )
 }
 
-fn venv_python(app_dir: &Path) -> Option<PathBuf> {
+pub(crate) fn venv_python(app_dir: &Path) -> Option<PathBuf> {
     let rels = if cfg!(target_os = "windows") {
         ["venv\\Scripts\\python.exe", ".venv\\Scripts\\python.exe"]
     } else {

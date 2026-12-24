@@ -158,7 +158,7 @@
   const MIN_CTX_K = 8;
   let CTX = [MIN_CTX_K, 16, 32, 64, 128, 256, 512];
   let IMAGE_MODELS = [
-    { id: "wai", name: "WAI-Illustrious v17", base: "SDXL", license: "unknown", commercial_ok: false, desc: "Anime and illustration. Prompted with Danbooru tags.",
+    { id: "wai", name: "WAI-Illustrious v17", base: "SDXL", license: "unknown", commercial_ok: false, desc: "Anime and illustration. Prompted with Danbooru tags. Can produce adult images.",
       none: "Not set up automatically on a Mac yet. You can add it by hand: see the image generation guide.",
       variants: { cuda: { engine: "comfy", label: "ComfyUI, fp16", dl: 7.3, peak: 8.5 },
         rocm: { engine: "comfy", label: "ComfyUI, fp16", dl: 7.3, peak: 8.5 }, cpu: { engine: "comfy", label: "ComfyUI on the processor", dl: 7.3, peak: 9, slow: true } } },
@@ -255,7 +255,7 @@ sudo systemctl reload apparmor`;
     const oTags = mc.ollamaTags || [];
     S = {
       machine, step: 0, maxStep: 0, fixed: new Set(), checking: "", openHowto: new Set(), reveal: null,
-      access: defaultAccess(), cfDomain: "", cfAud: "", cfAdmin: "", cfTested: false, cfMsg: "", cfErr: "",
+      access: defaultAccess(), cfUrl: "", cfDomain: "", cfAud: "", cfAdmin: "", cfTested: false, cfMsg: "", cfErr: "",
       backend: "managed", engine: "auto", autoBench: mc.osKind === "linux" && (mc.accel === "cuda" || mc.accel === "rocm"),
       benchProfile: "balanced", radianceVulkan: false, engineUse: {},
       model: d.model, quant: null, quantTouched: false, ctx: d.ctx, parallel: d.parallel, vision: !!CHAT_MODELS.find((x) => x.id === d.model)?.vision, lora: false,
@@ -265,7 +265,7 @@ sudo systemctl reload apparmor`;
       dt: mc.has.drawthings ? "existing" : "install", dtPath: mc.details?.drawthings_bin || "", dtPathTested: false, dtMsg: "", dtErr: "", dtLoras: false,
       comfyDir: mc.details?.comfy_dir || "", comfyDirTested: false, comfyDirMsg: "", comfyDirErr: "",
       comfyUrl: "", comfyTested: false, comfyMsg: "", comfyErr: "", licenses: new Set(), hfToken: "",
-      code: false, codeHarness: "native", claudeProvider: "proxy", claudeApiKey: "",
+      code: false, codeHarness: "native",
       customAgentId: "my-agent", customAgentLabel: "My Coding Agent", customAgentCmd: "", customAgentArgs: "--acp",
       search: "builtin", searchTouched: false, braveKey: "", searxUrl: "", api: false, autostart: true,
       install: null, accessUrl: "http://127.0.0.1:8090", installErr: "",
@@ -289,10 +289,10 @@ sudo systemctl reload apparmor`;
 
   function applyChoices(c) {
     if (!c || typeof c !== "object") return;
-    const keys = ["access", "cfDomain", "cfAud", "cfAdmin", "backend", "engine", "autoBench", "benchProfile", "radianceVulkan", "engineUse",
+    const keys = ["access", "cfUrl", "cfDomain", "cfAud", "cfAdmin", "backend", "engine", "autoBench", "benchProfile", "radianceVulkan", "engineUse",
       "model", "quant", "ctx", "parallel", "vision", "lora",
       "ollamaTag", "serverUrl", "serverKey", "serverModel", "wantImages", "comfy", "dt", "dtPath", "dtLoras",
-      "comfyDir", "comfyUrl", "hfToken", "code", "codeHarness", "claudeProvider", "claudeApiKey",
+      "comfyDir", "comfyUrl", "hfToken", "code", "codeHarness",
       "customAgentId", "customAgentLabel", "customAgentCmd", "customAgentArgs",
       "search", "braveKey", "searxUrl", "api", "autostart", "useLocal", "cpuOnly"];
     for (const k of keys) {
@@ -315,7 +315,7 @@ sudo systemctl reload apparmor`;
 
   function exportChoices() {
     return {
-      access: S.access, cfDomain: S.cfDomain, cfAud: S.cfAud, cfAdmin: S.cfAdmin,
+      access: S.access, cfUrl: S.cfUrl, cfDomain: S.cfDomain, cfAud: S.cfAud, cfAdmin: S.cfAdmin,
       backend: S.backend, engine: S.engine, autoBench: S.autoBench, benchProfile: S.benchProfile, radianceVulkan: S.radianceVulkan, engineUse: { ...(S.engineUse || {}) },
       model: S.model, quant: S.quant, ctx: S.ctx, parallel: S.parallel, cpuOnly: !!S.cpuOnly, kvType: S.kvType || undefined,
       vision: !!(S.vision && chatModel().vision), lora: S.lora, customModel: S.customModel, useLocal: S.useLocal,
@@ -323,7 +323,7 @@ sudo systemctl reload apparmor`;
       wantImages: S.wantImages, images: Array.from(S.images).filter((id) => IMAGE_MODELS.some((im) => im.id === id && variant(im))), comfy: S.comfy,
       dt: S.dt, dtPath: S.dtPath, dtLoras: S.dtLoras,
       comfyDir: S.comfyDir, comfyUrl: S.comfyUrl, hfToken: S.hfToken, licenses: Array.from(S.licenses),
-      code: S.code, codeHarness: S.codeHarness, claudeProvider: S.claudeProvider, claudeApiKey: S.claudeApiKey,
+      code: S.code, codeHarness: S.codeHarness,
       customAgentId: S.customAgentId, customAgentLabel: S.customAgentLabel,
       customAgentCmd: S.customAgentCmd, customAgentArgs: S.customAgentArgs,
       search: S.search, braveKey: S.braveKey, searxUrl: S.searxUrl,
@@ -769,7 +769,7 @@ sudo systemctl reload apparmor`;
     const needsClaude = S.code && (S.codeHarness === "claude" || S.codeHarness === "both");
     const needsQwen = S.code && (S.codeHarness === "qwen" || S.codeHarness === "both");
     const needsCustom = S.code && S.codeHarness === "custom";
-    const wantsApi = S.api || needsNative || (needsClaude && S.claudeProvider === "proxy");
+    const wantsApi = S.api || needsNative || needsClaude;
     if (needsNative) {
       a.push({ id: "native-code", what: "Configure Shiel Code", detail: "Built-in local coding harness pointed at your local model (no extra download)" });
     }
@@ -898,6 +898,11 @@ sudo systemctl reload apparmor`;
     const web = Number(S.ports?.web);
     return web > 0 && web < 65536 ? `http://127.0.0.1:${web}` : "";
   }
+  // The public address typed for Cloudflare, as https://host, or "" when it isn't one.
+  const publicUrl = () => {
+    const raw = (S.cfUrl || "").trim().replace(/^https:\/\//i, "").replace(/\/+$/, "");
+    return /^[a-z0-9-]+(\.[a-z0-9-]+)+(:\d+)?$/i.test(raw) ? `https://${raw}` : "";
+  };
   const setExpressFlag = (on) => { try { on ? localStorage.setItem("shielSetupExpress", "1") : localStorage.removeItem("shielSetupExpress"); } catch (_) {} };
 
   // ------------------------------------------------------------------ building blocks
@@ -1062,12 +1067,14 @@ sudo systemctl reload apparmor`;
     access() {
       const mc = M();
       const tsDns = mc.tailscaleDns || `${mc.host}.your-tailnet.ts.net`;
-      const cfMore = `<div class="field-row">${field("cfDomain", "Team domain", { value: S.cfDomain, ph: "yourteam.cloudflareaccess.com" })}</div>
+      const cfMore = `<div class="field-row">${field("cfUrl", "Public address", { value: S.cfUrl, ph: "https://chat.example.com" })}</div>
+        <p class="field-hint">The address your Cloudflare Tunnel serves.</p>
+        <div class="field-row">${field("cfDomain", "Team domain", { value: S.cfDomain, ph: "yourteam.cloudflareaccess.com" })}</div>
         <div class="field-row">${field("cfAud", "Application audience (AUD) tag", { value: S.cfAud, ph: "64 hex characters" })}
         <button type="button" class="btn-quiet" data-act="cftest">Test</button></div>
         <div class="field-row">${field("cfAdmin", "Admin email", { value: S.cfAdmin, ph: "you@example.com" })}</div>
-        <p class="field-hint">Use the address Cloudflare Access signs you in with. It becomes the admin account.</p>
-        ${S.cfTested ? ok(S.cfMsg || "Cloudflare answered and the tag matches") : S.cfErr ? errMsg(S.cfErr) : ""}${howto("cloudflare")}`;
+        <p class="field-hint">Use the address Cloudflare Access signs you in with. It becomes the admin account. Test checks the team domain; the application tag is only checked at first sign-in.</p>
+        ${S.cfTested ? ok(S.cfMsg || "Found your team domain") : S.cfErr ? errMsg(S.cfErr) : ""}${howto("cloudflare")}`;
       const tsMore = has("tailscale")
         ? `<p class="field-hint">Setup turns on <code>tailscale serve</code>, so your devices open <code>https://${esc(tsDns)}</code> with automatic HTTPS (supports mobile PWA &amp; push notifications).</p>`
         : `<p class="why">${ico("alert")}<span>Tailscale isn't signed in on this computer yet.</span></p>${howto("tailscale", { open: true, after: `<p>${recheck("tailscale")}</p>` })}`;
@@ -1245,12 +1252,7 @@ sudo systemctl reload apparmor`;
         <p class="field-hint">${claudeFound
           ? `Found Claude Code${mc.details?.claude_version ? ` (${esc(mc.details.claude_version)})` : ""} at <code>${esc(mc.details?.claude_bin || "~/.local/bin/claude")}</code>.`
           : "Setup installs the native Claude Code CLI into <code>~/.local/bin</code> (no Node.js required)."}</p>
-        <div class="choices" style="margin-top: var(--s2)">
-          ${choice("claudeProvider", "proxy", "Use Shiel's local model", "Runs Claude Code against your local model via Shiel's API proxy (port 8081).", { checked: S.claudeProvider === "proxy", tag: "Private", tagCls: "ok" })}
-          ${choice("claudeProvider", "anthropic", "Use Anthropic API or Claude account", "Uses Anthropic's hosted Claude models with an API key or existing Claude login.", {
-            checked: S.claudeProvider === "anthropic",
-            more: S.claudeProvider === "anthropic" ? field("claudeApiKey", "Anthropic API key (optional if signed in)", { type: "password", value: S.claudeApiKey, ph: "sk-ant-…", hint: "Leave empty to use an existing Claude login, or paste an API key." }) : "" })}
-        </div>`;
+        <p class="field-hint">Claude Code runs against your local model through Shiel's API proxy (port 8081).</p>`;
       const qwenMore = has("node") || mc.osKind === "windows" ? "" : `<p class="field-hint">Setup bundles standalone Node.js 22 automatically into <code>~/.local/share/shiel-app/node</code> (no sudo).</p>`;
       const customMore = S.codeHarness !== "custom" ? "" : `
         ${field("customAgentId", "Harness ID", { value: S.customAgentId, ph: "opencode", hint: "Lowercase letters, numbers, or hyphens." })}
@@ -1320,7 +1322,7 @@ sudo systemctl reload apparmor`;
       const comfyText = { existing: "your ComfyUI", folder: "your ComfyUI folder", install: "a new ComfyUI", url: "ComfyUI at " + esc(S.comfyUrl) }[S.comfy];
       const imgText = selectedImages().length ? selectedImages().map((im) => esc(im.name)).join(", ") + `<small>${[usesDt() && "Draw Things", usesComfy() && comfyText].filter(Boolean).join(" and ")}</small>` : "None";
       const hLabel = S.code && ({ native: "Shiel Code", claude: "Claude Code", qwen: "Qwen Code", both: "Claude Code + Qwen Code", custom: S.customAgentLabel || S.customAgentId || "Custom ACP" }[S.codeHarness] || "Code mode");
-      const wantsApi = S.api || (S.code && S.codeHarness === "native") || (S.code && (S.codeHarness === "claude" || S.codeHarness === "both") && S.claudeProvider === "proxy");
+      const wantsApi = S.api || (S.code && ["native", "claude", "both"].includes(S.codeHarness));
       let extras = [hLabel, wantsApi && "Model API", { builtin: "built-in search", brave: "Brave Search", searxng: "SearXNG search" }[S.search], S.autostart && "starts with the computer"].filter(Boolean).join(", ");
       extras = extras.charAt(0).toUpperCase() + extras.slice(1);
       const row = (k, v, step) => `<div class="kv"><dt>${k}</dt><dd>${v}</dd><dd class="kv-act"><button type="button" class="link" data-goto="${step}">Change</button></dd></div>`;
@@ -1347,6 +1349,8 @@ sudo systemctl reload apparmor`;
       const loopbackHost = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/.test(host);
       const remoteLoopback = !EMBEDDED && viewedRemotely() && loopbackHost && effectiveAccess() !== "tailscale";
       const tsAdmin = !EMBEDDED && S.access === "tailscale";
+      const phones = ["tailscale", "cloudflare"].includes(effectiveAccess());
+      const invite = "Create your account, then invite each person from Admin &gt; Users.";
       const localSetupUrl = `http://127.0.0.1:${webPort}/auth/setup`;
       const sshCmd = `ssh -L ${webPort}:127.0.0.1:${webPort} <user>@${location.hostname}`;
       // live setup says whether ComfyUI answered; the static preview has nothing to ask
@@ -1367,7 +1371,7 @@ sudo systemctl reload apparmor`;
         S.code && (S.codeHarness === "claude" || S.codeHarness === "both") && ["Claude Code", "per session" + sandboxWord()],
         S.code && (S.codeHarness === "qwen" || S.codeHarness === "both") && ["Qwen Code", "port 4170"],
         S.code && S.codeHarness === "custom" && [S.customAgentLabel || S.customAgentId || "Custom agent", "ACP"],
-        (S.api || (S.code && S.codeHarness === "native") || (S.code && (S.codeHarness === "claude" || S.codeHarness === "both") && S.claudeProvider === "proxy")) && ["Model API", "port 8081"],
+        (S.api || (S.code && ["native", "claude", "both"].includes(S.codeHarness))) && ["Model API", "port 8081"],
         S.search === "searxng" && ["SearXNG", S.searxUrl || "Docker, port 8888"],
       ].filter(Boolean);
       const technical = `<div class="done-facts">
@@ -1378,13 +1382,13 @@ sudo systemctl reload apparmor`;
           <span class="done-door" aria-hidden="true"><img src="shiel-glyph-light.svg" alt="" width="132" height="162"><span class="done-check">${ico("check")}</span></span>
           <h2 class="display hero">Shiel is ready</h2>
           <p class="lead">${EMBEDDED
-            ? "Your private assistant is set up and runs on this computer."
+            ? `Your private assistant is set up and runs on this computer.${phones ? ` ${invite}${loopbackHost ? "" : ` Your address is <code>${esc(host)}</code>.`}` : ""}`
             : remoteLoopback
               ? `Shiel listens only on the server's own address, <code>127.0.0.1</code>, so a link from this computer would open nothing. Run this on the computer you are using now, then open <code>http://127.0.0.1:${esc(webPort)}</code>.`
             : tsAdmin
-              ? `Create the admin account first, on the computer that runs Shiel, at <code>${esc(localSetupUrl)}</code>. No setup token is needed there. Then share <code>${esc(host)}</code> with the people who'll use it.`
+              ? `Create your account first, on the computer that runs Shiel, at <code>${esc(localSetupUrl)}</code>. No setup token is needed there. Then invite each person from Admin &gt; Users. Your address is <code>${esc(host)}</code>.`
             : TECH || effectiveAccess() !== "local"
-              ? `Open it at <code>${esc(host)}</code>. ${effectiveAccess() === "local" ? "Bookmark it, or add it to your Dock or Home Screen from the browser's menu." : "Share that address with the people who'll use it."}`
+              ? `Open it at <code>${esc(host)}</code>. ${effectiveAccess() === "local" ? "Bookmark it, or add it to your Dock or Home Screen from the browser's menu." : phones ? invite : ""}`
               : "Your private assistant runs on this computer. Press Open Shiel, then bookmark the page so it's easy to find next time."}</p>
           ${S.portNotice ? `<p class="group-hint">${esc(S.portNotice)}</p>` : ""}
           ${todo.map((t) => `<p class="group-hint">${esc(t)}</p>`).join("")}
@@ -1395,6 +1399,7 @@ sudo systemctl reload apparmor`;
             : remoteLoopback ? ""
             : tsAdmin ? `${viewedRemotely() ? "" : `<a class="btn-ground btn-lg" href="${esc(localSetupUrl)}" target="_blank" rel="noopener">Create admin account ${ico("ext")}</a> `}<a class="${viewedRemotely() ? "btn-ground" : "btn-quiet"} btn-lg" href="${esc(host)}" target="_blank" rel="noopener">Open on Tailscale</a>`
             : `<a class="btn-ground btn-lg" href="${esc(host)}" target="_blank" rel="noopener">Open Shiel ${ico("ext")}</a>`}</p>
+          ${phones ? `<p class="done-share"><a class="btn-quiet" href="https://docs.shiel.app/sharing/" target="_blank" rel="noopener">Phones and sharing ${ico("ext")}</a></p>` : ""}
         </div>
         <details class="logbox done-tech" ${TECH ? "open" : ""}><summary>Technical details</summary>${technical}</details>`;
     },
@@ -1413,10 +1418,13 @@ sudo systemctl reload apparmor`;
         <p><b>${esc(plainLabel(I.items[fi]))} didn't finish.</b> ${esc(I.items[fi].err || "Something went wrong.")}</p>
         <p class="fail-acts"><button type="button" class="btn-primary" data-act="retry" data-i="${fi}">${ico("retry")} Try again</button>
           ${tries(fi) >= 2 ? `<button type="button" class="btn-quiet" data-act="copy-log">${S.copied ? "Copied" : "Still stuck? Copy details"}</button>` : ""}</p></div></div>` : "";
+    const stoppedBox = S.stopped ? `<div class="notice bad fail-box" role="alert">${ico("fail")}<div><p><b>Setup stopped.</b> ${EMBEDDED
+        ? `Press Try again; the download resumes.</p><p class="fail-acts"><button type="button" class="btn-primary" data-act="relaunch">${ico("retry")} Try again</button></p>`
+        : `Run <code>shiel setup</code>; the download resumes.</p>`}</div></div>` : "";
     return head(all ? (S.express ? "Shiel is installed" : "Installed") : failed ? "Setup paused" : S.express ? "Setting up Shiel" : "Installing",
       all ? "Everything is in place and answering."
         : failed ? "One step didn't finish. What's done stays done, and trying again carries on from there."
-          : "Keep this window open until it says Shiel is ready. If you close it by accident, open Shiel again and setup picks up where it left off.") + failBox + `
+          : "Keep this window open until it says Shiel is ready. If you close it by accident, open Shiel again and setup picks up where it left off.") + stoppedBox + failBox + `
       <div class="progress${failed ? " failed" : all ? " complete" : ""}">
         <div class="progress-big"><span class="num" id="progPct">${Math.round(P.frac * 100)}%</span><span class="progress-eta" id="progEta" aria-live="off">${esc(P.eta)}</span></div>
         <div class="pbar" role="progressbar" aria-label="Install progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(P.frac * 100)}"><i id="progBar" style="width:${(P.frac * 100).toFixed(1)}%"></i></div>
@@ -1482,6 +1490,37 @@ sudo systemctl reload apparmor`;
     paintInstall();
   }
 
+  // The install runs in the setup server. If it stops answering for a few seconds, say how to carry on, and
+  // recover once a server answers again (a new `shiel setup`, or the same one).
+  let WATCH = 0;
+  const installUnfinished = () => !!S?.install && !S.install.items.every((x) => x.state === "done");
+  function watchServer() {
+    if (WATCH || !LIVE) return;
+    let silentSince = Date.now();
+    const tick = async () => {
+      let data = null;
+      try {
+        const r = await fetch("/api/setup/state", { cache: "no-store", signal: AbortSignal.timeout(10000) });
+        if (r.ok) data = await r.json();
+      } catch (_) {}
+      if (!data) {
+        silentSince = silentSince || Date.now();
+        if (!S.stopped && Date.now() - silentSince >= 5000 && installUnfinished()) { S.stopped = true; render(); }
+        WATCH = setTimeout(tick, 2000);
+        return;
+      }
+      // a restarted server has no install: reload, and the saved answers lead back to Install
+      if (S.stopped && !data.install) { location.reload(); return; }
+      WATCH = 0; S.stopped = false;
+      if (data.install) {
+        applySnapshot(data.install);
+        if (data.install.running && !SSE) connectSSE();
+      }
+      render();
+    };
+    WATCH = setTimeout(tick, 2000);
+  }
+
   function connectSSE() {
     if (SSE) { try { SSE.close(); } catch (_) {} }
     SSE = new EventSource("/api/setup/events");
@@ -1501,6 +1540,7 @@ sudo systemctl reload apparmor`;
     };
     SSE.onerror = () => {
       if (SSE && SSE.readyState === EventSource.CLOSED) SSE = null;
+      watchServer();
     };
   }
 
@@ -1680,7 +1720,8 @@ sudo systemctl reload apparmor`;
   function blocker() {
     const id = STEPS[S.step].id;
     if (id === "access") {
-      if (S.access === "cloudflare" && !S.cfTested) return "Fill in both fields and press Test.";
+      if (S.access === "cloudflare" && !publicUrl()) return "Enter the public address, such as https://chat.example.com.";
+      if (S.access === "cloudflare" && !S.cfTested) return "Fill in the team domain and AUD tag, then press Test.";
       if (S.access === "tailscale" && !has("tailscale")) return "Install and sign in to Tailscale, then click Check again.";
     }
     if (id === "chat") {
@@ -2017,6 +2058,11 @@ sudo systemctl reload apparmor`;
         S.pendingLocalQuant = "";
       }
     });
+    if (name === "relaunch") {
+      try { await apiPost("/_desktop/setup/launch", {}); } catch (_) {}
+      setTimeout(() => location.reload(), 2500);
+      return;
+    }
     if (name === "open-embedded") {
       try {
         const url = webUrl();

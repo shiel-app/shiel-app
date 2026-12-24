@@ -432,6 +432,8 @@ body[data-step="done"] .pane-col { max-width: 64rem; padding: var(--s16) var(--s
 }
 .done-cmd code { padding: 0; background: none; color: inherit; font: inherit; }
 .done-go { margin: var(--s10) 0 0; }
+.done-share { margin: var(--s4) 0 0; }
+.done-share .btn-quiet { min-height: 2.75rem; padding: 0; color: var(--on-accent); text-decoration: underline; text-underline-offset: 2px; background: none; }
 .btn-lg { min-height: 3rem; padding: 0 var(--s6); font-size: var(--t-base); }
 .done-go .btn-ground svg { width: 1rem; height: 1rem; }
 .done-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s10); margin-top: var(--s16); }

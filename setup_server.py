@@ -264,10 +264,10 @@ def run_connectivity_test(kind, body, catalog):
             with urllib.request.urlopen(req, timeout=6) as r:
                 data = json.loads(r.read().decode("utf-8", errors="replace"))
             if isinstance(data.get("keys"), list) and data["keys"]:
-                return {"ok": True, "message": "Cloudflare Access keys verified for this team domain."}
-            return {"ok": False, "message": "Cloudflare answered, but no signing keys were returned."}
-        except Exception as e:
-            return {"ok": False, "message": f"Could not reach Cloudflare Access: {e}"}
+                return {"ok": True, "message": "Found your team domain. The application tag is checked at first sign-in."}
+            return {"ok": False, "message": "Couldn't find that team domain."}
+        except Exception:
+            return {"ok": False, "message": "Couldn't find that team domain."}
 
     if kind == "comfy_url":
         url = str(body.get("url") or "").strip().rstrip("/")

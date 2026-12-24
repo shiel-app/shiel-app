@@ -17,6 +17,14 @@
   gap: var(--s3);
   font-size: var(--t-sm);
 }
+/* "Check for updates automatically", in the sync popover (desktop.css .desk-pop) */
+.desk-auto {
+  min-height: 2.5rem;
+  font-size: var(--t-sm);
+}
+.desk-auto[hidden] {
+  display: none;
+}
 .upd-note[hidden] {
   display: none;
 }

@@ -650,7 +650,7 @@
       "license_note": "Built on Illustrious XL. Terms are set on the Civitai model page; not checked yet.",
       "name": "WAI-Illustrious v17",
       "base": "SDXL",
-      "desc": "Anime and illustration. Prompted with Danbooru tags.",
+      "desc": "Anime and illustration. Prompted with Danbooru tags. Can produce adult images.",
       "none": "Not set up automatically on a Mac yet. You can add it by hand: see the image generation guide.",
       "variants": {
         "cuda": {

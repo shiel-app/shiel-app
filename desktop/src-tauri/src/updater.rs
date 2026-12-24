@@ -471,7 +471,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/_desktop/update/rollback/dismiss", post(route_rollback_dismiss))
 }
 
-fn guard(state: &AppState, headers: &HeaderMap, write: bool) -> Option<Response> {
+pub(crate) fn guard(state: &AppState, headers: &HeaderMap, write: bool) -> Option<Response> {
     let ok = is_authorized(state, headers)
         && (!write || headers.get("x-shiel-update").and_then(|v| v.to_str().ok()) == Some("1"));
     if !ok {

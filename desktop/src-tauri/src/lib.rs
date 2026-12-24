@@ -3,6 +3,7 @@ pub mod db;
 pub mod gateway;
 pub mod local_code;
 pub mod model_credentials;
+pub mod server_update;
 pub mod setup;
 pub mod state;
 pub mod sync;
