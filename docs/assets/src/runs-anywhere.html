@@ -36,7 +36,7 @@
 <div class="frame">
   <div class="head">
     <h1>Runs on what you have<span class="dim">Any GPU, the right engine, open models</span></h1>
-    <p class="lede">Setup reads your memory and GPU, <b>benchmarks the engines that fit</b> and keeps the fastest, then <b>picks a model and context that fit</b>. Change any of it later.</p>
+    <p class="lede">Setup reads your memory and GPU, then <b>picks an engine, a model and a context size that fit</b>. Change any of it later.</p>
   </div>
   <div class="flow">
     <div class="col">
@@ -46,12 +46,12 @@
       <div class="row"><span class="k">NVIDIA</span><span class="v">CUDA 12 and 13, Blackwell, DGX Spark</span></div>
       <div class="row"><span class="k">AMD</span><span class="v">ROCm and Vulkan, RDNA 3/4, Strix Halo</span></div>
       <div class="row"><span class="k">No GPU</span><span class="v">CPU only, 8 GB and up</span></div>
-      <div class="foot"><span class="chip">macOS</span><span class="chip">Linux</span><span class="chip">Windows</span></div>
+      <div class="foot"><span class="chip">macOS</span><span class="chip">Linux</span></div>
     </div>
     <div class="arrow"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></div>
     <div class="col">
-      <h2>The fastest engine</h2>
-      <p class="sub">Measured on your machine, not guessed</p>
+      <h2>The right engine</h2>
+      <p class="sub">Strata, Basalt and Radiance are experimental</p>
       <div class="row"><span class="k">llama.cpp</span><span class="v">Every GPU and CPU</span></div>
       <div class="row"><span class="k">Strata</span><span class="v">MoE throughput on NVIDIA</span></div>
       <div class="row"><span class="k">Basalt</span><span class="v">RTX 50-series, DGX Spark</span></div>
@@ -64,8 +64,8 @@
       <h2>The model that fits</h2>
       <p class="sub">Faster, Balanced or Smarter, in one tap</p>
       <div class="row"><span class="k">Qwen4 35B-A3B</span><span class="v">MoE, reads images</span></div>
-      <div class="row"><span class="k">Qwen3</span><span class="v">30B-A3B, 8B, 4B</span></div>
-      <div class="row"><span class="k">Gemma 3 27B</span><span class="v">Reads images</span></div>
+      <div class="row"><span class="k">Gemma 4</span><span class="v">26B-A4B, 12B, E4B</span></div>
+      <div class="row"><span class="k">Qwen3.5</span><span class="v">9B, 4B</span></div>
       <div class="row"><span class="k">Any GGUF</span><span class="v">Found on disk or in Ollama</span></div>
       <div class="foot"><span class="chip accent">Several models, swapped as needed</span></div>
     </div>

@@ -21,7 +21,7 @@ your phone through your own Tailscale or domain, and share it with people who ea
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-chat-dark.png">
-  <img alt="Shiel's chat screen: the sidebar on the left, the doorway mark and the heading &quot;What are you working on?&quot; in the middle, and the message box below." src="docs/assets/screenshot-chat-light.png">
+  <img alt="Shiel's chat screen: past chats in the sidebar, and a reply with a comparison table and a code block above the message box." src="docs/assets/screenshot-chat-light.png">
 </picture>
 
 ## At a glance
@@ -40,7 +40,7 @@ your phone through your own Tailscale or domain, and share it with people who ea
 ## Runs on what you have
 
 <p align="center">
-  <img src="docs/assets/runs-anywhere.png" alt="Runs on what you have. Your hardware: Apple Silicon (Metal), NVIDIA (CUDA 12 and 13, Blackwell, DGX Spark), AMD (ROCm and Vulkan, RDNA 3/4, Strix Halo) or no GPU, on macOS or Linux. The fastest engine: llama.cpp, Strata, Basalt, Radiance, or your own Ollama, LM Studio or llama-server. The model that fits: Qwen4 35B-A3B, Qwen3 30B-A3B, 8B and 4B, Gemma 3 27B, or any GGUF." width="100%">
+  <img src="docs/assets/runs-anywhere.png" alt="Runs on what you have. Your hardware: Apple Silicon (Metal), NVIDIA (CUDA 12 and 13, Blackwell, DGX Spark), AMD (ROCm and Vulkan, RDNA 3/4, Strix Halo) or no GPU, on macOS or Linux. The right engine: llama.cpp, Strata, Basalt, Radiance, or your own Ollama, LM Studio or llama-server. The model that fits: Qwen4 35B-A3B, Gemma 4 26B-A4B, 12B and E4B, Qwen3.5 9B and 4B, or any GGUF." width="100%">
 </p>
 
 Shiel isn't tied to one model or one kind of GPU. Setup reads your memory and graphics card, offers

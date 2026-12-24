@@ -379,8 +379,9 @@ class AcpMultiModelTests(unittest.TestCase):
             t.join(2)
 
             # Stop idle process and resume: {model} template must receive the switched model
+            self.assertTrue(wait_for(lambda: not s.prompting))   # turn_end is sent just before the turn is over
             adapter.reap(0)
-            self.assertIsNone(s.rpc)
+            self.assertTrue(wait_for(lambda: s.rpc is None))
             adapter.prompt(sid, [{"type": "text", "text": "hello"}])
             with open(os.path.join(adapter.home("u1"), "settings.json")) as f:
                 self.assertEqual(json.load(f), {"model": "shiel:fast", "key": ""})
