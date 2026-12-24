@@ -8,6 +8,49 @@ pre-releases.
 
 ## [Unreleased]
 
+### Accounts and data
+
+- Turning on sign-in no longer hides what was made before it: the first admin account takes over the existing chats, memories, settings, files, images and Code sessions. If an earlier version already hid them, the first admin gets them back under **Admin > Users > Data without an account**
+- **Erase data** when deleting an account now removes everything the account kept: memories, images, connector sign-ins, Code sessions, notifications and usage history as well as chats and files. Folders and vaults the person connected themselves stay. With **Keep data**, a new account with the same email starts empty, and an admin can restore or erase what was kept
+- The model API proxy needs a key on every path except the health check. Before, requests outside the model endpoints reached the model server without one, which with Ollama or LM Studio let anyone who could reach the proxy use, download and delete models. A program that used the proxy without a key now gets a 401
+- Signing out, signing other devices out, changing a password, or disabling or deleting an account stops notifications on the devices it signs out
+- Making someone an admin or giving them Code asks for confirmation
+
+### Content controls
+
+- A new permission, **Unfiltered content** (Admin > Users), decides who can use the Unfiltered profile, turn off the image filter or SafeSearch, and see or add LoRAs marked NSFW. Admins have it. Everyone else, including existing members, needs an admin to grant it. With sign-in off nothing changes. With Cloudflare sign-in, list accounts in `unfiltered_users` in `webui.json`
+- Create says when an image model has no content filter (FLUX.2 and Krea 2), and Krea 2 is no longer described as unfiltered
+- Create's example prompt is neutral instead of anime tags
+
+### Chat
+
+- A message that couldn't be sent, because Shiel didn't answer or your sign-in expired, is kept and marked **Not sent**, and you can try again, also after a reload or after signing in. Signing in again returns to the same chat
+- A file that failed to upload shows why, and sending asks before leaving it out
+- Queued follow-ups survive reloading or closing the page
+- People who share a device no longer see each other's chat titles, chats or unsent text
+- When a reply finishes, the page stays where you were reading
+
+### Code mode
+
+- Auto mode asks about any command it can't fully read (grouping, substitution, `if` and loops, a command after `&`), every install, and commands that delete or discard work, such as `rm`, `git reset --hard` and `git checkout -- .`
+- Auto mode asks before reading a web page on a site for the first time in a session, and before reading files that usually hold secrets, such as `.env`
+- Agents in the sandbox can't change git hooks, git config, or agent and editor settings in a project, which run later outside the sandbox. `git init` and `git clone` into a project no longer work there, and neither does a checkout that changes tracked `.claude`, `.vscode` or `.husky` files. Full access asks before the file editor changes them
+- Approval cards show the whole web address with the site's name on its own line, and the first and last lines of a long command or search with **N more lines** between them. They stay readable on a sideways phone
+- Rewind and Edit message leave your files alone unless you ask for them to be undone. When you do, a copy of every file that is replaced or deleted goes to `~/Shiel Rewind Copies` first (kept for up to 30 days)
+- A session with no working sandbox says **Not sandboxed** in its header and on approval cards, and can only use Manual and Plan mode until an admin sets `code_sandbox.accept_unsandboxed` to `true`. Setup checks the sandbox on Linux and shows the commands to fix it, and the `.deb` recommends bubblewrap
+- Every new Code session starts with the sandbox on; turning it off applies to that session only
+- The privacy panel names the provider when a Code session uses a cloud model, instead of saying it stays on this computer
+
+### Setup and Image
+
+- Setup on Linux starts ComfyUI, keeps it with Shiel's other services, and says it is running only when it answers
+- Running setup again keeps the current sign-in and listen address unless you change them. Before, it cut off phones and could turn Cloudflare sign-in off
+- WAI-Illustrious is no longer offered on a Mac, where setup downloaded nothing and still said it was ready
+- The installer picks a `cryptography` release that has a build for Intel Macs
+- After a low-disk refusal, setup has **Try again** and reads the free space again
+- The "No image model yet" screen is readable in the light theme, and tells members to ask whoever runs Shiel
+- Setup no longer says that nothing is sent to anyone: web search is on by default
+
 ## [0.1.0-beta.3] - 2026-12-22
 
 Several models at once, coding agents with subagents and sessions of their own, Code on folders on your own

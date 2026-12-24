@@ -38,9 +38,11 @@ Test only on your own installation. Good-faith research on your own install is w
 
 - Reach Shiel from other devices only with built-in sign-in or Cloudflare Access. Never set `listen` to
   `0.0.0.0` without one of them.
-- Turn on two-step sign-in (Settings, Account). Admins and Code users need it from outside this computer.
-- Treat every Code user as having shell access to your computer. Keep the sandbox on, and set
+- Turn on two-step sign-in (Settings, Data). Admins and Code users need it from outside this computer.
+- Treat every Code user as having shell access to your computer. On Linux, install bubblewrap and check that Code
+  shows sessions as **Protected**; the installers don't set it up. Keep the sandbox on, and set
   `"code_sandbox": {"mode": "required"}` if you expose Shiel to the internet.
 - Put Shiel behind HTTPS (a Cloudflare Tunnel or Tailscale does this) so sign-in cookies are marked secure.
 
-Details: "Accounts and sign-in" at [docs.shiel.app](https://docs.shiel.app).
+Details: [Security and privacy](https://docs.shiel.app/security/) and
+[Your own domain](https://docs.shiel.app/domain/).
