@@ -363,7 +363,7 @@
     const c = S.code, items = [];
     if (!c.sid) return items;
     const pr = c.protection;
-    if (pr && !pr.on) items.push(["Not protected", pr.detail || pr.label || "Only approval prompts restrict this agent."]);
+    if (pr && !pr.on) items.push(["Not sandboxed", pr.detail || pr.label || "Only approval prompts restrict this agent."]);
     if ((c.mode || S.data?.environment?.mode) === "full") items.push(["Full access", "The agent can run commands and edit files without asking."]);
     if (c.unfiltered) items.push(["Unfiltered", "This session uses the unfiltered adapter."]);
     return items;

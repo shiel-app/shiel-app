@@ -76,3 +76,18 @@
 
 /* side panel: stop one background task */
 .pc-task-top .pc-task-stop { flex: none; width: auto; margin: 0; }
+
+/* text someone is asked to allow: its first lines, "N more lines", and always its last lines */
+.cc-fold { display: flex; flex-direction: column; min-width: 0; }
+.cc-fold-head, .cc-fold-tail { overflow: hidden; line-height: 1.5; }
+.cc-fold-tail { display: flex; flex-direction: column; justify-content: flex-end; -webkit-user-select: none; user-select: none; }
+.cc-fold-tail[hidden] { display: none; }
+.cc-fold-text { display: block; flex: none; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; font-family: var(--mono); }
+.cc-fold-more {
+  align-self: stretch; min-height: 2rem; margin: var(--s1) 0; border: 0; border-block: 1px dashed currentColor; background: none;
+  color: inherit; font: 500 var(--t-xs)/1.3 var(--font); text-align: left; cursor: pointer;
+}
+@media (pointer: coarse) { .cc-fold-more { min-height: 2.5rem; } }
+.cc-addr { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
+.cc-host { color: var(--ink); font: 600 var(--t-md)/1.4 var(--font); overflow-wrap: anywhere; }
+.cc-addr .code-path { padding: .6rem .75rem; border-radius: var(--r-ctl); background: var(--fill-1); color: var(--ink-2); font-size: var(--t-sm); }

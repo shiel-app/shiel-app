@@ -40,6 +40,10 @@ projects from before owners are everyone's until an admin assigns them): see "wh
 The Diff drawer's routes (sessions/<sid>/diff, revert, commit, worktree/merge) are in the "diff drawer" block
 below; code_diff.py documents them and the rules that keep revert and merge safe.
 
+POST sessions/<sid>/rewind takes {prompt, files}: files are put back only when files is exactly true, after copies of
+what that replaces or deletes are saved (code_rewind.py); the reply then carries {copies, copied}. GET status carries
+rewind_copies, the folder shown to people.
+
 Routes live under /api/code/ (GET files?project=&q=&limit=50 lists project-relative file paths for the composer's
 @ mentions: {"files": [{"path", "dir", "name"}]}, best match first, see code_files.py; it takes the same project
 check as sessions and branches) and are open only to the emails in `code_users` (webui.json),
@@ -78,6 +82,7 @@ import urllib.request
 
 from shiel import ROOT
 from shiel.accounts import api_keys
+from shiel.accounts import content_access
 from shiel.code import code_acp
 from shiel.code import code_agents
 from shiel.code import code_bridge
@@ -87,6 +92,7 @@ from shiel.code import code_env
 from shiel.code import code_files
 from shiel.code import code_native
 from shiel.code import code_policy
+from shiel.code import code_rewind
 from shiel.code import code_sandbox
 from shiel.code import code_subagents
 from shiel.code import code_subsessions
@@ -829,7 +835,7 @@ def protection(s):
         a = None
     if a is not None and getattr(a, "protection", None):
         return a.protection(s.id)
-    return {"on": False, "backend": None, "label": "Not protected",
+    return {"on": False, "backend": None, "label": "Not sandboxed",
             "detail": "This session runs in the shared Qwen Code service, which serves every project at once, so "
                       "this agent can't be sandboxed to this project. Only approval prompts restrict it."}
 
@@ -861,9 +867,11 @@ def hub():
         if _hub is None:
             _hub = code_bridge.Hub(agents(), on_install=_logged_install, on_activity=_activity,
                                    prefs=FilePrefs(os.path.join(code_home(), "session-prefs.json")),
+                                   rewind_copies=lambda: code_rewind.root_dir(_cfg),
                                    summaries=FileSummaries(os.path.join(code_home(), "compact-summaries.json")),
                                    models=code_models(_cfg), unfiltered_of=unfiltered_name, ceiling=_session_ceiling, agent_of=_agent_of,
-                                   cwd_of=_cwd_of, prepare_cwd=_prepare_cwd, on_launch=_launched)
+                                   cwd_of=_cwd_of, prepare_cwd=_prepare_cwd, on_launch=_launched,
+                                   may_unfilter=lambda sid, owner=None: content_access.allowed(owner or _owner_of(sid)))
         return _hub
 
 
@@ -926,15 +934,20 @@ def _email(account):
     return None if account == "local" and not _restricted(_cfg) else account
 
 
+def _sandbox_cap(mode):
+    """mode, or "manual" while this computer has no working sandbox that an admin hasn't accepted."""
+    return "manual" if code_sandbox.manual_only(code_sandbox.settings(_cfg)) else mode
+
+
 def ceiling_for(email):
-    return code_policy.max_mode(email, _cfg, telemetry.is_admin(email, _cfg))
+    return _sandbox_cap(code_policy.max_mode(email, _cfg, telemetry.is_admin(email, _cfg)))
 
 
 def _session_ceiling(sid):
     """The highest permission mode for a session: its owner's. A session with no owner gets
     the non-admin cap until an admin adopts it."""
     who = _owner_of(sid)
-    return ceiling_for(_email(who)) if who else code_policy.max_mode(None, _cfg, False)
+    return ceiling_for(_email(who)) if who else _sandbox_cap(code_policy.max_mode(None, _cfg, False))
 
 
 def _access(sid, owner, admin, write):
@@ -1910,7 +1923,8 @@ def handle(h, method, path, query, email, owner, read_json):
                     pid = body.get("prompt")
                     if not isinstance(pid, str) or not pid or len(pid) > 200:
                         return h._json(400, {"error": "Choose the message to rewind to."}) or True
-                    return h._json(200, hub().rewind(sid, pid, body.get("files") is not False)) or True
+                    # files only when asked for by name: leaving them alone is the default
+                    return h._json(200, hub().rewind(sid, pid, body.get("files") is True)) or True
                 return _fork(h, hub(), src, body, owner) or True
             if method == "POST":
                 body = body_obj()
@@ -1979,7 +1993,8 @@ def handle(h, method, path, query, email, owner, read_json):
                                 a.set_model(sid, m_val)
                             except (code_bridge.DaemonDown, RuntimeError):
                                 pass
-                    return h._json(200, {"prefs": prefs}) or True
+                    s = hub().get(sid)
+                    return h._json(200, dict({"prefs": prefs}, **({"protection": protection(s)} if s else {}))) or True
                 if action == "cancel":
                     if body.get("task"):     # one background task's Stop button
                         return h._json(200, {"ok": hub().stop_task(sid, str(body["task"])[:200])}) or True
@@ -2059,7 +2074,7 @@ def handle(h, method, path, query, email, owner, read_json):
 
 
 def _compact_new_session(owner, src, _summary):
-    new = hub().open_new(src.project, src.prefs, _session_ceiling(src.id), src.agent, owner=owner, cwd=src.cwd)
+    new = hub().open_new(src.project, dict(src.prefs, sandbox=True), _session_ceiling(src.id), src.agent, owner=owner, cwd=src.cwd)
     if src.cwd:
         rec = _env_rec(src.id)
         if rec:
@@ -2134,14 +2149,13 @@ class _SubHost:
             raise code_subsessions.Refused("This session has no owner on record, so it can't start another one.")
         ceiling = _session_ceiling(parent)
         email = _email(owner)
-        sandbox_off = telemetry.is_admin(email, _cfg) or bool(code_sandbox.settings(_cfg)["allow_user_disable"])
-        prefs = code_bridge.clean_prefs(ps.prefs, ceiling=ceiling, sandbox_off=sandbox_off)
+        prefs = code_bridge.clean_prefs(dict(ps.prefs, sandbox=True), ceiling=ceiling)
         rec = _env_rec(parent)
         child = None
         try:
             if branch is None:
                 s = hub().open_new(ps.project, dict(prefs, sessions=False), ceiling, ps.agent, owner=owner,
-                                   cwd=ps.cwd, sandbox_off=sandbox_off)
+                                   cwd=ps.cwd)
                 child = s.id
                 if rec:
                     envs().put(child, rec)
@@ -2188,8 +2202,7 @@ def _adopt_child(cid, ps, owner, announce=True, follow=True):
     announce: tell the parent's page; follow: open it so its approvals reach the user. True when it was taken."""
     if _owner_of(cid) or _claim(cid, owner, ps.project, ps.agent, parent=ps.id) != owner:
         return False
-    sandbox_off = telemetry.is_admin(_email(owner), _cfg) or bool(code_sandbox.settings(_cfg)["allow_user_disable"])
-    hub().prefs.put(cid, code_bridge.clean_prefs(ps.prefs, ceiling=_session_ceiling(ps.id), sandbox_off=sandbox_off))
+    hub().prefs.put(cid, code_bridge.clean_prefs(dict(ps.prefs, sandbox=True), ceiling=_session_ceiling(ps.id)))
     rec = _env_rec(ps.id)
     if rec:
         envs().put(cid, rec)
@@ -2322,16 +2335,21 @@ def _status(h, admin=True, max_mode="full", mine=None, owner=None):
     people = sorted({u.strip().lower() for u in _cfg.get("code_users") or [] if isinstance(u, str)} - {owner, "*"})
     box = sandbox_box()
     acp = [n for n, a in hub().agents.items() if getattr(a, "protection", None)]
+    agent_models = {n: _agent_models(n, admin) for n in hub().agents if n in mine}
+    if not content_access.allowed(owner):
+        for found in agent_models.values():
+            found.pop("unfiltered_models", None)
     h._json(200, {"up": up, "version": version, "agent": mine[0] if mine else None,
                   "agents": [{"name": n, "label": a.label, "description": getattr(a, "description", ""),
                               "capabilities": a.capabilities, "protected": n in acp and box.active,
                               # support tier (L0.8): Shiel Code and Claude Code are supported, the rest experimental
                               "support": "supported" if n in SUPPORTED_AGENTS else "experimental",
-                              **_agent_models(n, admin),
+                              **agent_models[n],
                               "commands": a.slash_commands(owner) if hasattr(a, "slash_commands") else None}
                              for n, a in hub().agents.items() if n in mine],
                   "projects": projs, "people": people if any(x["manage"] for x in projs) or admin else [],
                   "me": owner,
+                  "rewind_copies": code_rewind.shown(code_rewind.root_dir(_cfg)),
                   "host": socket.gethostname(),
                   "cloning": [{k: v for k, v in j.items() if k not in ("owner", "host_gh")} for j in _clones.values()
                               if admin or j.get("owner") in (None, owner)],

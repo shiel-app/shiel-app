@@ -19,7 +19,9 @@ import difflib
 import secrets
 import threading
 
+from shiel.accounts import content_access
 from shiel.chat import compaction
+from shiel.code import code_rewind
 from shiel.code import code_agents
 from shiel.code import code_policy
 
@@ -190,6 +192,23 @@ class Session:
         return self.since(n)
 
 
+def _edited_since(s, pid):
+    """The files the session's own file tools named from the user message pid on."""
+    with s.cond:
+        frames = list(s.frames)
+    start = next((i for i, f in enumerate(frames) if f.get("type") == "user_chunk" and f.get("pid") == pid), None)
+    out = []
+    for f in frames[start:] if start is not None else []:
+        t = f if f.get("type") == "tool" else f.get("tool") if f.get("type") == "permission" else None
+        if not isinstance(t, dict):
+            continue
+        diffs = [c.get("path") for c in t.get("content") or [] if isinstance(c, dict) and c.get("type") == "diff"]
+        if t.get("kind") in ("edit", "delete", "move") or diffs:
+            places = [x.get("path") for x in t.get("locations") or [] if isinstance(x, dict)]
+            out += [p for p in [t.get("path"), *places, *diffs] if isinstance(p, str) and p]
+    return out
+
+
 def clean_prefs(raw, base=None, ceiling=None, sandbox_off=True):
     """Valid session settings from a page's request, on top of base, the mode no higher than ceiling.
 
@@ -265,7 +284,9 @@ class Hub:
 
     def __init__(self, agents, on_install=None, prefs=None, models=None, on_activity=None, ceiling=None,
                  agent_of=None, cwd_of=None, prepare_cwd=None, summaries=None, unfiltered_of=None,
-                 sandbox_off=None, on_launch=None):
+                 sandbox_off=None, on_launch=None, may_unfilter=None, rewind_copies=None):
+        self.rewind_copies = rewind_copies   # () -> where Rewind saves copies first (None: code_rewind's default)
+        self.may_unfilter = may_unfilter   # (session id, owner or None) -> may it use an adapter (None: anyone may)
         self.agents = dict(agents) if isinstance(agents, dict) else {agents.name: agents}
         self.default = next(iter(self.agents))
         self.agent_of = agent_of
@@ -283,6 +304,15 @@ class Hub:
         self.sessions = {}
         self.lock = threading.Lock()
         self.opening = {}             # session id -> lock, so one open/load runs at a time
+
+    def _content_prefs(self, sid, prefs, owner=None):
+        """prefs as the session's owner may use them: without the permission, the switch off and no adapter name."""
+        if prefs is None or self.may_unfilter is None or self.may_unfilter(sid, owner):
+            return prefs
+        out = dict(prefs, unfiltered=False)
+        if content_access.unfiltered_name(out.get("model")):
+            out["model"] = content_access.base_name(out["model"])
+        return out
 
     # -- agents
     def adapter(self, name=None):
@@ -308,6 +338,8 @@ class Hub:
         owner its creator's account (agents that run per user need it). cwd: the folder the agent works in
         when that isn't the project (a worktree); the session stays filed under project."""
         a = self.adapter(agent)
+        if prefs and self.may_unfilter is not None and not self.may_unfilter(None, owner):
+            prefs = self._content_prefs(None, prefs, owner)
         if cwd:
             if self.prepare_cwd:
                 self.prepare_cwd(a, cwd)
@@ -317,7 +349,7 @@ class Hub:
             sid, got = a.open(project, prefs, owner=owner) if owner is not None else a.open(project, prefs)
         self.prefs.put(sid, clean_prefs(prefs, ceiling=ceiling,
                                         sandbox_off=self._sandbox_ok(sid) if sandbox_off is None else sandbox_off))
-        return self._start(a, sid, got, ceiling=ceiling, cwd=cwd)
+        return self._start(a, sid, got, ceiling=ceiling, cwd=cwd, owner=owner)
 
     def open(self, sid, project):
         """The bridge's Session for sid, loading it in its agent if it isn't live."""
@@ -341,11 +373,12 @@ class Hub:
         history, cwd = a.load(sid, project)
         return self._start(a, sid, cwd, history)
 
-    def _start(self, a, sid, project, history=(), ceiling=None, cwd=None):
+    def _start(self, a, sid, project, history=(), ceiling=None, cwd=None, owner=None):
         s = Session(sid, project, a.name, cwd=cwd)
         # a mode saved before its owner's cap was lowered doesn't outlive the cap
         s.prefs = clean_prefs(self.prefs.get(sid), ceiling=ceiling or self._cap(sid),
                             sandbox_off=self._sandbox_ok(sid))
+        s.prefs = self._content_prefs(sid, s.prefs, owner)
         with self.lock:
             old = self.sessions.get(sid)
         if old:
@@ -383,6 +416,7 @@ class Hub:
         """Tells the agent the session's model, reasoning effort, and mode/restricted flags when they changed."""
         a = self.agents[s.agent]
         caps = a.capabilities
+        s.prefs = self._content_prefs(s.id, s.prefs)   # the permission may have been taken away since
         if caps.get("models"):
             if caps.get("unfiltered", True) and s.prefs.get("unfiltered"):
                 picked = s.prefs.get("model")
@@ -422,6 +456,7 @@ class Hub:
         s = self.get(sid)
         prefs = clean_prefs(raw, (s.prefs if s else self.prefs.get(sid)) or DEFAULT_PREFS, self._cap(sid),
                             self._sandbox_ok(sid))
+        prefs = self._content_prefs(sid, prefs)
         self.prefs.put(sid, prefs)
         if not s:
             return prefs
@@ -531,7 +566,7 @@ class Hub:
 
     def _finish_compact_handoff(self, s, summary, turn_end, on_new):
         try:
-            new_s = on_new(s, summary) if on_new else self.open_new(s.project, s.prefs, cwd=s.cwd)
+            new_s = on_new(s, summary) if on_new else self.open_new(s.project, dict(s.prefs, sandbox=True), cwd=s.cwd)
             self.summaries.put(new_s.id, summary)
             new_s.add({"type": "notice", "text": "Continued from compacted session."})
             s.busy = False
@@ -566,7 +601,21 @@ class Hub:
         changed. The page then gets a reset and the history that is left, from the agent's own stream."""
         a = self._can(sid, "rewind")
         self._idle(sid)
-        return a.rewind(sid, pid, bool(files))
+        copies = None
+        if files:
+            # copied before anything is touched; code_rewind raises (and nothing changes) when it can't
+            s = self.get(sid)
+            paths = list(a.rewind_paths(sid, pid)) if hasattr(a, "rewind_paths") else []
+            if s:
+                paths += _edited_since(s, pid)
+                root = self.rewind_copies() if self.rewind_copies else code_rewind.root_dir()
+                copies = code_rewind.save(root, sid, s.root, paths)
+        result = a.rewind(sid, pid, bool(files))
+        if copies:
+            folder, n = copies.finish()
+            if folder:
+                result = dict(result, copies=code_rewind.shown(folder), copied=n)
+        return result
 
     def fork(self, sid, project, at):
         """A new session holding the conversation up to the turn named at (a turn_end frame's "branch"), with
@@ -574,7 +623,8 @@ class Hub:
         a = self._can(sid, "fork")
         s = self.get(sid)
         new = a.fork(sid, project, at)
-        self.prefs.put(new, dict((s.prefs if s else self.prefs.get(sid)) or DEFAULT_PREFS))
+        # the same settings, except the sandbox: every new session starts with it on
+        self.prefs.put(new, dict((s.prefs if s else self.prefs.get(sid)) or DEFAULT_PREFS, sandbox=True))
         return new
 
     def delete(self, sid, project):

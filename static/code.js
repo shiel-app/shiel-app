@@ -99,8 +99,8 @@
   };
   const MODES = [["plan", "Plan", "Read-only exploration and planning; no file edits or commands run"],
                  ["manual", "Manual", "Edits inside the project go ahead; commands and everything else ask you first"],
-                 ["auto", "Auto", "Also runs commands that stay inside the project; installs, pushes, and anything outside it ask"],
-                 ["full", "Full access", "Runs every command, install, and edit inside the project without asking; only files outside it ask"]];
+                 ["auto", "Auto", "Also runs simple commands in the project; installs, pushes, deletes, secret files, web pages, and anything outside it ask"],
+                 ["full", "Full access", "Runs every command, install, and edit in the project without asking; editing git hooks or agent settings and outside files still ask"]];
   const EFFORTS = [["none", "Off", "Fastest, no thinking"],
                    ["low", "Low", "Brief thinking"],
                    ["medium", "Medium", "Balanced thinking"],
@@ -157,9 +157,9 @@
     els.headEnv = h("span", { class: "tag code-session-env code-session-side", text: "Worktree", hidden: true, title: "This session works on its own branch in a separate folder; your project stays untouched." });
     els.headAgent = h("span", { class: "tag code-session-agent code-session-side", hidden: true });
     els.headUnf = h("span", { class: "tag code-session-unf code-session-side", text: "Unfiltered", hidden: true });
-    // the sandbox: "Protected" or "Not protected"; pressing it says what that means, in one line
-    els.headProt = h("button", { type: "button", class: "tag code-session-prot code-session-side", hidden: true, "aria-expanded": "false" });
-    els.headProtWhy = h("p", { class: "code-session-why code-session-side", hidden: true, id: "code-prot-why" });
+    // said in the header only when there is no sandbox; pressing it says what that means, in one line
+    els.headProt = h("button", { type: "button", class: "tag code-session-prot signal", text: "Not sandboxed", hidden: true, "aria-expanded": "false" });
+    els.headProtWhy = h("p", { class: "code-session-why", hidden: true, id: "code-prot-why" });
     els.headProt.setAttribute("aria-controls", "code-prot-why");
     els.headProt.onclick = () => {
       const open = els.headProtWhy.hidden; els.headProtWhy.hidden = !open; els.headProt.setAttribute("aria-expanded", String(open));
@@ -396,7 +396,8 @@
   function autosize() { els.input.style.height = "auto"; els.input.style.height = Math.min(els.input.scrollHeight, 220) + "px"; }
 
   // ---------------------------------------------------------------- state
-  const savedPrefs = () => { try { return { ...DEFAULT_PREFS, ...JSON.parse(localStorage.getItem("code.prefs") || "{}") }; } catch { return { ...DEFAULT_PREFS }; } };
+  // new sessions start like the last one, except the sandbox: it is always on until turned off for that session
+  const savedPrefs = () => { try { return { ...DEFAULT_PREFS, ...JSON.parse(localStorage.getItem("code.prefs") || "{}"), sandbox: true }; } catch { return { ...DEFAULT_PREFS }; } };
   const st = { prefs: savedPrefs(), base: {}, branches: {}, files: [], lora: false, cloning: [], maxMode: "full", agents: [], agent: null, sessAgent: null, final: false,
                epoch: "", started: false, up: null, projects: [], project: null, list: [], sid: null, es: null, lastN: 0, loading: false,
                items: [], tools: new Map(), busy: false, alive: true, trimmed: false, compacting: false, openSteps: new Set(), openOut: new Set(), sending: false,
@@ -424,6 +425,7 @@
   //              files stays in this page's memory only (files can't be stored); its row says so.
   const DRAFT_KEY = "shiel.codeDrafts.v1", QUEUE_KEY = "shiel.codeQueues.v1";
   const DRAFT_TTL = 30 * 864e5, DRAFT_MAX = 100, DRAFT_MAX_TEXT = 100000, QUEUE_MAX_SESSIONS = 50, QUEUE_MAX_ITEMS = 20;
+  const acct = (name) => window.Account?.key(name) || name;   // stored per account (account.js)
   let drafts = {};          // slot -> { text, at }: this page's copy of DRAFT_KEY
   let draftSlot = null;     // the slot the composer currently belongs to
   // Pure: the drafts worth keeping at `now` (well-formed, not blank, not expired, the newest DRAFT_MAX).
@@ -436,13 +438,13 @@
     return Object.fromEntries(keep.slice(0, DRAFT_MAX));
   }
   function loadDrafts() {
-    try { drafts = pruneDrafts(JSON.parse(localStorage.getItem(DRAFT_KEY) || "{}"), Date.now()); } catch { drafts = {}; }
+    try { drafts = pruneDrafts(JSON.parse(localStorage.getItem(acct(DRAFT_KEY)) || "{}"), Date.now()); } catch { drafts = {}; }
   }
   function storeDrafts() {
     drafts = pruneDrafts(drafts, Date.now());
     try {
-      if (Object.keys(drafts).length) localStorage.setItem(DRAFT_KEY, JSON.stringify(drafts));
-      else localStorage.removeItem(DRAFT_KEY);
+      if (Object.keys(drafts).length) localStorage.setItem(acct(DRAFT_KEY), JSON.stringify(drafts));
+      else localStorage.removeItem(acct(DRAFT_KEY));
     } catch {}   // storage full or off: the draft still lives in this page
   }
   // Writes the composer into its slot now. Unchanged text keeps its date; an empty composer frees the slot.
@@ -475,8 +477,8 @@
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") saveDraft(); });
   // another tab changed a draft or a queue: take its copy (rows' labels follow), keeping this composer's own text
   addEventListener("storage", (e) => {
-    if (e.key !== DRAFT_KEY && e.key !== QUEUE_KEY && e.key !== null) return;
-    if (e.key !== QUEUE_KEY) { loadDrafts(); if (st.started) paintSessions(); }
+    if (e.key !== acct(DRAFT_KEY) && e.key !== acct(QUEUE_KEY) && e.key !== null) return;
+    if (e.key !== acct(QUEUE_KEY)) { loadDrafts(); if (st.started) paintSessions(); }
   });
   // the queue: loaded once, written after every change
   function saveQueues() {
@@ -488,14 +490,14 @@
           .map((x) => ({ id: x.id, text: String(x.text).slice(0, DRAFT_MAX_TEXT) }));
         if (keep.length) out[sid] = keep;
       }
-      if (Object.keys(out).length) localStorage.setItem(QUEUE_KEY, JSON.stringify(out));
-      else localStorage.removeItem(QUEUE_KEY);
+      if (Object.keys(out).length) localStorage.setItem(acct(QUEUE_KEY), JSON.stringify(out));
+      else localStorage.removeItem(acct(QUEUE_KEY));
     } catch {}
   }
   loadDrafts();
   (function loadQueues() {
     try {
-      const raw = JSON.parse(localStorage.getItem(QUEUE_KEY) || "{}");
+      const raw = JSON.parse(localStorage.getItem(acct(QUEUE_KEY)) || "{}");
       if (!raw || typeof raw !== "object") return;
       for (const [sid, arr] of Object.entries(raw)) {
         const items = (Array.isArray(arr) ? arr : []).filter((x) => x && typeof x.id === "string" && typeof x.text === "string" && x.text.trim())
@@ -556,17 +558,23 @@
   }
   function permissionsToggles() {
     const caps = capsNow();
-    if (!caps?.restricted && !caps?.sandbox) return null;
+    // why the sandbox can't be had here: this computer has none, or this agent can't run in one
+    const cur = agentOf(st.sid ? (st.sessAgent || st.agent) : st.agent);
+    const noBox = st.sandboxInfo && !st.sandboxInfo.on ? st.sandboxInfo.detail
+      : cur && cur.protected === false ? (st.protection?.detail || "This agent can't run in a sandbox. Only approval prompts restrict it.") : "";
+    if (!caps?.restricted && !caps?.sandbox && !noBox) return null;
     const wrap = h("div", { class: "pill-env-wrap" });
-    function add(label, hint, key, checked) {
+    function add(label, hint, key, checked, off) {
       const input = h("input", { type: "checkbox", class: "switch", "data-pm-focus": "" });
       input.checked = checked;
+      input.disabled = !!off;
       input.addEventListener("change", () => setPrefs({ [key]: input.checked }));
       wrap.append(h("label", { class: "switch-row" },
         h("span", { class: "switch-text" }, h("span", { text: label }), h("span", { class: "pill-env-hint", text: hint })), input));
     }
-    if (caps.sandbox) add("Sandbox", "Limits access to files and the network. Changes apply on the next turn.", "sandbox", st.prefs.sandbox !== false);
-    if (caps.restricted) add("Restricted tool scope", "Removes Bash and WebFetch, confines files to the workspace, and ignores project settings.", "restricted", !!st.prefs.restricted);
+    if (noBox) add("Sandbox", noBox, "sandbox", false, true);
+    else if (caps?.sandbox) add("Sandbox", "Limits access to files and the network. Changes apply on the next turn.", "sandbox", st.prefs.sandbox !== false);
+    if (caps?.restricted) add("Restricted tool scope", "Removes Bash and WebFetch, confines files to the workspace, and ignores project settings.", "restricted", !!st.prefs.restricted);
     return wrap;
   }
 
@@ -623,6 +631,7 @@
       st.up = s.up; st.host = s.host; st.projects = s.projects; st.cloning = s.cloning || [];
       st.people = s.people || []; st.me = s.me || null;
       st.maxMode = s.max_mode || "full";
+      st.sandboxInfo = s.sandbox || null; st.rewindCopies = s.rewind_copies || "";
       st.agents = s.agents || [];
       const savedAgent = localStorage.getItem("code.agent");
       if (!st.agents.some((a) => a.name === st.agent))
@@ -799,12 +808,9 @@
     els.headAgent.textContent = a?.label || "";
     els.headAgent.title = a ? `This session runs on ${a.label}` : "";
     const pr = st.protection;
-    els.headProt.hidden = !pr;
-    if (pr) {
-      els.headProt.textContent = pr.on ? "Protected" : "Not protected";
-      els.headProt.classList.toggle("ok", !!pr.on); els.headProt.classList.toggle("signal", !pr.on);
-      els.headProtWhy.textContent = pr.detail;
-    } else els.headProtWhy.hidden = true;
+    els.headProt.hidden = !pr || pr.on;
+    if (els.headProt.hidden) { els.headProtWhy.hidden = true; els.headProt.setAttribute("aria-expanded", "false"); }
+    else els.headProtWhy.textContent = pr.detail;
     if (st.sid) emitCode("state");   // the side panel shows the warnings the header no longer does
   }
 
@@ -883,12 +889,15 @@
   async function setPrefs(patch) {
     const before = st.prefs;
     st.prefs = { ...st.prefs, ...patch };
-    localStorage.setItem("code.prefs", JSON.stringify(st.prefs));   // new sessions start like the last one
+    const { sandbox: _, ...kept } = st.prefs;      // the sandbox switch is this session's only
+    localStorage.setItem("code.prefs", JSON.stringify(kept));
     paintPrefs();
-    if (!st.sid) return;
+    if (!st.sid) { emitCode("state", true); return; }
     try {
       const r = await api("POST", `/api/code/sessions/${encodeURIComponent(st.sid)}/settings`, { ...patch, project: st.project });
-      st.prefs = { ...st.prefs, ...r.prefs }; paintPrefs();
+      st.prefs = { ...st.prefs, ...r.prefs };
+      if (r.protection) st.protection = r.protection;
+      paintPrefs(); paintPending(); emitCode("state");
     } catch (e) { st.prefs = before; paintPrefs(); toast(e.message, { error: true }); }
   }
 
@@ -1386,10 +1395,10 @@
   const touched = new Set();   // tool steps already reported as edits
   function emitCode(reason, force) {
     const unfiltered = !!st.prefs.unfiltered, protection = st.protection || null;
-    const key = `${st.sid}|${st.project}|${st.busy}|${st.alive}|${unfiltered}|${protection ? protection.on : "-"}`;
+    const key = `${st.sid}|${st.project}|${st.busy}|${st.alive}|${unfiltered}|${protection ? protection.on : "-"}|${st.prefs.model || ""}`;
     if (!force && key === lastCodeKey) return;
     lastCodeKey = key;
-    window.dispatchEvent(new CustomEvent("shiel:codestate", { detail: { sid: st.sid, project: st.project, busy: !!st.busy, alive: st.alive !== false, unfiltered, protection, mode: st.prefs.mode, reason } }));
+    window.dispatchEvent(new CustomEvent("shiel:codestate", { detail: { sid: st.sid, project: st.project, busy: !!st.busy, alive: st.alive !== false, unfiltered, protection, mode: st.prefs.mode, model: st.prefs.model || "", reason } }));
   }
   function noteEdit() { if (!editTimer) editTimer = setTimeout(() => { editTimer = 0; emitCode("edit", true); }, 800); }
   const envOf = (x) => { const e = x?.environment; const kind = typeof e === "string" ? e : e?.kind; return kind ? { kind, branch: x.branch || e?.branch || null, path: x.path || e?.path || null } : null; };
@@ -1434,7 +1443,7 @@
         st.epoch = s.epoch; st.busy = s.busy || st.sending; st.alive = s.alive;
         if (s.agent && s.agent !== st.sessAgent) { st.sessAgent = s.agent; }
         if (s.environment) { st.sessEnv = envOf(s) || st.sessEnv; }
-        st.protection = s.protection || null; paintHead();
+        st.protection = s.protection || null; paintHead(); paintPending();
         if (s.prefs) { st.prefs = { ...DEFAULT_PREFS, ...s.prefs }; }
         paintPrefs();
         if (s.project && projectOf(s.project) && s.project !== st.project) { st.project = s.project; paintWhere(); }
@@ -1511,11 +1520,11 @@
       case "permission": {
         const tc = f.tool || {};
         const t = tool(tc.id || f.rid, tc);
-        t.perm = { rid: f.rid, install: f.install || null, trust: !!f.trust, diff: f.diff || "", questions: f.questions || null, ui: f.ui || null, session: f.allow_session_label || null, state: "pending" };
+        t.perm = { rid: f.rid, install: f.install || null, trust: !!f.trust, diff: f.diff || "", questions: f.questions || null, ui: f.ui || null, session: f.allow_session_label || null, url: f.intent?.url || null, query: f.intent?.query || null, state: "pending" };
         return;
       }
       case "auto_approved": { const t = byRid(f.rid); if (t) { t.perm.state = "auto"; t.perm.mode = f.mode || "manual"; } return; }
-      case "prefs": if (f.prefs) { st.prefs = { ...DEFAULT_PREFS, ...f.prefs }; paintPrefs(); } return;
+      case "prefs": if (f.prefs) { st.prefs = { ...DEFAULT_PREFS, ...f.prefs }; paintPrefs(); emitCode("state"); } return;
       case "answered": { const t = byRid(f.rid); if (t) { t.perm.by = f.by; if (f.scope) t.perm.scope = f.scope; } return; }
       case "resolved": {
         const t = byRid(f.rid);
@@ -2165,6 +2174,8 @@
     if (t.name === "start_session") return ["Start a session", t.session?.title || t.description || null];
     if (t.name === "agent") return [`Start a ${t.delegate?.type || "general-purpose"} subagent`, t.description || null];
     if (t.ask) return [t.ask, null];
+    if (t.perm.url) return ["Open a web page", null];
+    if (t.perm.query) return ["Search the web", null];
     return [`Use ${t.title || (t.name || "a tool").replace(/_/g, " ")}`, null];
   }
   // The one moment Shiel waits for you: pinned above the message box until it's answered. Once
@@ -2271,6 +2282,9 @@
     // A card for another request while one is showing: the answered one fades out where it was (lifted out of
     // the flow, lined up with its old viewport rect) as the next enters, so the area never blanks.
     const enterCard = (card, was) => {
+      card.boxed = boxed;
+      if (!boxed) card.querySelector(".code-card-ask")?.after(h("span", { class: "tag signal code-card-unboxed", text: "Not sandboxed" }));
+      window.CodeCards?.watchBelow(card);
       const next = was?.perm !== card.perm;
       if (next && was && motionNow()) {
         const r0 = was.getBoundingClientRect();
@@ -2289,6 +2303,7 @@
       if (motionNow() && next) window.Anim.enter(card, "item");
     };
     const pos = Math.max(0, waiting.findIndex((w) => w.perm.rid === pendingPick));
+    const boxed = !st.protection || !!st.protection.on;
     const t = waiting[pos];
     // swaps the card's "+N more" for the switcher; a step keeps the keyboard on the button it used
     const withNav = (card) => {
@@ -2303,7 +2318,7 @@
     if (t.perm.questions || (t.perm.ui && window.CodeCards)) {
       // left in place while the same request waits, so a repaint doesn't take the focus out of it
       const old = liveCard(), more = waiting.length - 1;
-      if (old?.perm === t.perm && old.more === more && old.pos === pos) return;
+      if (old?.perm === t.perm && old.more === more && old.pos === pos && old.boxed === boxed) return;
       const card = Object.assign(withNav((t.perm.questions ? questionCard : askCard)(t, more)), { perm: t.perm, more, pos });
       enterCard(card, old);
       return;
@@ -2311,10 +2326,14 @@
     // the same request still waiting: keep the card as it is (repaints come every second while a
     // subagent runs; rebuilding threw a long diff back to its top and replayed the card's entrance)
     { const old = liveCard();
-      if (old?.perm === t.perm && old.more === waiting.length - 1 && old.pos === pos) return; }
+      if (old?.perm === t.perm && old.more === waiting.length - 1 && old.pos === pos && old.boxed === boxed) return; }
     const [title, what] = cardTitle(t);
     const body = h("div", { class: "code-card-body" });
-    if (t.kind === "execute") body.append(runBlock(cmdOf(t) || t.title));
+    // what would run or be sent is shown whole: long text folds in the middle, so its end is always in view
+    if (t.kind === "execute") body.append(h("div", { class: "code-run" }, h("div", { class: "code-cmd" },
+      h("span", { class: "code-prompt", "aria-hidden": "true", text: "$" }), window.CodeCards.folded(cmdOf(t) || t.title))));
+    else if (t.perm.url) body.append(window.CodeCards.address(t.perm.url));
+    else if (t.perm.query) body.append(h("div", { class: "code-path" }, window.CodeCards.folded(t.perm.query)));
     else if (t.kind === "edit") body.append((t.perm.diff && unified(t.perm.diff, pathOf(t))) || h("div", { class: "code-path", text: pathOf(t) }));
     else if (pathOf(t)) body.append(h("div", { class: "code-path", text: pathOf(t) }));
     // a workflow says what it is before its script, so a phone shows that line without scrolling the card
@@ -2407,13 +2426,14 @@
   function editBox(it) {
     const ta = h("textarea", { "aria-label": "Edit message", rows: "2" });
     ta.value = it.text.trim();
-    const undo = h("input", { type: "checkbox", checked: "" });
+    const undo = h("input", { type: "checkbox" });
     const opt = h("label", { class: "edit-opt" }, undo, h("span", { text: "Also undo the file changes made after it" }));
+    const about = h("p", { class: "edit-about", text: rewindWarning() });
     const cancel = h("button", { type: "button", class: "btn-quiet", text: "Cancel" });
     const save = h("button", { type: "button", class: "btn-primary", text: "Send" });
     const hint = h("span", { class: "edit-hint" }, "Goes back to this message and sends the new words. The replies after it are removed; fork first to keep them.",
       it.files?.length ? " Attached files are not sent again." : "");
-    const box = h("div", { class: "edit-box" }, ta, h("div", { class: "edit-actions" }, hint, cancel, save), opt);
+    const box = h("div", { class: "edit-box" }, ta, h("div", { class: "edit-actions" }, hint, cancel, save), opt, about);
     const grow = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, innerHeight * 0.5) + "px"; };
     ta.addEventListener("input", grow);
     requestAnimationFrame(() => { grow(); ta.setSelectionRange(ta.value.length, ta.value.length); });
@@ -2432,6 +2452,7 @@
         const r = await api("POST", sessUrl(st.sid, "rewind"), { project: st.project, prompt: it.pid, files: undo.checked });
         rewound = true; st.editing = null;
         noteRewind(r);
+        if (r?.copies) toast(copiesNote(r).trim());
         st.busy = true; st.alive = true; emitCode("state"); render();
         await api("POST", sessUrl(st.sid, "prompt"), { text, attachments: [], project: st.project });
       } catch (e) {
@@ -2441,6 +2462,9 @@
     };
     return box;
   }
+  // said wherever files can be put back (editing a message, and Rewind)
+  const rewindWarning = () => `Undoing file changes replaces your own later edits to those files. Changes made by commands are not undone. Copies of replaced or deleted files are saved in ${st.rewindCopies || "Shiel Rewind Copies"} on the computer running Shiel.`;
+  const copiesNote = (r) => r?.copies ? ` Saved copies of ${plural(r.copied, "file")} in ${r.copies}.` : "";
   function noteRewind(r) {
     if (r?.files?.length) noteEdit();                       // the environment panel's list of changes
     if (r?.failed?.length) toast(`Couldn't put back ${plural(r.failed.length, "file")}: ${r.failed.map(base).join(", ")}`, { error: true });
@@ -2454,7 +2478,7 @@
     try { point = await pointFor(it); } catch (e) { toast(e.message, { error: true }); return; }
     if (!point) { toast("This session can't be wound back to that message any more."); return; }
     const n = point.files;
-    const both = h("input", { type: "radio", name: "rw", value: "both", checked: "" }), chat = h("input", { type: "radio", name: "rw", value: "chat" });
+    const both = h("input", { type: "radio", name: "rw", value: "both" }), chat = h("input", { type: "radio", name: "rw", value: "chat", checked: "" });
     const opt = (input, title, desc) => h("label", { class: "dlg-radio" }, input, h("span", { class: "dlg-radio-text" }, h("span", { class: "dlg-item-name", text: title }), h("span", { class: "dlg-item-meta", text: desc })));
     const cancel = h("button", { type: "button", class: "btn-quiet", text: "Cancel" });
     const go = h("button", { type: "submit", class: "btn-danger", text: "Rewind" });
@@ -2463,8 +2487,9 @@
         h("h2", { class: "dlg-title", text: "Rewind to before this message?" }),
         h("p", { class: "dlg-msg", text: "This message and everything after it leave the session. You can send it again, in new words if you like." }),
         h("div", { class: "dlg-radios", role: "radiogroup" },
-          opt(both, "Conversation and code", n ? `Also puts back ${plural(n, "file")} changed since (+${point.insertions} −${point.deletions} lines)` : "No files changed since, so nothing to put back"),
-          opt(chat, "Conversation only", "Leaves your files as they are now")),
+          opt(chat, "Conversation only", "Leaves your files as they are now"),
+          opt(both, "Conversation and code", n ? `Also puts back ${plural(n, "file")} changed since (+${point.insertions} −${point.deletions} lines)` : "No files changed since, so nothing to put back")),
+        h("p", { class: "dlg-msg", text: rewindWarning() }),
         h("div", { class: "btn-row dlg-acts" }, cancel, go)));
     const shut = () => (window.Anim ? Anim.closeDialog(d, "modal").then(() => d.remove()) : (d.close(), d.remove()));
     const done = (v) => { shut(); if (v) run(chat.checked ? false : true); };
@@ -2481,7 +2506,7 @@
         const r = await api("POST", sessUrl(st.sid, "rewind"), { project: st.project, prompt: it.pid, files });
         noteRewind(r);
         if (!els.input.value.trim()) { els.input.value = it.text.trim(); autosize(); if (!matchMedia("(pointer: coarse)").matches) els.input.focus(); paintSend(); }
-        toast(files && r.files?.length ? `Rewound. Put back ${plural(r.files.length, "file")}.` : "Rewound.");
+        toast(files && r.files?.length ? `Rewound. Put back ${plural(r.files.length, "file")}.${copiesNote(r)}` : "Rewound." + copiesNote(r));
       } catch (e) { toast(e.message, { error: true }); }
       finally { st.rewinding = false; }
     }

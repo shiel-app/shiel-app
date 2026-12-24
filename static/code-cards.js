@@ -21,6 +21,52 @@
     try { window.enhanceMarkdown?.(body); } catch {}
     return body;
   }
+  // Text someone is asked to allow: a long one shows its first lines, "N more lines" and always its last
+  // lines, so an ending like "| sh" can't sit out of sight. Lines are counted as drawn, so one very long
+  // command folds too.
+  function folded(text) {
+    const short = matchMedia("(max-height: 760px)").matches, tiny = matchMedia("(max-height: 500px)").matches;
+    const top = tiny ? 1 : short ? 2 : 4, end = short ? 2 : 3;
+    const code = h("code", { class: "cc-fold-text", text });
+    const head = h("div", { class: "cc-fold-head" }, code);
+    const tail = h("div", { class: "cc-fold-tail", "aria-hidden": "true", hidden: true }, h("code", { class: "cc-fold-text", text }));
+    const more = h("button", { type: "button", class: "cc-fold-more", "aria-expanded": "false", hidden: true });
+    let open = false;
+    const paint = () => {
+      const line = parseFloat(getComputedStyle(code).lineHeight);
+      if (!line || !code.offsetHeight) return;
+      const hidden = Math.round(code.offsetHeight / line) - top - end;
+      const long = hidden > 1, fold = long && !open;
+      head.style.maxHeight = fold ? `${top * line}px` : "";
+      tail.hidden = !fold; tail.style.height = `${end * line}px`;
+      more.hidden = !long;
+      more.textContent = open ? "Show less" : `${hidden} more lines`;
+      more.setAttribute("aria-expanded", String(open));
+    };
+    more.onclick = (e) => { e.preventDefault(); open = !open; paint(); };
+    new ResizeObserver(paint).observe(code);   // fires once it is on screen, and when the width changes
+    return h("div", { class: "cc-fold" }, head, more, tail);
+  }
+  // a web address: the site's name on its own line, then the whole address
+  function address(url) {
+    let site = "";
+    try { site = new URL(url).host; } catch {}
+    return h("div", { class: "cc-addr" }, h("strong", { class: "cc-host", text: site || "Unknown site" }),
+      h("div", { class: "code-path" }, folded(url)));
+  }
+  // while part of a card's body is below what shows, say so above the buttons (pressing it scrolls down)
+  function watchBelow(card) {
+    const body = card.querySelector(".code-card-body");
+    if (!body || card.querySelector(".code-card-below")) return;
+    const below = h("button", { type: "button", class: "code-card-below", hidden: true, text: "More below" });
+    const paint = () => { below.hidden = body.scrollHeight - body.scrollTop - body.clientHeight <= 2; };
+    below.onclick = (e) => { e.preventDefault(); body.scrollBy({ top: body.clientHeight * 0.8, behavior: window.Anim?.reduced?.() ? "auto" : "smooth" }); };
+    body.after(below);
+    body.addEventListener("scroll", paint, { passive: true });
+    const sizes = new ResizeObserver(paint);
+    for (const el of [body, ...body.children]) sizes.observe(el);
+  }
+
   // the pinned "waiting for you" card; the composer is a form, so nothing inside may submit it
   function card(label, more, body, actions) {
     return h("div", { class: "code-card cc-card", role: "group", "aria-label": label },
@@ -115,7 +161,7 @@
     done.onclick = () => send(true);
     const body = h("div", { class: "code-card-body" },
       h("p", { class: "code-card-what" }, h("span", { text: ask.message || `${ask.server} needs you to visit a page` })),
-      h("div", { class: "code-path", text: ask.url }));
+      address(ask.url));
     return card(`${ask.server} asks`, more, body, [no, done, open]);
   }
 
@@ -173,5 +219,5 @@
     return d;
   }
 
-  window.CodeCards = { planCard, formCard, urlCard, planBlock, findings, commandOutput, todos };
+  window.CodeCards = { folded, address, watchBelow, planCard, formCard, urlCard, planBlock, findings, commandOutput, todos };
 })();

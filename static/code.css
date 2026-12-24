@@ -60,7 +60,7 @@
 .code-session-mode.signal::before {
   content: ""; width: .375rem; height: .375rem; border-radius: 50%; background: var(--signal);
 }
-/* the mode, worktree, agent, sandbox and unfiltered chips live in the session panel (flags go in the pill under it),
+/* a missing sandbox is said in the header itself (and on approval cards); the mode, worktree, agent and unfiltered chips live in the session panel (flags go in the pill under it),
    on a phone too: there the panel is the card the round info button opens */
 .code-session-side { display: none !important; }
 /* the column starts closer under the header than under the tile's edge */
@@ -343,7 +343,16 @@
 .code-card { max-height: min(36rem, 64vh); }
 .code-card-body { flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin: 0 calc(-1 * var(--s1)); padding: 0 var(--s1); }
 .code-card :is(.code-card-head, .code-card-what, .code-card-actions) { flex: none; }
-.code-card .code-run .code-cmd { max-height: 12rem; overflow-y: auto; }
+/* long text folds (code-cards.js) and the body is the only scroller, so anything out of view is announced */
+.code-card .code-card-body > * { flex-shrink: 0; }
+.code-card :is(.cc-args, .code-unified) { max-height: none; }
+.code-card .code-lines { width: auto; }
+.code-card .code-ln { white-space: pre-wrap; overflow-wrap: anywhere; }
+.code-card .code-cmd .cc-fold { flex: 1 1 auto; min-width: 0; }
+.code-card .code-card-below { flex: none; min-height: 2rem; margin-top: calc(-1 * var(--s2)); border: 0; border-radius: var(--r-ctl);
+  background: var(--fill-1); color: var(--ink); font: 500 var(--t-sm)/1.3 var(--font); cursor: pointer; }
+.code-card .code-card-unboxed { flex: none; }
+@media (pointer: coarse) { .code-card .code-card-below { min-height: 2.5rem; } }
 /* the agent's questions: choices as plain rows in the card, a hairline between questions */
 .code-q { display: flex; flex-direction: column; gap: var(--s1); margin: 0; padding: 0; border: 0; min-width: 0; }
 .code-q + .code-q { margin-top: var(--s2); padding-top: var(--s2); border-top: 1px solid var(--line); }
@@ -561,7 +570,7 @@ button.code-repo-toggle:hover { background: var(--fill-1); color: var(--ink); }
 }
 
 /* ======================================================================== sandbox and sharing */
-/* "Protected" / "Not protected" on the session: a tag that opens one plain line about it */
+/* "Not sandboxed" on the session: a tag that opens one plain line about it */
 button.code-session-prot { border: 0; cursor: pointer; font-family: var(--font); }
 .code-session-why {
   max-width: calc(var(--col) + 2 * var(--pad, 2rem)); margin: calc(-1 * var(--s2)) auto 0;
@@ -596,6 +605,7 @@ button.code-session-prot { border: 0; cursor: pointer; font-family: var(--font);
 /* ======================================================================== message tools: edit, rewind */
 #view-code .msg.user .edit-box { margin-left: auto; }
 .edit-opt { display: flex; align-items: center; gap: .5rem; margin: var(--s2) 0 0; padding-left: .5rem; color: var(--ink-2); font: 400 var(--t-sm)/1.3 var(--font); cursor: pointer; }
+.edit-about { max-width: 34rem; margin: var(--s1) 0 0 auto; padding: 0 .5rem; color: var(--muted); font: 400 var(--t-xs)/1.45 var(--font); }
 .edit-opt input { margin: 0; accent-color: var(--accent, currentColor); }
 .dlg-radios { display: grid; gap: var(--s1); margin: 0 calc(-1 * var(--s2)); }
 .dlg-radio { display: flex; align-items: flex-start; gap: var(--s3); padding: var(--s2) var(--s3); border-radius: var(--r-md, 12px); cursor: pointer; }
@@ -619,7 +629,29 @@ button.code-session-prot { border: 0; cursor: pointer; font-family: var(--font);
   /* a diff in the thread is part of the thread: it scrolls sideways only, so a drag on it moves the thread */
   .code-detail .code-unified { max-height: none; }
   /* the waiting card leaves the session in view, also with the keyboard up (the app's height, not the screen's) */
-  .code-card { max-height: calc(var(--app-h, 100dvh) * .45); }
+  .code-card { max-height: calc(var(--app-h, 100dvh) * .55); }
+}
+/* a short phone, one on its side or a short window: the buttons share one row so the request keeps its room */
+@media (max-height: 500px), (max-width: 860px) and (max-height: 760px) {
+  .code-card { max-height: calc(var(--app-h, 100dvh) * .62); gap: var(--s2); padding-block: var(--s2); }
+  .code-card-actions, .code-card-actions:has(.code-allow-session) { display: flex; flex-direction: row; margin-top: 0; }
+  .code-card-actions button { width: auto; flex: 1 1 0; min-width: 0; min-height: 2.5rem; padding: 0 .5rem; }
+  .code-card-actions .code-allow-session { flex-grow: 1.6; }
+}
+/* on its side there is little height: the two title lines share a row */
+@media (max-height: 500px) {
+  .code-card { max-height: calc(var(--app-h, 100dvh) - 7rem); display: grid; grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr); column-gap: var(--s3); }
+  .code-card > * { grid-column: 1 / -1; min-height: 0; }
+  .code-card > .code-card-head { grid-column: 1; grid-row: 1; }
+  .code-card > .code-card-what { grid-column: 2; grid-row: 1; margin: 0; align-self: center; font-size: var(--t-sm);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .code-card > .code-card-body { grid-row: 2; }
+  .code-card:not(:has(> .code-card-what)) > .code-card-head { grid-column: 1 / -1; }
+  .code-card .cc-addr { gap: var(--s1); }
+  .code-card .cc-host { font-size: var(--t-sm); }
+  .code-card .cc-fold-more { margin: 0; }
+  .code-card .cc-addr .code-path { padding-block: .35rem; }
 }
 
 /* Open on the step that started a session: beside the label, so it is reachable without expanding the step */

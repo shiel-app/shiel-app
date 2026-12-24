@@ -336,7 +336,8 @@ def normalize_acp(tc, spec=QWEN_SPEC):
                               install=code_policy.install_target(command) if command else None,
                               trust=bool(command) and code_policy.grants_trust(command),
                               builtin=kind == "edit" and tool in spec["edit_tools"],
-                              title=web_title(tool, raw) or str(tc.get("title") or ""), tool=tool)
+                              title=web_title(tool, raw) or str(tc.get("title") or ""), tool=tool,
+                              query=raw["query"] if kind == "fetch" and isinstance(raw.get("query"), str) else None)
 
 
 def normalize_qwen(tc):
@@ -418,7 +419,8 @@ def web_title(name, raw):
     if tool == "web_search":
         return ("Search the web: " + str(raw["query"]) if raw.get("query") else "Search the web")[:200]
     if tool == "fetch_url":
-        return ("Fetch a web page: " + str(raw["url"]) if raw.get("url") else "Fetch a web page")[:200]
+        # the whole address: the approval card must show what would be sent
+        return ("Fetch a web page: " + str(raw["url"]) if raw.get("url") else "Fetch a web page")[:2000]
     return None
 
 
@@ -475,6 +477,7 @@ def normalize_claude(tc):
         builtin=kind == "edit" and name in CLAUDE_EDIT_TOOLS,
         title=_claude_title(name, raw),
         tool=tool_label,
+        query=raw["query"] if kind == "fetch" and isinstance(raw.get("query"), str) else None,
     )
     if name == "AskUserQuestion":
         intent.questions = _claude_questions(raw)
@@ -1040,6 +1043,16 @@ class QwenAdapter:
             stats = _dict(s.get("diffStats"))
             out.append({"pid": s.get("daemonPromptId"), "files": _count(stats.get("filesChanged")),
                         "insertions": _count(stats.get("insertions")), "deletions": _count(stats.get("deletions"))})
+        return out
+
+    def rewind_paths(self, sid, pid):
+        """The files the daemon says its snapshots from pid on changed (when it names them)."""
+        points = self._points(sid)
+        at = next((i for i, s in enumerate(points) if s.get("daemonPromptId") == pid), len(points))
+        out = []
+        for s in points[at:]:
+            names = _dict(s.get("diffStats")).get("filesChanged")
+            out += [p for p in names if isinstance(p, str)] if isinstance(names, list) else []
         return out
 
     def rewind(self, sid, pid, files=True):

@@ -51,7 +51,7 @@ class Settings(unittest.TestCase):
         box = cs.Box(cs.settings({}), have=None)
         argv, plan, relay = box.launch(["/bin/echo", "hi"], "/tmp", "/tmp", "/tmp", "/tmp")
         self.assertEqual((argv, plan, relay), (["/bin/echo", "hi"], None, None))
-        self.assertEqual(box.describe()["label"], "Not protected")
+        self.assertEqual(box.describe()["label"], "Not sandboxed")
 
     def test_off_never_wraps(self):
         box = cs.Box(cs.settings({"code_sandbox": {"mode": "off"}}), have="seatbelt")
@@ -147,6 +147,39 @@ class Profile(unittest.TestCase):
         self.assertEqual(a[i - 1], "--bind-try")
         p.network = "all"
         self.assertNotIn("--unshare-net", cs.bwrap_args(p))
+
+    def test_bwrap_holds_what_runs_later_read_only(self):
+        proj = os.path.join(self.root, "proj")
+        for d in (".git/hooks", ".claude/worktrees", "sub/.git"):
+            os.makedirs(os.path.join(proj, d))
+        for f in (".git/config", ".mcp.json"):
+            open(os.path.join(proj, f), "w").close()
+        a = cs.bwrap_args(self.plan(proj))
+        triples = [(a[i], a[i + 1], a[i + 2]) for i in range(len(a) - 2)]
+        j = lambda *x: os.path.join(proj, *x)
+        for p in (".git/hooks", ".git/config", ".claude", ".mcp.json"):
+            self.assertIn(("--ro-bind", j(p), j(p)), triples, p)
+        for p in (".git", "sub/.git", ".claude/worktrees"):
+            self.assertIn(("--bind", j(p), j(p)), triples, p)
+        self.assertIn(("--tmpfs", j("sub/.git/hooks"), "--remount-ro"), triples)        # not there yet
+        self.assertIn(("--tmpfs", j(".qwen"), "--remount-ro"), triples)
+        self.assertGreater(a.index(j(".claude/worktrees")), a.index(j(".claude")))
+
+    def test_bwrap_skips_missing_secrets_in_a_read_only_folder(self):
+        """~/.cargo without a credentials file: masking the missing file made bwrap fail to start."""
+        cargo = os.path.join(self.home, ".cargo")
+        os.makedirs(os.path.join(cargo, "bin"))
+        creds, toml = os.path.join(cargo, "credentials"), os.path.join(cargo, "credentials.toml")
+        with open(toml, "w") as f:
+            f.write("secret")
+        proj = os.path.join(self.root, "proj")
+        missing = os.path.join(proj, "secret")
+        p = self.plan(proj, protect=[missing])
+        self.assertTrue(any(cs._inside(creds, r) for r in p.read), p.read)
+        a = cs.bwrap_args(p)
+        self.assertNotIn(creds, a)
+        self.assertEqual(a[a.index(toml) - 2:a.index(toml)], ["--ro-bind-try", "/dev/null"])     # still hidden
+        self.assertIn(missing, a)              # writable folder: the agent could create it, so it stays masked
 
     def test_bwrap_relay_port(self):
         """The in-sandbox relay listens on sandbox_port(): a model on a port below 1024 is moved up
@@ -556,8 +589,42 @@ class RealEnforcement(unittest.TestCase):
                     f"{curl} http://1.1.1.1/")
         self.assertEqual(r.stdout.split(), ["200", "000", "000"], r.stderr)
 
+    def git(self, *args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=self.proj, check=True,
+                       capture_output=True, env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"))
+
+    def test_nothing_that_runs_later_can_be_planted(self):
+        """git hooks and config, and agent and editor settings, are read-only inside; git itself still works."""
+        self.git("init", "-q", "-b", "main")
+        os.makedirs(os.path.join(self.proj, ".vscode"))
+        with open(os.path.join(self.proj, ".vscode", "settings.json"), "w") as f:
+            f.write("{}")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "init")
+        cs._make_worktrees_folder(self.proj, ".qwen")
+        for c in ("echo a > a && git add a && git commit -qm two", "git branch b && git branch -d b",
+                  "git checkout -qb c && git checkout -q main", "git worktree add -q .qwen/worktrees/w -b w",
+                  "cd .qwen/worktrees/w && echo x > f && git add f && git commit -qm wt",
+                  "echo s >> a && git stash -q && git stash pop -q", "mkdir -p node_modules/p/.vscode",
+                  'git init -q "$TMPDIR/r"'):
+            r = self.sh(c)
+            self.assertEqual(r.returncode, 0, (c, r.stderr))
+        for c in ("echo x > .git/hooks/pre-commit", "echo x >> .git/config", "git config core.fsmonitor ./a",
+                  "echo x > .GIT/HOOKS/pre-push", "echo x > .git/commondir", "mv .git .git2", "mv .git/hooks h",
+                  "ln .git/config hl && echo x >> hl", "ln -s .git/config sl && echo x >> sl",
+                  "mkdir .claude && echo {} > .claude/settings.json", "mkdir .Claude", "echo {} > .mcp.json",
+                  "echo {} > opencode.json", "mkdir -p sub/.claude", "mkdir sub2 && git init -q sub2",
+                  "mkdir st && mv st .opencode", "echo x > .vscode/tasks.json", "mkdir .husky",
+                  "echo x > .qwen/settings.json", "mv .qwen q"):
+            r = self.sh(c)
+            self.assertNotEqual(r.returncode, 0, c)
+        hooks = os.listdir(os.path.join(self.proj, ".git", "hooks"))
+        self.assertEqual([h for h in hooks if not h.endswith(".sample")], [])
+        self.assertFalse(os.path.exists(os.path.join(self.proj, ".claude", "settings.json")))
+
     def test_git_commit_in_the_project(self):
-        r = self.sh("git init -q . && echo a > a.txt && git add a.txt && git commit -q -m first && git log --format=%ae")
+        self.git("init", "-q")             # inside the sandbox it can't: .git/config and hooks are read-only there
+        r = self.sh("echo a > a.txt && git add a.txt && git commit -q -m first && git log --format=%ae")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), "ana@x.com")
         r = self.sh("git push https://github.com/octo/nothing.git HEAD 2>&1; echo end")

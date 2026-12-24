@@ -719,7 +719,7 @@ class ClaudeAdapter:
             argv, s.plan, s.relay = box.launch(
                 argv, project, s.tmp, home, os.path.join(self.state_dir, "users"),
                 exe=cmd, path_dirs=path.split(os.pathsep),
-                relay_dir=os.path.join(self.state_dir, "relay"),
+                relay_dir=os.path.join(self.state_dir, "relay"), worktrees=".claude",
             )
             s.launch_sandbox = s.sandbox_on
             s.tasks, s.jobs, s.background = {}, {}, set()
@@ -800,7 +800,7 @@ class ClaudeAdapter:
         s = self._sess(sid) if sid else None
         d = self.sandbox.describe()
         if s and ((s.proc and s.proc.alive and s.plan is None) or (not s.sandbox_on and self.sandbox.settings["mode"] == "on" and not (s.proc and s.proc.alive))):
-            d = dict(d, on=False, label="Not protected", detail="This session's agent started without the sandbox.")
+            d = dict(d, on=False, label="Not sandboxed", detail="This session's agent started without the sandbox.")
         return d
 
     # -- sessions
@@ -1114,6 +1114,12 @@ class ClaudeAdapter:
                 "deletions": int(r.get("deletions") or 0),
             })
         return out
+
+    def rewind_paths(self, sid, pid):
+        """The files a Rewind to pid with files would write or delete (Claude Code's own dry run)."""
+        proc = self._ensure_proc(self._live(sid))
+        r = proc.control({"subtype": "rewind_files", "user_message_id": pid, "dry_run": True}, timeout=15)
+        return [str(p) for p in r.get("filesChanged") or []]
 
     def rewind(self, sid, pid, files=True):
         s = self._live(sid)

@@ -857,7 +857,8 @@ class AcpAdapter:
                 s.pending_note = note
             argv, s.plan, s.relay = self.sandbox.launch(argv, project, s.tmp, home, os.path.join(self.state_dir, "users"),
                                                          exe=cmd, path_dirs=path.split(os.pathsep),
-                                                         relay_dir=os.path.join(self.state_dir, "relay"))
+                                                         relay_dir=os.path.join(self.state_dir, "relay"),
+                                                         worktrees=".qwen" if str(self.name).startswith("qwen") else None)
             rpc = Rpc(argv, env, project, on_notify=lambda m, p: self._notify(s, rpc, m, p),
                       on_request=lambda m, i, p: self._request(s, rpc, m, i, p),
                       on_exit=lambda code: self._exited(s, rpc, key, code))
@@ -894,7 +895,7 @@ class AcpAdapter:
         s = self._sess(sid) if sid else None
         d = self.sandbox.describe()
         if s and s.rpc and s.rpc.alive and s.plan is None:
-            d = dict(d, on=False, label="Not protected", detail="This session's agent started without the sandbox.")
+            d = dict(d, on=False, label="Not sandboxed", detail="This session's agent started without the sandbox.")
         return d
 
     def _hold_mode(self, s, rpc, modes):

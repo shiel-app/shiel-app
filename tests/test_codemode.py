@@ -854,7 +854,7 @@ class ProjectSharing(Ownership):
     def test_session_state_says_shared_daemon_is_not_protected(self):
         sid = self.new(A)["id"]
         _, h = run("GET", f"/api/code/sessions/{sid}/state", email=A)
-        self.assertEqual(h.body["protection"]["label"], "Not protected")
+        self.assertEqual(h.body["protection"]["label"], "Not sandboxed")
         _, h = run("GET", "/api/code/status", email=BOSS)
         self.assertIn("mode", h.body["sandbox"])
         _, h = run("GET", "/api/code/status", email=A)

@@ -20,7 +20,8 @@ Backends (detected once, at first use)
 
 What the sandbox allows (Plan)
   write   the session's project, a per-session temp folder, the account's Shiel-owned agent folder
-          (its config and the agent's HOME), extra writable paths from the admin
+          (its config and the agent's HOME), extra writable paths from the admin. Not git hooks, git config
+          or agent and editor settings inside them (GUARDED_DIRS, GUARDED_FILES)
   read    everything outside the home folder except the shared temp folders and the user's own
           var/folders; inside it only the project, the agent folder, toolchains the agent needs
           (TOOLCHAINS, and the folders of the agent's own executable and PATH), extra read paths
@@ -51,6 +52,9 @@ Admin settings (webui.json, see the Linux guide at docs.shiel.app and this docst
                    "allow_user_disable": false,  true lets accounts that aren't admins turn the sandbox
                                             off for their own sessions (admins always may, unless
                                             mode is "required")
+                   "accept_unsandboxed": false,  an admin's "I accept the risk" for a computer with no
+                                            working sandbox: until it is true, Code sessions there are held to
+                                            Manual (and Plan) mode. Mode "off" is itself that acceptance
                    "daemon": false}         deploy/shiel-code.sh: run the shared qwen serve in a
                                             Seatbelt profile too (macOS, off by default)
 """
@@ -71,7 +75,7 @@ import urllib.parse
 MODES = ("off", "on", "required")
 NETWORK = ("off", "model", "all")
 DEFAULTS = {"mode": "on", "network": "model", "read": [], "write": [], "daemon": False,
-            "allow_user_disable": False}
+            "allow_user_disable": False, "accept_unsandboxed": False}
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
 # Never readable or writable inside the sandbox, relative to the home folder.
@@ -113,6 +117,7 @@ def settings(cfg):
         out[k] = [p for p in v if isinstance(p, str) and p.strip()] if isinstance(v, list) else []
     out["daemon"] = raw.get("daemon") is True
     out["allow_user_disable"] = raw.get("allow_user_disable") is True
+    out["accept_unsandboxed"] = raw.get("accept_unsandboxed") is True
     return out
 
 
@@ -149,16 +154,28 @@ def backend():
     return _BACKEND
 
 
+def manual_only(cfg_settings, have=False):
+    """True while this computer has no working sandbox and no admin has accepted that: sessions are
+    held to Manual (and Plan) mode. Mode "off" is an admin's own decision, so it isn't held."""
+    have = backend() if have is False else have
+    return not have and cfg_settings.get("mode") != "off" and not cfg_settings.get("accept_unsandboxed")
+
+
+ACCEPT_HINT = ('Only Manual and Plan modes are available here until the sandbox works, or an admin sets '
+               '"code_sandbox": {"accept_unsandboxed": true} in webui.json.')
+
+
 def describe(cfg_settings, have=False):
-    """What admins and the session see: {"on", "backend", "mode", "network", "label", "detail"}
+    """What admins and the session see: {"on", "backend", "mode", "network", "label", "detail", "manual_only"}
     (have: the backend, None for none; left out, detected)."""
     have = backend() if have is False else have
     s = cfg_settings
     on = s["mode"] != "off" and bool(have)
     if on:
-        net = {"off": "It can't use the network.", "model": "It can reach only the model, not the internet.",
-               "all": "It can use the internet."}[s["network"]]
-        detail = f"The agent can only change files in this project and can't read your other files. {net}"
+        net = {"off": "They can't use the network.", "model": "They can reach only the model, not the internet.",
+               "all": "They can use the internet."}[s["network"]]
+        detail = (f"The agent's commands can only change files in this project and can't read your other files. {net} "
+                  "Its own file and web tools run in Shiel, under the permission mode.")
     elif s["mode"] == "off":
         detail = "An admin turned the sandbox off: the agent runs with this computer's full access, restricted only by approvals."
     elif s["mode"] == "required":
@@ -166,8 +183,12 @@ def describe(cfg_settings, have=False):
     else:
         detail = ("This computer has no sandbox (macOS sandbox-exec, or bubblewrap on Linux), so the agent "
                   "runs with full access, restricted only by approvals.")
-    return {"on": on, "backend": have, "mode": s["mode"], "network": s["network"],
-            "label": "Protected: can only change files in this project" if on else "Not protected",
+    held = manual_only(s, have)
+    if held and s["mode"] != "required":
+        detail = ("This computer has no working sandbox (macOS sandbox-exec, or bubblewrap on Linux), so the agent "
+                  "would run with full access, restricted only by your approvals. " + ACCEPT_HINT)
+    return {"on": on, "backend": have, "mode": s["mode"], "network": s["network"], "manual_only": held,
+            "label": "Protected: can only change files in this project" if on else "Not sandboxed",
             "detail": detail}
 
 
@@ -303,6 +324,165 @@ def plan(project, tmp, agent_dir, s, *, home=None, exe=None, path_dirs=(), prote
                 network=s.get("network", "model"), ports=[int(p) for p in ports if 0 < int(p) < 65536])
 
 
+# ---------------------------------------------------------------- what runs later, outside the sandbox
+# A project is writable, but some of what is in it is run or obeyed later by the user's own git, editor or
+# coding agent, outside any sandbox: git hooks and config, agent settings, editor tasks. Those stay
+# read-only inside, so git add / commit / branch / worktree work and planting does not.
+# Not covered: a new folder with such files moved into the project as a whole (only the moved folder's own
+# name is checked), and files that are the project's own code (package.json scripts, Makefile).
+# Because of this, "git init" and "git clone" into the project fail inside the sandbox.
+GUARDED_DIRS = (".claude", ".qwen", ".opencode", ".codex", ".gemini", ".agents", ".vscode", ".husky", ".githooks")
+GUARDED_FILES = ("opencode.json", "opencode.jsonc", ".mcp.json")
+# bwrap can't protect a folder that isn't there without making it: these are made (empty) in a project
+_MADE_ON_LINUX = (".claude", ".qwen", ".opencode", ".codex", ".gemini")
+
+
+def _guarded_names():
+    """(folder names, file names), with what agent definitions added to code_policy's guarded set."""
+    dirs, files = list(GUARDED_DIRS), list(GUARDED_FILES)
+    policy = sys.modules.get("shiel.code.code_policy")    # not imported here: the bwrap relay runs this file alone
+    for n in sorted(getattr(policy, "_GUARDED", ())):
+        if n != ".git" and n not in dirs and n not in files:
+            dirs.append(n)
+    return dirs, files
+
+
+def _git_extras(root):
+    """Paths git would run or obey for this checkout besides .git/hooks and .git/config: the real git folder
+    when .git is a file, core.hooksPath and included config files. (path, is a folder)."""
+    dot = os.path.join(root, ".git")
+    gitdir, out = dot, []
+    try:
+        if os.path.isfile(dot):
+            with open(dot, encoding="utf-8", errors="replace") as f:
+                line = f.readline(4096).strip()
+            if not line.startswith("gitdir:"):
+                return []
+            gitdir = os.path.realpath(os.path.join(root, line[7:].strip()))
+        common = gitdir
+        try:
+            with open(os.path.join(gitdir, "commondir"), encoding="utf-8") as f:
+                common = os.path.realpath(os.path.join(gitdir, f.readline(4096).strip()))
+        except OSError:
+            pass
+        for d in dict.fromkeys((gitdir, common)):
+            if d != dot:
+                out += [(os.path.join(d, "hooks"), True)] + [(os.path.join(d, n), False)
+                                                              for n in ("config", "config.worktree", "commondir")]
+        with open(os.path.join(common, "config"), encoding="utf-8", errors="replace") as f:
+            text = f.read(200_000)
+    except OSError:
+        return out
+    for key, value in re.findall(r"(?im)^\s*(hookspath|path)\s*=\s*\"?([^\"\n#;]+)", text):
+        value = os.path.expanduser(value.strip())
+        hooks = key.lower() == "hookspath"
+        full = os.path.realpath(os.path.join(root if hooks else common, value))
+        if _fold(full) != _fold(root):
+            out.append((full, hooks))
+    return out
+
+
+def _any_case(name):
+    """A Seatbelt-safe regular expression for name in any letter case (APFS ignores case)."""
+    return "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else "[.]" if c == "." else
+                   c if c.isalnum() or c in "_-" else "." for c in name)
+
+
+def _seatbelt_guards(p, ref):
+    """Deny rules for every writable project folder. Paths stay parameters; only fixed names are in the text."""
+    dirs, files = _guarded_names()
+    names = "|".join(_any_case(n) for n in dirs + files)
+    git, hooks, config = _any_case(".git"), _any_case("hooks"), _any_case("config")
+    modules = _any_case("modules")
+    lines = []
+    for root in dict.fromkeys([p.project] + list(p.write)):
+        escaped = ref("G", re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", root))
+
+        def rx(tail):
+            return f'(regex (string-append "^" {escaped} "{tail}"))'
+
+        def literal(path):
+            return f'(literal {ref("L", path)})'
+        lines.append(f"(deny file-write* {rx(f'/(.*/)?({names})(/|$)')})")
+        # a subagent's worktree is a checkout of its own, and packages ship editor folders
+        lines.append(f"(allow file-write* {rx('/(.*/)?[.](qwen|claude)/worktrees(/|$)')})")
+        lines.append(f"(allow file-write* {rx('/(.*/)?node_modules/')})")
+        inside_git = f"/(.*/)?{git}/"
+        lines.append(f"(deny file-write* {rx(inside_git + f'({modules}/(.*/)?)?({hooks}(/|$)|{config}([.]worktree|[.]lock)?$|info/attributes$)')})")
+        lines.append(f"(deny file-write* {rx(inside_git + f'worktrees/[^/]+/({config}[.]worktree$|{hooks}(/|$))')})")
+        lines.append(f"(deny file-write* {rx(inside_git + 'commondir$')})")
+        # the .git entry itself: moved away or swapped, the rules above would not matter. Deeper down only
+        # a folder is refused: "git worktree add" writes a .git file
+        lines.append(f"(deny file-write* {literal(os.path.join(root, '.git'))} {rx(f'/{git}$')})")
+        lines.append(f"(deny file-write* (require-all {rx(f'/(.*/)?{git}$')} (vnode-type DIRECTORY)))")
+        extras = _git_extras(root)
+        if ".git" in root.split("/"):        # a granted folder inside a repository (worktree sessions)
+            extras += [(os.path.join(root, n), n == "hooks") for n in ("hooks", "config", "config.worktree", "commondir")]
+        for path, is_dir in extras:
+            lines.append(f"(deny file-write* (subpath {ref('X', path)}))" if is_dir else
+                         f"(deny file-write* {literal(path)})")
+    return lines
+
+
+def _walk_guarded(root, depth=4, limit=6000):
+    """(git folders, guarded folders and files) found under root, for bwrap (it can only protect what exists)."""
+    dirs, files = _guarded_names()
+    dirs, files = {d.casefold() for d in dirs}, {f.casefold() for f in files}
+    gits, guarded, seen = [], [], 0
+    base = root.rstrip("/").count("/")
+    for top, subs, names in os.walk(root):
+        seen += len(subs) + len(names)
+        for n in list(subs):
+            path = os.path.join(top, n)
+            if os.path.islink(path):
+                continue
+            if n.casefold() == ".git":
+                gits.append(path)
+            elif n.casefold() in dirs:
+                guarded.append(path)
+            else:
+                continue
+            subs.remove(n)
+        guarded += [os.path.join(top, n) for n in names if n.casefold() in files]
+        if "node_modules" in subs:
+            subs.remove("node_modules")
+        if top.count("/") - base >= depth or seen > limit:
+            subs.clear()
+    return gits, guarded
+
+
+def _bwrap_guards(p):
+    a = []
+
+    def hold(path, is_dir):
+        if os.path.exists(path):
+            a.extend(["--ro-bind", path, path])
+        elif is_dir:
+            a.extend(["--tmpfs", path, "--remount-ro", path])
+    for root in dict.fromkeys([p.project] + list(p.write)):
+        if not os.path.isdir(root):
+            continue
+        gits, guarded = _walk_guarded(root)
+        if root == p.project:
+            guarded += [os.path.join(root, n) for n in _MADE_ON_LINUX if not os.path.lexists(os.path.join(root, n))]
+        for path in guarded:
+            hold(path, os.path.isdir(path) or os.path.basename(path) in _MADE_ON_LINUX)
+            trees = os.path.join(path, "worktrees")
+            if os.path.isdir(trees):
+                a.extend(["--bind", trees, trees])
+        for git in gits:
+            a.extend(["--bind", git, git])          # a mount point can't be moved aside
+            hold(os.path.join(git, "hooks"), True)
+            for n in ("config", "config.worktree", "commondir"):
+                hold(os.path.join(git, n), False)
+        inside = [(os.path.join(root, n), n == "hooks") for n in ("hooks", "config", "config.worktree", "commondir")] \
+            if ".git" in root.split("/") else []
+        for path, is_dir in _git_extras(root) + inside:
+            if _inside(path, root) and os.path.exists(path):
+                hold(path, is_dir)
+    return a
+
+
 # ---------------------------------------------------------------- macOS: Seatbelt
 _BASE = """(version 1)
 (deny default)
@@ -368,6 +548,7 @@ def seatbelt(p):
     rule("allow", "file-read*", "R", p.read)
     rule("allow", "file-read* file-write*", "W", p.write + [p.project, p.tmp, p.agent_dir])
     rule("deny", "file-read* file-write*", "D", p.deny)
+    lines.extend(_seatbelt_guards(p, ref))
     rule("allow", "file-read* file-write*", "S", [p.tmp, p.agent_dir])
     if p.network == "all":
         lines.append(_NET_ALL)
@@ -395,6 +576,7 @@ def bwrap_args(p, relay_script=None):
         a += ["--ro-bind-try", d, d]
     for d in p.write + [p.project, p.tmp, p.agent_dir]:
         a += ["--bind-try", d, d]
+    a += _bwrap_guards(p)
     for d in p.deny:
         if any(_inside(d, x) for x in p.read + p.write + [p.project]) and not any(
                 _inside(x, d) for x in (p.tmp, p.agent_dir)):
@@ -592,12 +774,15 @@ class Box:
             raise Refused("An admin requires coding agents to run in a sandbox, and this computer doesn't have one "
                           "(macOS sandbox-exec, or bubblewrap on Linux), so the agent didn't start.")
 
-    def launch(self, argv, project, tmp, agent_dir, agents_root, exe=None, path_dirs=(), relay_dir=None):
+    def launch(self, argv, project, tmp, agent_dir, agents_root, exe=None, path_dirs=(), relay_dir=None,
+               worktrees=None):
         """(argv to run, Plan or None, HostRelay or None). Files the agent's own arguments name (a
         script it runs) are readable."""
         self.check()
         if not self.active:
             return list(argv), None, None
+        if worktrees:
+            _make_worktrees_folder(project, worktrees)
         s = dict(self.settings, read=list(self.settings["read"]) + [a for a in argv[1:] if isinstance(a, str)
                                                                      and os.path.isabs(a) and os.path.isfile(a)])
         p = plan(project, tmp, agent_dir, s, exe=exe, path_dirs=path_dirs, protect=self.protect,
@@ -612,6 +797,16 @@ class Box:
                 pass
             relay = HostRelay(p.relay, p.ports[0])
         return wrap(argv, p, self.have, relay_script=os.path.abspath(__file__)), p, relay
+
+
+def _make_worktrees_folder(project, agent_dir):
+    """<project>/<agent_dir>/worktrees, made before the launch: inside the sandbox the agent's folder can't be
+    created (it holds its settings), only what is under worktrees. git ignores the empty folder."""
+    if os.path.lexists(os.path.join(project, ".git")):
+        try:
+            os.makedirs(os.path.join(project, agent_dir, "worktrees"), exist_ok=True)
+        except OSError:
+            pass
 
 
 def push_access(owner, project):
@@ -728,7 +923,9 @@ def note(tmp, network="model"):
         "scratch files use that folder (TMPDIR points to it); /tmp and the system temp folders are not "
         "writable. Editor tools ask the user before writing outside the project.",
         "The real home folder, other projects, and Shiel's own data and config folders are hidden: "
-        "\"Operation not permitted\" there is the sandbox, not a fault to fix.",
+        "\"Operation not permitted\" there is the sandbox, not a fault to fix. So is it for git hooks, git "
+        "config and agent or editor settings in the project, which are read-only (git init and git clone into "
+        "the project fail).",
         net,
         "Your own options to bypass a sandbox (such as a dangerouslyDisableSandbox setting or an unsandboxed "
         "retry) do not lift this one. Don't retry with them and don't look for ways around it.",
@@ -779,6 +976,8 @@ def daemon_argv(projects, qwen_home, port, home=None):
     p.write = [x for x in _clean(projects) if x not in p.write]
     p.stat_all = True    # node stats its stdout/stderr at start: launchd's log files live in hidden folders
     p.deny = [d for d in p.deny if not any(_inside_exact(x, d) for x in [_real(qwen_home)] + p.write)]
+    for x in [p.project] + p.write:
+        _make_worktrees_folder(x, ".qwen")
     return wrap([], p)
 
 

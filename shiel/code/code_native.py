@@ -1144,12 +1144,12 @@ class NativeAdapter:
 
     def protection(self, sid=None):
         if self.sandbox is None:
-            return {"on": False, "backend": None, "label": "Not protected",
+            return {"on": False, "backend": None, "label": "Not sandboxed",
                     "detail": "Sandbox is not configured for this session."}
         with self._lock:
             st = self._sessions.get(sid) if sid else None
         if st is not None and not st.sandbox:
-            return {"on": False, "backend": self.sandbox.have, "label": "Not protected",
+            return {"on": False, "backend": self.sandbox.have, "label": "Not sandboxed",
                     "detail": "Sandbox was turned off for this session; only approvals restrict it."}
         return self.sandbox.describe()
 
@@ -2370,6 +2370,14 @@ class NativeAdapter:
                 out["sandbox"] = hit == "on again"
         return out
 
+    def rewind_paths(self, sid, pid):
+        """The files a Rewind to pid with files would write or delete (from the turns' backups)."""
+        st = self._get(sid)
+        i = next((k for k, t in enumerate(st.turns) if t["pid"] == pid), -1)
+        if i < 0:
+            return []
+        return [e["path"] for t in st.turns[i:] for e in self._read_manifest(self._ckpt_dir(sid, t["pid"]))]
+
     def rewind(self, sid, pid, files=True):
         """Drops user turn pid and everything after it. With files, tool edits made from that turn on are undone.
         Returns {"files": [paths put back], "failed": [paths that couldn't be]}."""
@@ -2534,10 +2542,10 @@ class NativeAdapter:
                                       title=f"Run: {cmd[:80]}", tool=name)
         if name == "web_search":
             q = str(args.get("query") or "")
-            return code_policy.Intent(kind="fetch", title=f"Web search: {q[:80]}", tool=name)
+            return code_policy.Intent(kind="fetch", query=q, title=f"Web search: {q[:80]}", tool=name)
         if name == "fetch_url":
             u = str(args.get("url") or "")
-            return code_policy.Intent(kind="fetch", url=u, title=f"Fetch {u[:80]}", tool=name)
+            return code_policy.Intent(kind="fetch", url=u, title=f"Fetch {u[:2000]}", tool=name)
         if name == "ask_user":
             qs = _format_questions(args.get("questions"))
             title = qs[0]["question"] if qs else "Question"
@@ -3241,6 +3249,8 @@ class NativeAdapter:
     @staticmethod
     def _scan_notes(stats):
         notes = []
+        if stats.get("secret"):
+            notes.append(f"{stats['secret']} secret file(s) skipped; search one by its path")
         if stats.get("protected"):
             notes.append(f"{stats['protected']} protected path(s) skipped")
         if stats.get("links"):
@@ -3370,6 +3380,10 @@ class NativeAdapter:
         scanned = 0
         for rel, real in source:
             if grx is not None and not _glob_match(grx, rel):
+                continue
+            # a folder search never prints a secret file's lines: naming the file asks first (code_policy)
+            if not isfile and (code_policy.secret_path(rel) or code_policy.secret_name(os.path.basename(real))):
+                stats["secret"] = stats.get("secret", 0) + 1
                 continue
             try:
                 fd = os.open(real, flags)

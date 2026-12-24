@@ -47,7 +47,7 @@
   let models = null, modelsAt = 0, modelsBusy = null;        // GET /api/models
   let connectorsOk = false;                                    // Connectors.load() has answered
   const envBySid = new Map();                                  // Code session id -> { agent, label, model }
-  let code = { sid: null, project: "", protection: null };    // the last "shiel:codestate"
+  let code = { sid: null, project: "", protection: null, model: "" };    // the last "shiel:codestate"
 
   function loadModels(force) {
     if (modelsBusy) return modelsBusy;
@@ -119,20 +119,31 @@
     return { key: "model", label: "Model", value: thisMachine(), state: "here", note: m.name || "" };
   }
 
-  // Code: which agent, and so where the model is
-  const LOCAL_AGENTS = new Set(["native", "qwen", "qwen-acp", "opencode"]);
+  // Code: which agent, and which of its models, so where that model runs
+  const LOCAL_AGENTS = new Set(["native", "qwen", "qwen-acp", "opencode"]);   // agents that use Shiel's own model list
+  function codeModel(name, id) {
+    const bare = id.replace(/-unfiltered$/, "");
+    const m = id && models?.models.find((x) => x.id === id || x.id === bare);
+    if (m && m.remote) return { key: "model", label: "Model", value: m.provider || "Its provider", state: "outside",
+      note: `${m.name || m.id}: your prompts and the code it reads are sent to ${m.provider || "the provider"}` };
+    if (m && m.engine === "external") return { key: "model", label: "Model", value: "Another server", state: "unknown", note: "Shiel can't tell if it runs on this computer" };
+    if (m) return { key: "model", label: "Model", value: thisMachine(), state: "here", note: m.name || m.id };
+    // Claude Code's own model names aren't in Shiel's list: they are Anthropic's
+    if (name === "claude") return { key: "model", label: "Model", value: "Anthropic", state: "outside", note: "Claude Code sends your prompts and the code it reads to Anthropic" };
+    if (!id) return { key: "model", label: "Model", value: "Set when the session starts", state: null, note: "" };
+    return { key: "model", label: "Model", value: "Unknown", state: "unknown", note: `Couldn't check where ${id} runs` };
+  }
   function codeRows() {
     const env = envBySid.get(code.sid) || null;
     const name = env?.agent || (!code.sid ? localStorage.getItem("code.agent") || "" : "");
     const label = env?.label || "";
     const rows = [];
     rows.push({ key: "agent", label: "Agent", value: label || name || "Set when the session starts", state: null, note: "" });
-    if (name === "claude") rows.push({ key: "model", label: "Model", value: "Anthropic", state: "outside", note: "Claude Code sends your prompts and the code it reads to Anthropic" });
-    else if (LOCAL_AGENTS.has(name)) rows.push({ key: "model", label: "Model", value: thisMachine(), state: "here", note: env?.model || "" });
+    if (name === "claude" || LOCAL_AGENTS.has(name)) rows.push(codeModel(name, code.model || env?.model || ""));
     else rows.push({ key: "model", label: "Model", value: "Unknown", state: "unknown", note: name ? "Shiel can't tell where this agent's model runs" : "" });
     rows.push(webRow("code"), connectorRow());
     const pr = code.protection;
-    if (code.sid && pr) rows.push({ key: "sandbox", label: "Sandbox", value: pr.on ? "Protected" : "Not protected", state: null,
+    if (code.sid && pr) rows.push({ key: "sandbox", label: "Sandbox", value: pr.on ? "Protected" : "Not sandboxed", state: null,
       note: pr.on ? "Commands run in a sandbox that limits what they can reach" : "Only approval prompts limit what this agent can reach" });
     else if (!code.sid) rows.push({ key: "sandbox", label: "Sandbox", value: "Set when the session starts", state: null, note: "" });
     return rows;
@@ -301,7 +312,8 @@
   addEventListener("shiel:codestate", (e) => {
     const d = e.detail || {};
     const changed = d.sid !== code.sid;
-    code = { sid: d.sid || null, project: d.project || "", protection: d.protection || null };
+    code = { sid: d.sid || null, project: d.project || "", protection: d.protection || null, model: d.model || "" };
+    if (!models) loadModels().then(paintAll);
     if (changed && code.sid && !envBySid.has(code.sid)) loadEnv(code.sid, code.project).then(paintAll);
     paintAll();
   });

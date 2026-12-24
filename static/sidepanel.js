@@ -112,7 +112,7 @@
     if (m === "chat") return subject.chat ? m : null;
     // The desktop terminal is useful even before a Code session exists.
     if (m === "code") return subject.code || body.classList.contains("shiel-desktop") ? m : null;
-    if (m === "image") return wide.matches && body.dataset.imgSection === "create" ? m : null;
+    if (m === "image") return wide.matches && body.dataset.imgSection === "create" && !body.dataset.imgNoModel ? m : null;
     return null;
   };
   const BACKGROUND = [$(".topbar"), els.drawer, $(".main")];   // made inert behind the phone card
@@ -427,7 +427,7 @@
   // the mode or page changed (app.js sets body[data-mode] and body[data-page]), Image mode switched section
   // (image.js sets body[data-img-section]), the open chat / session appeared or went away, or the window
   // crossed 861px
-  new MutationObserver(sync).observe(body, { attributes: true, attributeFilter: ["data-mode", "data-page", "data-img-section", "data-code-warn"] });
+  new MutationObserver(sync).observe(body, { attributes: true, attributeFilter: ["data-mode", "data-page", "data-img-section", "data-img-no-model", "data-code-warn"] });
   wide.addEventListener("change", sync);
   window.addEventListener("modechange", sync);
   window.addEventListener("imagesection", sync);
