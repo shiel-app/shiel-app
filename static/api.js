@@ -35,24 +35,14 @@
   window.nav = nav;
 })();
 
-// This browser's saved state used "qwen." keys before the app was named Shiel: move them over once.
-(() => {
-  try {
-    for (const k of Object.keys(localStorage)) {
-      if (!k.startsWith("qwen.")) continue;
-      const to = "shiel." + k.slice(5);
-      if (localStorage.getItem(to) == null) localStorage.setItem(to, localStorage.getItem(k));
-      localStorage.removeItem(k);
-    }
-  } catch {}
-})();
-
 // Talks to the server: settings and chats per account, file uploads.
 // Keeps a small local copy so the page opens instantly and still shows chats offline.
 (() => {
   "use strict";
 
   const CACHE = "shiel.cache.v2";
+  // chats and unsent text are stored per account (account.js)
+  const acct = (name) => window.Account?.key(name) || name;
   const OLD_SETTINGS = "shiel.settings.v1";
 
   const DEFAULT_SETTINGS = {
@@ -213,12 +203,21 @@
   }
 
   // ------------------------------------------------------------ local cache
-  function readCache() { try { return JSON.parse(localStorage.getItem(CACHE)) || {}; } catch { return {}; } }
+  function readCache() { try { return JSON.parse(localStorage.getItem(acct(CACHE))) || {}; } catch { return {}; } }
+  let expired = false;   // signed out: no chats are written back to this device
   function writeCache(part) {
+    if (expired) return;
     const c = { ...readCache(), ...part };
-    try { localStorage.setItem(CACHE, JSON.stringify(c)); }
-    catch { try { delete c.docs; localStorage.setItem(CACHE, JSON.stringify(c)); } catch {} }
+    try { localStorage.setItem(acct(CACHE), JSON.stringify(c)); }
+    catch { try { delete c.docs; localStorage.setItem(acct(CACHE), JSON.stringify(c)); } catch {} }
+    const theme = part.settings?.display?.theme;   // for the sign-in page, which doesn't know the account
+    if (theme && acct(CACHE) !== CACHE) { try { localStorage.setItem(CACHE, JSON.stringify({ settings: { display: { theme } } })); } catch {} }
   }
+  // the session ended: the chats leave this device; unsent text stays, under its account
+  addEventListener("shiel:signedout", () => {
+    expired = true;
+    try { localStorage.removeItem(acct(CACHE)); } catch {}
+  });
 
   // ------------------------------------------------------------ chats
   const TRANSIENT = ["thinkingOpen", "reconnecting", "thinkingLive", "seen", "_local", "cancelRequested"];
@@ -302,7 +301,7 @@
   const OLD_CHATS = "shiel.chats.v1";
   async function importLocalChats(onProgress) {
     let old;
-    try { old = JSON.parse(localStorage.getItem(OLD_CHATS)); } catch { return 0; }
+    try { old = JSON.parse(localStorage.getItem(acct(OLD_CHATS))); } catch { return 0; }
     if (!Array.isArray(old) || !old.length) return 0;
     let done = 0;
     const failed = [];
@@ -341,8 +340,8 @@
     }
     // Only chats confirmed on the server leave this browser; the rest stay for the next visit.
     try {
-      if (failed.length) localStorage.setItem(OLD_CHATS, JSON.stringify(failed));
-      else localStorage.removeItem(OLD_CHATS);
+      if (failed.length) localStorage.setItem(acct(OLD_CHATS), JSON.stringify(failed));
+      else localStorage.removeItem(acct(OLD_CHATS));
     } catch {}
     return done;
   }
@@ -355,13 +354,13 @@
 
   // Sign-out: removes this account's data from the device (chat cache, settings, drafts, queues, Code and
   // image state). Only the theme survives, so the login page keeps its look.
-  const LOCAL_KEYS = ["shiel.chatDrafts.v1", "shiel.chatQueues.v1", "shiel.codeDrafts.v1", "shiel.codeQueues.v1",
-                      "shiel.image.v1", "code.project", "code.prefs"];
+  const LOCAL_KEYS = ["shiel.chatDrafts.v1", "shiel.chatQueues.v1", "shiel.chatOutbox.v1", "shiel.codeDrafts.v1",
+                      "shiel.codeQueues.v1", "shiel.chats.v1", "shiel.image.v1", "code.project", "code.prefs", "code.collapsed"];
   function wipeLocal() {
     let theme;
     try { theme = readCache().settings?.display?.theme; } catch {}
-    try { localStorage.removeItem(CACHE); } catch {}
-    for (const k of LOCAL_KEYS) { try { localStorage.removeItem(k); } catch {} }
+    try { localStorage.removeItem(acct(CACHE)); } catch {}
+    for (const k of LOCAL_KEYS) { try { localStorage.removeItem(acct(k)); localStorage.removeItem(k); } catch {} }
     if (theme) { try { localStorage.setItem(CACHE, JSON.stringify({ settings: { display: { theme } } })); } catch {} }
   }
 

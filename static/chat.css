@@ -1022,7 +1022,8 @@
 .att.busy img { opacity: .55; }
 .att.failed.document { background: var(--danger-soft); }
 .att.failed :is(.att-meta, .att-ico) { color: var(--danger); }
-.att.failed:not(.document) img { box-shadow: 0 0 0 1.5px var(--danger); }
+.att.failed.document { height: auto; min-height: 3.5rem; max-width: 18rem; padding-block: .375rem; }
+.att.failed .att-meta { white-space: normal; }
 .att-ico {
   display: grid; place-items: center; flex: none;
   width: 2.25rem; height: 2.25rem; border-radius: var(--r-ctl);

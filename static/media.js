@@ -277,8 +277,9 @@
 
   // One attachment as shown in the composer (a = {state, kind, name, preview, file, error}).
   function attachmentChip(a, onRemove) {
-    const c = el("div", `att ${a.kind}${a.state === "error" ? " failed" : ""}${a.state === "uploading" ? " busy" : ""}`);
-    if (a.kind === "image" || a.kind === "video") {
+    const failed = a.state === "error";   // any kind shows as a named row with the reason
+    const c = el("div", `att ${failed ? "document failed" : a.kind}${a.state === "uploading" ? " busy" : ""}`);
+    if (!failed && (a.kind === "image" || a.kind === "video")) {
       const im = el("img"); im.alt = ""; im.src = a.preview || (a.file ? window.Api.fileUrl(a.file.id) : "");
       c.append(im);
       if (a.kind === "video") { const p = el("span", "play-ico small"); p.setAttribute("aria-hidden", "true"); c.append(p); if (a.duration) c.append(el("span", "vdur", fmtT(a.duration))); }
@@ -288,7 +289,6 @@
       t.append(el("span", "att-name", a.name), el("span", "att-meta", a.state === "error" ? a.error : a.state === "uploading" ? (a.progress || "Uploading…") : docMeta(a.file || {})));
       c.append(i, t);
     }
-    if (a.state === "error" && a.kind !== "document") c.title = a.error;
     if (a.state === "uploading") c.append(el("span", "att-spin"));
     const x = el("button", "att-x"); x.type = "button"; x.innerHTML = ICON.x; x.setAttribute("aria-label", `Remove ${a.name}`); x.dataset.tooltip = "Remove";
     x.onclick = onRemove;

@@ -83,6 +83,10 @@
   const queues = new Map();      // chatId -> [{id, text, files}]
   const queuePaused = new Set(); // chatIds whose queue is paused after stop/error
   const pendingSteers = new Map(); // chatId -> {id, text, files} waiting for active step boundary
+  const restoredQueues = new Set(); // chatIds whose queue came from storage and hasn't been looked at yet
+  const OUTBOX_KEY = "shiel.chatOutbox.v1";   // messages the server hasn't taken (see "unsent messages")
+  const sending = new Set();     // ids of user messages whose request is out right now
+  const acct = (name) => window.Account?.key(name) || name;   // stored per account (account.js)
   const followers = new Map();   // assistant message -> follower state
   const openSteps = new Set();   // step ids the user expanded
   let loraAvailable = false;
@@ -936,6 +940,7 @@
       Object.assign(local, serverDoc, { _loaded: true });
     } else docs.set(serverDoc.id, Object.assign(serverDoc, { _loaded: true }));
     const c = docs.get(serverDoc.id);
+    restoreUnsent(c, true);
     upsertMeta(c);
     return c;
   }
@@ -966,7 +971,8 @@
     chatSel.clear();
     for (const { id } of cs) {
       try { await window.Api.deleteChat(id); }
-      catch (e) { toast(e.message, { error: true }); break; }
+      catch (e) { if (!(e.status === 404 && readOutbox()[id])) { toast(e.message, { error: true }); break; } }   // never sent: nothing to delete
+      forgetUnsent(id);
       list = list.filter((x) => x.id !== id);
       docs.delete(id);
       queues.delete(id); queuePaused.delete(id); pendingSteers.delete(id);
@@ -982,6 +988,7 @@
   function chatGone(chat) {
     const id = chat.id;
     toast("This chat was deleted on another device.");
+    forgetUnsent(id);
     list = list.filter((x) => x.id !== id);
     docs.delete(id);
     queues.delete(id); queuePaused.delete(id); pendingSteers.delete(id);
@@ -1009,10 +1016,13 @@
         const server = await window.Api.listChats();
         const ids = new Set(server.map((c) => c.id));
         // chats only this page knows about (not saved yet) stay
-        const localOnly = list.filter((c) => !ids.has(c.id) && current?.id === c.id && !current.rev);
+        const out = readOutbox();
+        const neverSent = (id) => !!out[id] && !out[id].rev;
+        const localOnly = list.filter((c) => !ids.has(c.id) && (neverSent(c.id) || (current?.id === c.id && !current.rev)));
         list = [...server, ...localOnly];
         if (!listLoaded) { listLoaded = true; updateGreeting(); }
-        for (const id of [...docs.keys()]) if (!ids.has(id) && !(current?.id === id && !current.rev)) docs.delete(id);
+        for (const id of [...docs.keys()]) if (!ids.has(id) && !neverSent(id) && !(current?.id === id && !current.rev)) docs.delete(id);
+        for (const id of Object.keys(out)) if (out[id].rev && !ids.has(id)) forgetUnsent(id);   // deleted elsewhere
         // pull chats that changed elsewhere
         for (const meta of server) {
           const d = docs.get(meta.id);
@@ -1026,7 +1036,7 @@
         }
         if (current && current.rev && !ids.has(current.id)) { toast("This chat was deleted on another device."); dropDraft(current.id); newChat(); }
         // drafts of chats deleted elsewhere go too (the open one may not be saved yet)
-        clearDrafts(Object.keys(drafts).filter((k) => k !== "new" && k !== current?.id && !ids.has(k)));
+        clearDrafts(Object.keys(drafts).filter((k) => k !== "new" && k !== current?.id && !ids.has(k) && !neverSent(k)));
         // the server names a new chat after its first reply: show that name in the tab too
         const named = current && server.find((c) => c.id === current.id);
         if (named?.title && current.autoTitle && named.title !== current.title) {
@@ -1052,6 +1062,7 @@
       if (location.hash !== "#c=" + id) return;
       current = d;
       followMode(d);
+      settleQueue(d);
       document.title = "Shiel";
       renderThread(); renderList(); updateBusy(); scrollToBottom(true);
       followAll(d);
@@ -1154,7 +1165,12 @@
   // Only a person-visible change says so: { live: Set of the message ids that existed before this turn } when a
   // send or regenerate adds messages (they enter with "item", the greeting leaves), { greet: true } when "New
   // chat" brings the greeting back.
+  let drawn = null;   // the chat the thread was last drawn for
   function renderThread({ live, greet } = {}) {
+    // the same chat drawn again (the server's copy came in): a reader who scrolled up stays where they are
+    const keep = current?.id && drawn === current.id && !stick && !live ? els.thread.scrollTop : null;
+    const redraw = !!current?.id && drawn === current.id;
+    drawn = current?.id || null;
     els.messages.innerHTML = "";
     const msgs = current?.messages || [];
     const lag = showGreeting(!(msgs.length > 0 || !!current?._loading || !!current?._error), !!(live || greet));
@@ -1169,6 +1185,8 @@
       window.Anim.stagger(fresh, "item", { each: .06, delay: lag });
     }
     paintControls();
+    if (keep != null) els.thread.scrollTop = keep;
+    else if (redraw && !live) scrollToBottom();
   }
 
   // Shows or hides the empty-chat greeting. Animated only when `fx`: the greeting fades out as the first message
@@ -1820,6 +1838,7 @@
   // The floating "Jump to latest" button (JumpLatest, defined near the top of this file; Code uses it too).
   const jumpBtn = JumpLatest.attach(els.thread, { onJump: () => { stick = true; } });
   function scrollToBottom(force) {
+    if (force) stick = true;
     if (force || stick) els.thread.scrollTop = els.thread.scrollHeight;
     if (force) jumpBtn.reset();
     else if (!stick) jumpBtn.fresh();   // output arrived while the reader is up the page
@@ -1842,11 +1861,12 @@
   }
   function loadQueues() {
     try {
-      const raw = JSON.parse(localStorage.getItem(QUEUE_KEY) || "{}");
+      const raw = JSON.parse(localStorage.getItem(acct(QUEUE_KEY)) || "{}");
       if (!raw || typeof raw !== "object") return;
       for (const [cid, arr] of Object.entries(raw)) {
         if (Array.isArray(arr) && arr.length) {
           queues.set(cid, arr.filter((x) => x && (typeof x.text === "string" || Array.isArray(x.files))));
+          restoredQueues.add(cid);
         }
       }
     } catch {}
@@ -1855,9 +1875,78 @@
     try {
       const out = {};
       for (const [cid, arr] of queues.entries()) if (arr.length) out[cid] = arr;
-      if (Object.keys(out).length) localStorage.setItem(QUEUE_KEY, JSON.stringify(out));
-      else localStorage.removeItem(QUEUE_KEY);
+      // a message waiting to steer is queued too, so a reload doesn't lose it
+      for (const [cid, item] of pendingSteers.entries()) out[cid] = [item, ...(out[cid] || [])];
+      if (Object.keys(out).length) localStorage.setItem(acct(QUEUE_KEY), JSON.stringify(out));
+      else localStorage.removeItem(acct(QUEUE_KEY));
     } catch {}
+  }
+  // A queue found in storage, once its chat is loaded: while the reply is still being written it goes on as
+  // before (follow() sends the next one); otherwise it waits, paused, for Resume. Nothing is sent by itself.
+  function settleQueue(chat) {
+    if (!restoredQueues.delete(chat.id)) return;
+    if (!chatBusy(chat) && queueOf(chat).length) queuePaused.add(chat.id);
+  }
+
+  // ---------------------------------------------------------------- unsent messages
+  // A message is written here before it is sent and removed once the server has it, so a lost connection,
+  // an ended session or a reload keeps it: localStorage OUTBOX_KEY (per account),
+  // { [chat id]: { rev, chat: {id, title, autoTitle, created, profile, model}, turns: [{user, aid}] } }.
+  // It shows as "Not sent" with Try again. rev 0: the chat itself never reached the server.
+  const NOT_SENT = "Not sent. Press Try again to send it.";
+  function readOutbox() {
+    try { const o = JSON.parse(localStorage.getItem(acct(OUTBOX_KEY)) || "{}"); return o && typeof o === "object" ? o : {}; } catch { return {}; }
+  }
+  function editOutbox(fn) {
+    const o = readOutbox();
+    fn(o);
+    try {
+      if (Object.keys(o).length) localStorage.setItem(acct(OUTBOX_KEY), JSON.stringify(o));
+      else localStorage.removeItem(acct(OUTBOX_KEY));
+    } catch {}   // storage full or off: the message still lives in this page
+  }
+  const inOutbox = (cid, uidv) => !!readOutbox()[cid]?.turns.some((t) => t.user.id === uidv);
+  function keepUnsent(chat, user, aid) {
+    editOutbox((o) => {
+      const e = o[chat.id] || { turns: [] };
+      e.rev = chat.rev || 0;
+      e.chat = { id: chat.id, title: chat.title, autoTitle: chat.autoTitle, created: chat.created, profile: chat.profile, model: chat.model };
+      e.turns = [...e.turns.filter((t) => t.user.id !== user.id), { user, aid }];
+      o[chat.id] = e;
+    });
+  }
+  // Without ids: everything kept for the chat.
+  function forgetUnsent(cid, ids) {
+    editOutbox((o) => {
+      if (!o[cid]) return;
+      o[cid].turns = ids ? o[cid].turns.filter((t) => !ids.includes(t.user.id)) : [];
+      if (!o[cid].turns.length) delete o[cid];
+    });
+  }
+  // The server's copy holds this message (this version of it).
+  const serverHas = (doc, u) => !!doc?.messages?.some((x) => x.id === u.id && (x.n || 1) === (u.n || 1));
+  // Puts a chat's unsent messages back at its end. fromServer: doc is the server's copy, so one it already
+  // holds is done with.
+  function restoreUnsent(doc, fromServer) {
+    for (const t of readOutbox()[doc.id]?.turns || []) {
+      if (sending.has(t.user.id)) continue;
+      if (fromServer && serverHas(doc, t.user)) { forgetUnsent(doc.id, [t.user.id]); continue; }
+      const i = doc.messages.findIndex((x) => x.id === t.user.id);
+      if (i >= 0 && doc.messages[i + 1]?.unsent && serverHas(doc, t.user)) continue;   // already shown
+      doc.messages.splice(i < 0 ? doc.messages.length : i, doc.messages.length, structuredClone(t.user),
+        { id: t.aid, role: "assistant", content: "", reasoning: "", streaming: false, unsent: true, error: NOT_SENT });
+    }
+  }
+  // At start: chats that never reached the server come back to the list, and cached ones show what's unsent.
+  function seedUnsent() {
+    for (const [id, e] of Object.entries(readOutbox())) {
+      let d = docs.get(id);
+      if (!d && !e.rev) docs.set(id, d = { ...e.chat, messages: [] });
+      if (!d) continue;
+      if (!e.rev) Object.assign(d, { rev: 0, _loaded: true });   // nothing to fetch; refreshList takes the server's if it has it
+      restoreUnsent(d, false);
+      if (!list.some((c) => c.id === id)) upsertMeta({ ...d, updated: d.updated || e.chat.created });
+    }
   }
 
   // ---------------------------------------------------------------- composer drafts
@@ -1877,13 +1966,13 @@
     return Object.fromEntries(keep.slice(0, DRAFT_MAX));
   }
   function loadDrafts() {
-    try { drafts = pruneDrafts(JSON.parse(localStorage.getItem(DRAFT_KEY) || "{}"), Date.now()); } catch { drafts = {}; }
+    try { drafts = pruneDrafts(JSON.parse(localStorage.getItem(acct(DRAFT_KEY)) || "{}"), Date.now()); } catch { drafts = {}; }
   }
   function storeDrafts() {
     drafts = pruneDrafts(drafts, Date.now());
     try {
-      if (Object.keys(drafts).length) localStorage.setItem(DRAFT_KEY, JSON.stringify(drafts));
-      else localStorage.removeItem(DRAFT_KEY);
+      if (Object.keys(drafts).length) localStorage.setItem(acct(DRAFT_KEY), JSON.stringify(drafts));
+      else localStorage.removeItem(acct(DRAFT_KEY));
     } catch {}   // storage full or off: the draft still lives in this page
   }
   const attachmentRef = (a) => (a.kind === "video"
@@ -1928,7 +2017,7 @@
   function wipeDrafts() {
     clearTimeout(saveDraft.t);
     drafts = {}; draftSlot = null;
-    try { localStorage.removeItem(DRAFT_KEY); } catch {}
+    try { localStorage.removeItem(acct(DRAFT_KEY)); } catch {}
   }
   // Signing out: this device keeps nothing of the account (cache, queued messages, drafts, Code and image state).
   function wipeLocal() {
@@ -1941,7 +2030,7 @@
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") saveDraft(); });
   // another tab changed a draft: its row's label follows, and so does this composer while it isn't in use
   addEventListener("storage", (e) => {
-    if (e.key !== DRAFT_KEY && e.key !== null) return;
+    if (e.key !== acct(DRAFT_KEY) && e.key !== null) return;
     const before = draftSlot && drafts[draftSlot];
     loadDrafts();
     renderList();
@@ -2271,8 +2360,11 @@
   }
 
   async function dispatchMessage(chat, item, { silentConflict = false } = {}) {
+    const msg = { id: uid(), role: "user", text: item.text || "", files: item.files || [], ...(item.quick ? { quick: item.quick } : {}) };
     await reply(chat, (c) => {
-      c.messages.push({ id: uid(), role: "user", text: item.text || "", files: item.files || [], ...(item.quick ? { quick: item.quick } : {}) });
+      const i = c.messages.findIndex((x) => x.id === msg.id);
+      if (i >= 0) c.messages.splice(i);   // run again on a newer copy: once, never twice
+      c.messages.push(msg);
       return newAssistant(c);
     }, { silentConflict });
   }
@@ -2309,6 +2401,7 @@
       return;
     }
     pendingSteers.set(chat.id, item);
+    saveQueues();
     if (current === chat) renderQueue();
     if (!m.jobId) {
       m.steerRequested = true;
@@ -2320,6 +2413,13 @@
   }
 
   async function submit({ mode: overrideMode = null, quick = null } = {}) {
+    const bad = pending.filter((a) => a.state === "error");
+    if (bad.length) {   // never drop a file without saying so
+      const what = bad.length === 1 ? `"${bad[0].name}"` : `${bad.length} files`;
+      if (!hasDraft()) { toast(`${what} didn't upload. Remove ${bad.length === 1 ? "it" : "them"} or attach again.`, { error: true }); return; }
+      if (pending.some((a) => a.state === "uploading")) { toast("Wait for the attachments to finish uploading."); return; }
+      if (!await Dialog.confirm(`${what} didn't upload. Send without ${bad.length === 1 ? "it" : "them"}?`, { ok: "Send" })) return;
+    }
     if (!hasDraft()) {
       if (chatBusy(current) && !overrideMode) stop(lastMsg(current));
       return;
@@ -2352,7 +2452,20 @@
   // If another device changed the chat meanwhile, prepare runs again on the newer copy.
   async function reply(chat, prepare, { silentConflict = false } = {}) {
     const known = new Set(chat.messages.map((x) => x.id));
+    const before = new Set(chat.messages);
     let m = prepare(chat);
+    // the message this reply answers, kept until the server has it: a new or edited one, or one still unsent
+    let u = chat.messages[chat.messages.indexOf(m) - 1];
+    if (u?.role !== "user" || (before.has(u) && !inOutbox(chat.id, u.id))) u = null;
+    if (u) { keepUnsent(chat, u, m.id); sending.add(u.id); }
+    // an earlier one that never got through goes along as history now
+    for (const x of chat.messages) if (x !== m && x.unsent) { delete x.unsent; x.error = "This message didn't get a reply."; }
+    const failed = (error, detail = "") => {
+      m.streaming = false;
+      m.error = u ? `Not sent. ${error}` : error;
+      m.errorDetail = detail;
+      if (u) { m.unsent = true; sending.delete(u.id); keepUnsent(chat, u, m.id); }
+    };
     delete chat.archived;     // a reply brings an archived chat back to the sidebar
     chat.updated = Date.now();
     upsertMeta(chat);
@@ -2364,16 +2477,35 @@
         m._startPromise = startP;
         const r = await startP;
         delete m._startPromise;
-        if (r.gone) { chatGone(chat); return; }
+        if (r.gone) {
+          if (u) sending.delete(u.id);
+          chatGone(chat);
+          if (u && !hasDraft()) restoreDraft(u);   // the chat is gone, the message isn't
+          return;
+        }
         if (r.conflict) {
+          // the server took it after all (its answer was lost): show that, don't send it again
+          if (u && serverHas(r.conflict, u)) {
+            const i = r.conflict.messages.findIndex((x) => x.id === u.id);
+            if (r.conflict.messages[i + 1]?.jobId) {
+              sending.delete(u.id); forgetUnsent(chat.id, [u.id]);
+              adopt(r.conflict);
+              if (current === chat) { renderThread(); updateBusy(); }
+              renderList(); followAll(chat);
+              return;
+            }
+          }
           adopt(r.conflict);
           if (!silentConflict) toast("This chat changed on another device; your message was added to the latest version.");
           m = prepare(chat);
+          if (u) { u = chat.messages[chat.messages.indexOf(m) - 1]; keepUnsent(chat, u, m.id); }
           delete chat.archived;
           if (current === chat) renderThread();
           continue;
         }
         m.jobId = r.id;
+        if (u) sending.delete(u.id);
+        forgetUnsent(chat.id, chat.messages.filter((x) => x.role === "user").map((x) => x.id));
         if (r.mode) m.mode = r.mode; else delete m.mode;
         refreshNext.delete(chat.id);
         if (r.profile) chat.profile = r.profile;
@@ -2391,22 +2523,22 @@
         return;
       } catch (err) {
         delete m._startPromise;
-        m.streaming = false;
         // a refusal with its own plain sentence (400s) is shown as written; network and 5xx failures
         // ("Failed to fetch", "HTTP 502") are not sentences a person can act on
         const plain = err.signedOut || (err.status >= 400 && err.status < 500 && err.message && !/^HTTP \d|^The server returned/.test(err.message));
-        m.error = plain || /^This chat keeps changing/.test(err.message || "") ? err.message
-          : "Shiel isn't responding. Close and reopen the app, then press Try again.";
-        m.errorDetail = m.error === err.message ? "" : String(err.message || "");
+        const text = plain || /^This chat keeps changing/.test(err.message || "") ? err.message
+          : "Shiel couldn't be reached. Check the connection, then press Try again.";
+        failed(text, text === err.message ? "" : String(err.message || ""));
         if (err.signedOut) noteSignedOut();
         if (queueOf(chat).length && S().defaults?.pauseQueueOnStop !== false) queuePaused.add(chat.id);
+        saveCache();
         paintMsg(chat, m, true);
         if (current === chat) updateBusy();
         refreshConfig();
         return;
       }
     }
-    m.streaming = false; m.error = "This chat keeps changing on another device. Try again.";
+    failed("This chat keeps changing on another device. Try again.");
     paintMsg(chat, m, true);
     if (current === chat) updateBusy();
   }
@@ -2424,7 +2556,7 @@
           m.alts = [...(m.alts || []), snap];
           m.n = Math.max(...m.alts.map((x) => x.n)) + 1;
         }
-        for (const k of ["content", "reasoning", "steps", "thinkMs", "tps", "stopped", "steered", "error", "jobId", "truncated", "thinkingOpen", "model"]) delete m[k];
+        for (const k of ["content", "reasoning", "steps", "thinkMs", "tps", "stopped", "steered", "error", "errorDetail", "unsent", "jobId", "truncated", "thinkingOpen", "model"]) delete m[k];
         Object.assign(m, { content: "", reasoning: "", streaming: true, lora: loraAvailable && chatProfile(chat).lora > 0 });
         return m;
       }
@@ -2545,8 +2677,11 @@
     const idx = chat.messages.indexOf(m);
     const node = els.messages.children[idx];
     if (!node) return;
+    // a full repaint empties the message for a moment, which would pull a reader who scrolled up to its top
+    const keep = !stick ? els.thread.scrollTop : null;
     if (full || !node._parts) fillAssistant(node, m, idx === chat.messages.length - 1);
     else updateAssistant(node, m, idx === chat.messages.length - 1);
+    if (keep != null) els.thread.scrollTop = keep;
     scrollToBottom();
   }
 
@@ -2692,6 +2827,7 @@
       } else if (pendingSteers.has(chat.id)) {
         const steerItem = pendingSteers.get(chat.id);
         pendingSteers.delete(chat.id);
+        saveQueues();
         if (current === chat) renderQueue();
         dispatchMessage(chat, steerItem, { silentConflict: true });
       } else if (queueOf(chat).length) {
@@ -3587,6 +3723,8 @@
       await window.Api.deleteAllChats();
       list = []; docs.clear(); saveCache();
       wipeDrafts();
+      queues.clear(); saveQueues();
+      editOutbox((o) => { for (const id of Object.keys(o)) delete o[id]; });
       newChat();
     },
     wipeLocal,
@@ -3604,6 +3742,7 @@
     const cache = window.Api.readCache();
     list = Array.isArray(cache.list) ? cache.list : [];
     for (const [id, d] of Object.entries(cache.docs || {})) docs.set(id, d);
+    seedUnsent();
     renderList();
     route();
     if (!draftSlot) loadDraft(current?.id || "new");   // route() opened no chat: the new-chat composer's draft
