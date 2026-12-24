@@ -1,30 +1,33 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/shiel-app/shiel-app/main/docs/assets/shiel-banner.svg" alt="Shiel: a private, self-hosted AI workspace. Chat, images and code, on hardware you own." width="100%">
+  <picture>
+    <source media="(max-width: 767px)" srcset="https://raw.githubusercontent.com/shiel-app/shiel-app/main/docs/assets/shiel-banner-phone.svg">
+    <img src="https://raw.githubusercontent.com/shiel-app/shiel-app/main/docs/assets/shiel-banner.svg" alt="Shiel: a lightweight agentic workspace. Chat, code and images with open models, on a computer you own." width="100%">
+  </picture>
 </p>
 
 > **shiel** /ʃiːl/ *noun · Scots*: shelter, refuge, protection.
 
 # Shiel
 
-**An AI workspace that lives on your own hardware.** Chat, image generation and a coding agent in one
-installable app, running a local model on a computer you own and shared with the few people you choose. Your
-conversations stay on your machine; only the web searches, pages and connectors you use reach the internet.
+**A lightweight agentic workspace.** Chat, code and images with open models, on a computer you own. With a local
+model, your chats and files stay on the computer that runs Shiel. Web search (on by default), connectors,
+notifications, downloads, update checks and any cloud model or agent you add use the internet.
+([Full list](https://docs.shiel.app/security/#what-leaves))
 
 <p>
-  <a href="https://github.com/shiel-app/shiel-app"><b>Get Shiel →</b></a> ·
+  <a href="https://github.com/shiel-app/shiel-app"><b>Get Shiel</b></a> ·
   <a href="https://shiel.app">shiel.app</a> ·
   <a href="https://docs.shiel.app">docs.shiel.app</a> ·
-  <a href="https://github.com/shiel-app/shiel-app#quick-start">Quick start</a> ·
-  <a href="https://docs.shiel.app">Linux guide</a>
+  <a href="https://github.com/shiel-app/shiel-app#quick-start">Quick start</a>
 </p>
 
 ## Why Shiel
 
-- 🔒 **Private by default.** The model, your chats and your files never leave your machine.
-- ⚡ **One-click setup.** Shiel checks your hardware, picks a model that fits, downloads it and opens in chat.
-- 🧰 **Chat, Image and Code, together.** One app, one set of accounts, one consistent interface.
-- 👥 **Made for a small group.** Everyone gets their own chats, memories, connectors, gallery and API key.
-- 🪶 **Plain and small.** A Python server and plain HTML, CSS and JavaScript. No build step, no framework.
+- **Private by default.** A local model runs on your computer, and your chats and files stay there with it.
+- **One click to set up.** Shiel checks your hardware, picks a model that fits, downloads it and opens in chat.
+- **Chat, Image and Code together.** One app and one set of accounts.
+- **For a small group.** Each person gets their own chats, memories, connectors, gallery and API key.
+- **Small on purpose.** A Python server and plain HTML, CSS and JavaScript. No build step, no framework.
 
 <details>
 <summary><b>What's inside</b></summary>
@@ -35,7 +38,7 @@ conversations stay on your machine; only the web searches, pages and connectors 
 |---|---|
 | **Chat** | Replies that keep running when the tab closes, web search, profiles with memories you approve, MCP servers, skills and Claude plugins per account |
 | **Image** | A render queue and gallery on Draw Things (macOS) or ComfyUI, with Civitai LoRAs |
-| **Code** | A coding agent in your browser, sandboxed per session, with Qwen Code and other ACP agents |
+| **Code** | The built-in Shiel Code agent or Claude Code; Qwen Code and other ACP agents are experimental. Commands run in a sandbox on macOS, and on Linux once you [install bubblewrap](https://docs.shiel.app/code/#bubblewrap-on-linux) |
 | **Model API** | Use the same model from other coding agents, with a key per account |
 | **Desktop** | A light native app (Tauri v2) with offline access to your history |
 | **Import** | Bring chats over from Hermes Agent or Open WebUI |
@@ -54,13 +57,8 @@ No `sudo`, no Homebrew, no manual Python setup.
 curl -fsSL https://raw.githubusercontent.com/shiel-app/shiel-app/main/install.sh | bash
 ```
 
-On Windows (not supported yet, experimental), use PowerShell:
-
-```powershell
-irm https://raw.githubusercontent.com/shiel-app/shiel-app/main/install.ps1 | iex
-```
-
-Or download **Shiel Desktop** and click *Set up this computer*.
+Or download [**Shiel Desktop**](https://github.com/shiel-app/shiel-app/releases) for macOS, Debian or Ubuntu and click
+**Get started**. Installing the Linux `.deb` needs `sudo`. Windows 11 is coming in 0.1.x.
 
 </details>
 

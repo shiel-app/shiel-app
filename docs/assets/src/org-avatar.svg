@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<title>Shiel</title>
+<!-- Source. build.py writes ../org-avatar.png -->
+<defs>
+<linearGradient id="dawn" x1="0" y1="167.111" x2="0" y2="806" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#56A3FB"/><stop offset="0.12" stop-color="#73ABFD"/><stop offset="0.257" stop-color="#9FB8FA"/><stop offset="0.33" stop-color="#B5BEF7"/><stop offset="0.467" stop-color="#D6CAEB"/><stop offset="0.583" stop-color="#E9D0DE"/><stop offset="0.62" stop-color="#EFD2D9"/><stop offset="0.793" stop-color="#F9CDBE"/><stop offset="0.851" stop-color="#F7C7B3"/><stop offset="0.888" stop-color="#F5C3AB"/><stop offset="0.946" stop-color="#F1BCA0"/><stop offset="1" stop-color="#EBB495"/></linearGradient>
+<linearGradient id="shade" x1="262" y1="0" x2="762" y2="0" gradientUnits="userSpaceOnUse"><stop offset="0" stop-opacity=".07"/><stop offset=".27" stop-opacity="0"/><stop offset=".73" stop-opacity="0"/><stop offset="1" stop-opacity=".07"/></linearGradient>
+<linearGradient id="spill" x1="0" y1="806" x2="0" y2="1024" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#F1BCA0" stop-opacity=".42"/><stop offset=".45" stop-color="#E9D0DE" stop-opacity=".15"/><stop offset="1" stop-color="#D6CAEB" stop-opacity="0"/></linearGradient>
+<linearGradient id="floor" x1="-688" y1="0" x2="1712" y2="0" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".35" stop-color="#fff" stop-opacity=".13"/><stop offset=".65" stop-color="#fff" stop-opacity=".13"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+<filter id="glow" x="-288" y="-332.889" width="1600" height="1638.89" filterUnits="userSpaceOnUse"><feGaussianBlur stdDeviation="100"/></filter>
+<filter id="soft" x="-488" y="766" width="2000" height="407" filterUnits="userSpaceOnUse"><feGaussianBlur stdDeviation="15"/></filter>
+<clipPath id="frame"><rect width="1024" height="1024" rx="0"/></clipPath>
+<clipPath id="wall"><path d="M0 0H1024V806H0z"/></clipPath>
+<clipPath id="ground"><path d="M0 806H1024V1024H0z"/></clipPath>
+</defs>
+<g clip-path="url(#frame)">
+<rect width="1024" height="1024" fill="#0A0A0B"/>
+<g clip-path="url(#wall)"><path d="M262 806V417.111a250 250 0 0 1 500 0V806z" fill="url(#dawn)" filter="url(#glow)" opacity=".26"/></g>
+<g clip-path="url(#ground)"><path d="M262 806H762L1227 1133H-203z" fill="url(#spill)" filter="url(#soft)"/></g>
+<path d="M0 806H1024" stroke="url(#floor)" stroke-width="1"/>
+<path d="M262 806V417.111a250 250 0 0 1 500 0V806z" fill="url(#dawn)"/>
+<path d="M262 806V417.111a250 250 0 0 1 500 0V806z" fill="url(#shade)"/>
+</g>
+
+</svg>

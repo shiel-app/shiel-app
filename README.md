@@ -1,12 +1,15 @@
 <p align="center">
-  <img src="docs/assets/shiel-banner.svg" alt="Shiel: a private, self-hosted AI workspace. Chat, images and code, on hardware you own." width="100%">
+  <picture>
+    <source media="(max-width: 767px)" srcset="docs/assets/shiel-banner-phone.svg">
+    <img src="docs/assets/shiel-banner.svg" alt="Shiel: a lightweight agentic workspace. Chat, code and images with open models, on a computer you own." width="100%">
+  </picture>
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-1D4AF2?style=flat-square&labelColor=0A0A0B"></a>
-  <a href="https://github.com/shiel-app/shiel-app/releases"><img alt="Release" src="https://img.shields.io/github/v/release/shiel-app/shiel-app?include_prereleases&style=flat-square&labelColor=0A0A0B&color=1D4AF2"></a>
-  <img alt="Runs on macOS and Linux" src="https://img.shields.io/badge/runs%20on-macOS%20%C2%B7%20Linux-1D4AF2?style=flat-square&labelColor=0A0A0B">
-  <img alt="GPU: Apple Silicon, NVIDIA, AMD or none" src="https://img.shields.io/badge/GPU-Apple%20%C2%B7%20NVIDIA%20%C2%B7%20AMD%20%C2%B7%20none-1D4AF2?style=flat-square&labelColor=0A0A0B">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-F2F2F0?style=flat-square&labelColor=0A0A0B"></a>
+  <a href="https://github.com/shiel-app/shiel-app/releases"><img alt="Release" src="https://img.shields.io/github/v/release/shiel-app/shiel-app?include_prereleases&style=flat-square&labelColor=0A0A0B&color=F2F2F0"></a>
+  <img alt="Runs on macOS and Linux" src="https://img.shields.io/badge/runs%20on-macOS%20%C2%B7%20Linux-F2F2F0?style=flat-square&labelColor=0A0A0B">
+  <img alt="GPU: Apple Silicon, NVIDIA, AMD or none" src="https://img.shields.io/badge/GPU-Apple%20%C2%B7%20NVIDIA%20%C2%B7%20AMD%20%C2%B7%20none-F2F2F0?style=flat-square&labelColor=0A0A0B">
 </p>
 
 <p align="center">
@@ -20,8 +23,9 @@
 your phone through your own Tailscale or domain, and share it with people who each get their own account.
 
 <picture>
+  <source media="(max-width: 767px)" srcset="docs/assets/screenshot-chat-phone.png">
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-chat-dark.png">
-  <img alt="Shiel's chat screen: past chats in the sidebar, and a reply with a comparison table and a code block above the message box." src="docs/assets/screenshot-chat-light.png">
+  <img alt="Shiel's chat screen, with sample content: a question about SQLite and PostgreSQL, and a reply with a comparison table, above the message box." src="docs/assets/screenshot-chat-light.png">
 </picture>
 
 ## At a glance
@@ -40,7 +44,10 @@ your phone through your own Tailscale or domain, and share it with people who ea
 ## Runs on what you have
 
 <p align="center">
-  <img src="docs/assets/runs-anywhere.png" alt="Runs on what you have. Your hardware: Apple Silicon (Metal), NVIDIA (CUDA 12 and 13, Blackwell, DGX Spark), AMD (ROCm and Vulkan, RDNA 3/4, Strix Halo) or no GPU, on macOS or Linux. The right engine: llama.cpp, Strata, Basalt, Radiance, or your own Ollama, LM Studio or llama-server. The model that fits: Qwen4 35B-A3B, Gemma 4 26B-A4B, 12B and E4B, Qwen3.5 9B and 4B, or any GGUF." width="100%">
+  <picture>
+    <source media="(max-width: 767px)" srcset="docs/assets/runs-anywhere-phone.png">
+    <img src="docs/assets/runs-anywhere.png" alt="Hardware and its default engine: Apple silicon runs llama.cpp with Metal, NVIDIA runs llama.cpp with CUDA, AMD runs llama.cpp with Vulkan, and a computer with no GPU runs llama.cpp on the CPU. Experimental engines: Strata and Basalt on NVIDIA, Radiance and ROCm on AMD. Runs on macOS and Linux; Ollama, LM Studio and llama-server also work. Open models: Qwen4 35B-A3B, Gemma 4 26B-A4B, 12B and E4B, Qwen3.5 9B and 4B, or any GGUF you already have. Needs 8 GB of memory or more." width="100%">
+  </picture>
 </p>
 
 Shiel isn't tied to one model or one kind of GPU. Setup reads your memory and graphics card, offers
@@ -66,7 +73,10 @@ Setup marks experimental choices. See [Hardware, engines and models](https://doc
 ## Three modes, one app
 
 <p align="center">
-  <img src="docs/assets/modes.png" alt="Chat, Image and Code in one app. Chat with web search, connectors and memory. Image with a render queue, gallery and LoRAs for FLUX.2 klein, Krea 2 and SDXL. Code with a sandboxed agent that asks before running commands, using Qwen Code, Claude Code, OpenCode or any ACP agent." width="100%">
+  <picture>
+    <source media="(max-width: 767px)" srcset="docs/assets/modes-phone.png">
+    <img src="docs/assets/modes.png" alt="The three modes, drawn with sample content. Chat: a question about open issues, answered with a GitHub connector, above the message box with the Answers and Search controls. Code: an edit to a file, and a card that asks for approval to run a test command, with the buttons Allow for session, Reject and Allow. Image: a finished picture of a cabin beside the queue." width="100%">
+  </picture>
 </p>
 
 - **Chat.** Web search and a page reader, file and image uploads, profiles with their own instructions and

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 480" width="1280" height="480">
+<title>Shiel: a lightweight agentic workspace</title>
+<!-- Source with live text. build.py outlines the text and writes ../shiel-banner.svg -->
+<style>
+@font-face { font-family: "Uncut Sans"; src: url("../../../static/vendor/uncut-sans/UncutSans-Variable.woff2"); font-weight: 300 700; }
+@font-face { font-family: "Inter"; src: url("../../../static/vendor/inter-4.1/InterVariable.woff2"); font-weight: 100 900; }
+.name, .line { font-family: "Uncut Sans"; font-weight: 600; font-size: 84px; letter-spacing: -.034em; fill: #F2F2F0; }
+.line { fill: #9A9AA1; }
+.sub { font-family: "Inter"; font-weight: 400; font-size: 29px; letter-spacing: -.012em; fill: #F2F2F0; }
+</style>
+<defs>
+<linearGradient id="dawn" x1="0" y1="107.556" x2="0" y2="404" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#56A3FB"/><stop offset="0.12" stop-color="#73ABFD"/><stop offset="0.257" stop-color="#9FB8FA"/><stop offset="0.33" stop-color="#B5BEF7"/><stop offset="0.467" stop-color="#D6CAEB"/><stop offset="0.583" stop-color="#E9D0DE"/><stop offset="0.62" stop-color="#EFD2D9"/><stop offset="0.793" stop-color="#F9CDBE"/><stop offset="0.851" stop-color="#F7C7B3"/><stop offset="0.888" stop-color="#F5C3AB"/><stop offset="0.946" stop-color="#F1BCA0"/><stop offset="1" stop-color="#EBB495"/></linearGradient>
+<linearGradient id="shade" x1="896" y1="0" x2="1128" y2="0" gradientUnits="userSpaceOnUse"><stop offset="0" stop-opacity=".07"/><stop offset=".27" stop-opacity="0"/><stop offset=".73" stop-opacity="0"/><stop offset="1" stop-opacity=".07"/></linearGradient>
+<linearGradient id="spill" x1="0" y1="404" x2="0" y2="480" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#F1BCA0" stop-opacity=".42"/><stop offset=".45" stop-color="#E9D0DE" stop-opacity=".15"/><stop offset="1" stop-color="#D6CAEB" stop-opacity="0"/></linearGradient>
+<linearGradient id="floor" x1="455.2" y1="0" x2="1568.8" y2="0" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".35" stop-color="#fff" stop-opacity=".13"/><stop offset=".65" stop-color="#fff" stop-opacity=".13"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
+<filter id="glow" x="640.8" y="-124.444" width="742.4" height="760.444" filterUnits="userSpaceOnUse"><feGaussianBlur stdDeviation="46.4"/></filter>
+<filter id="soft" x="548" y="364" width="928" height="194" filterUnits="userSpaceOnUse"><feGaussianBlur stdDeviation="6.96"/></filter>
+<clipPath id="frame"><rect width="1280" height="480" rx="20"/></clipPath>
+<clipPath id="wall"><path d="M0 0H1280V404H0z"/></clipPath>
+<clipPath id="ground"><path d="M0 404H1280V480H0z"/></clipPath>
+</defs>
+<g clip-path="url(#frame)">
+<rect width="1280" height="480" fill="#0A0A0B"/>
+<g clip-path="url(#wall)"><path d="M896 404V223.556a116 116 0 0 1 232 0V404z" fill="url(#dawn)" filter="url(#glow)" opacity=".26"/></g>
+<g clip-path="url(#ground)"><path d="M896 404H1128L1343.76 518H680.24z" fill="url(#spill)" filter="url(#soft)"/></g>
+<path d="M455.2 404H1280" stroke="url(#floor)" stroke-width="1"/>
+<path d="M896 404V223.556a116 116 0 0 1 232 0V404z" fill="url(#dawn)"/>
+<path d="M896 404V223.556a116 116 0 0 1 232 0V404z" fill="url(#shade)"/>
+</g>
+<text x="68" y="126" class="name">Shiel</text>
+<text x="68" y="214" class="line">A lightweight</text>
+<text x="68" y="302" class="line">agentic workspace.</text>
+<text x="68" y="367" class="sub">Chat, code and images with open models,</text>
+<text x="68" y="408" class="sub">on a computer you own.</text>
+</svg>

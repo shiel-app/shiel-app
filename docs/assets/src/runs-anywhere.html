@@ -2,74 +2,66 @@
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<!-- Source for docs/assets/runs-anywhere.png. Render at 2x with headless Chromium: chrome --headless --hide-scrollbars --force-device-scale-factor=2 --window-size=1280,HEIGHT --screenshot=runs-anywhere.png runs-anywhere.html (HEIGHT is the body height below). -->
+<title>Shiel: hardware, engines and models</title>
+<!-- Source for ../runs-anywhere.png (1280 wide) and ../runs-anywhere-phone.png (720 wide). Build with build.py.
+     Keep it in step with catalog.json and the "Supported platforms" table in README.md. -->
 <link rel="stylesheet" href="../../../static/shiel.css">
+<link rel="stylesheet" href="set.css">
 <style>
-  html, body { margin: 0; background: transparent; }
-  body { width: 1280px; height: 600px; overflow: hidden; }
-  .frame {
-    position: relative; box-sizing: border-box; width: 1280px; height: 600px; border-radius: 20px;
-    background: #0A0A0B; color: var(--on-ground); padding: 52px 56px 48px; font-family: var(--font);
-    display: flex; flex-direction: column; gap: 32px; overflow: hidden;
+  .frame { height: 560px; grid-template-columns: minmax(0, 1.72fr) minmax(0, 1fr); }
+  table { width: 100%; margin-top: 22px; border-collapse: collapse; text-align: left; }
+  th, td { padding: 0; height: 74px; border-top: 1px solid var(--line); font-size: 25px; font-weight: 400; letter-spacing: -.012em; vertical-align: middle; }
+  thead th { height: 52px; border: 0; color: var(--muted); font-size: 21px; }
+  tbody th { font-weight: 600; }
+  td:last-child { color: var(--muted); }
+  .hw th:first-child { width: 33%; } .hw th:nth-child(2) { width: 34%; }
+  .note { margin-top: auto; color: var(--muted); font-size: 21px; line-height: 1.4; }
+  .models tr > :last-child { text-align: right; }
+
+  @media (max-width: 800px) {
+    .frame { height: 1210px; grid-template-columns: minmax(0, 1fr); grid-template-rows: 662px minmax(0, 1fr); }
+    .hw thead { display: none; }
+    .hw tbody tr { display: grid; grid-template-columns: 250px minmax(0, 1fr); padding: 20px 0; border-top: 1px solid var(--line); row-gap: 4px; }
+    .hw th, .hw td { display: block; height: auto; border: 0; width: auto; }
+    .hw th:first-child { width: auto; }
+    .hw td:last-child { grid-column: 2; font-size: 26px; }
+    .hw td:empty { display: none; }
+    .hw td:last-child:not(:empty)::after { content: " (experimental)"; }
+    th, td { font-size: 29px; }
+    .models thead { display: none; }
+    .models tbody th, .models tbody td { height: 80px; }
+    .note { font-size: 26px; }
   }
-  .head { display: flex; align-items: flex-end; justify-content: space-between; gap: 40px; }
-  h1 { margin: 0; font-family: var(--font-display); font-weight: 600; font-size: 42px; line-height: 1.04; white-space: nowrap; letter-spacing: -0.03em; }
-  h1 .dim { color: var(--on-ground-muted); display: block; }
-  .lede { margin: 0; max-width: 330px; color: var(--on-ground-muted); font-size: 16px; line-height: 1.5; }
-  .lede b { color: var(--on-ground); font-weight: 500; }
-  .flow { display: grid; grid-template-columns: 1fr 28px 1fr 28px 1fr; align-items: stretch; flex: 1; min-height: 0; }
-  .arrow { display: grid; place-items: center; color: var(--on-ground-muted); }
-  .arrow svg { width: 18px; height: 18px; }
-  .col { background: var(--tile); border-radius: 20px; padding: 22px 22px 18px; display: flex; flex-direction: column; }
-  .col h2 { margin: 0 0 4px; font-family: var(--font-display); font-weight: 600; font-size: 22px; letter-spacing: -0.02em; color: var(--ink); }
-  .col .sub { margin: 0 0 12px; font-size: 13px; color: var(--muted); }
-  .row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 9px 0; border-top: 1px solid var(--line); }
-  .row .k { font-size: 15px; font-weight: 550; color: var(--ink); white-space: nowrap; }
-  .row .v { font-size: 13px; color: var(--muted); text-align: right; }
-  .foot { margin-top: auto; padding-top: 12px; display: flex; gap: 6px; flex-wrap: wrap; }
-  .chip { font-size: 12.5px; line-height: 1; padding: 7px 10px; border-radius: 999px; background: var(--raised); color: var(--ink); }
-  .chip.accent { background: var(--accent-soft); color: var(--accent-text); }
-  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--ok-dot); margin-right: 6px; vertical-align: 1px; }
 </style>
 </head>
 <body>
 <div class="frame">
-  <div class="head">
-    <h1>Runs on what you have<span class="dim">Any GPU, the right engine, open models</span></h1>
-    <p class="lede">Setup reads your memory and GPU, then <b>picks an engine, a model and a context size that fit</b>. Change any of it later.</p>
-  </div>
-  <div class="flow">
-    <div class="col">
-      <h2>Your hardware</h2>
-      <p class="sub">Detected and matched for you</p>
-      <div class="row"><span class="k">Apple Silicon</span><span class="v">Metal</span></div>
-      <div class="row"><span class="k">NVIDIA</span><span class="v">CUDA 12 and 13, Blackwell, DGX Spark</span></div>
-      <div class="row"><span class="k">AMD</span><span class="v">ROCm and Vulkan, RDNA 3/4, Strix Halo</span></div>
-      <div class="row"><span class="k">No GPU</span><span class="v">CPU only, 8 GB and up</span></div>
-      <div class="foot"><span class="chip">macOS</span><span class="chip">Linux</span></div>
-    </div>
-    <div class="arrow"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></div>
-    <div class="col">
-      <h2>The right engine</h2>
-      <p class="sub">Strata, Basalt and Radiance are experimental</p>
-      <div class="row"><span class="k">llama.cpp</span><span class="v">Every GPU and CPU</span></div>
-      <div class="row"><span class="k">Strata</span><span class="v">MoE throughput on NVIDIA</span></div>
-      <div class="row"><span class="k">Basalt</span><span class="v">RTX 50-series, DGX Spark</span></div>
-      <div class="row"><span class="k">Radiance</span><span class="v">Native AMD</span></div>
-      <div class="row"><span class="k">Your own server</span><span class="v">Ollama, LM Studio, llama-server</span></div>
-      <div class="foot"><span class="chip accent">Runtimes bundled, no sudo</span></div>
-    </div>
-    <div class="arrow"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></div>
-    <div class="col">
-      <h2>The model that fits</h2>
-      <p class="sub">Faster, Balanced or Smarter, in one tap</p>
-      <div class="row"><span class="k">Qwen4 35B-A3B</span><span class="v">MoE, reads images</span></div>
-      <div class="row"><span class="k">Gemma 4</span><span class="v">26B-A4B, 12B, E4B</span></div>
-      <div class="row"><span class="k">Qwen3.5</span><span class="v">9B, 4B</span></div>
-      <div class="row"><span class="k">Any GGUF</span><span class="v">Found on disk or in Ollama</span></div>
-      <div class="foot"><span class="chip accent">Several models, swapped as needed</span></div>
-    </div>
-  </div>
+  <section class="tile hw">
+    <h2>Your hardware <span>and its engine</span></h2>
+    <table>
+      <thead><tr><th>Computer</th><th>Default</th><th>Experimental</th></tr></thead>
+      <tbody>
+        <tr><th>Apple silicon</th><td>llama.cpp, Metal</td><td></td></tr>
+        <tr><th>NVIDIA</th><td>llama.cpp, CUDA</td><td>Strata, Basalt</td></tr>
+        <tr><th>AMD</th><td>llama.cpp, Vulkan</td><td>Radiance, ROCm</td></tr>
+        <tr><th>CPU only</th><td>llama.cpp</td><td></td></tr>
+      </tbody>
+    </table>
+    <p class="note">Runs on macOS and Linux. Ollama, LM Studio and llama-server also work.</p>
+  </section>
+  <section class="tile models">
+    <h2>Open models <span>that fit</span></h2>
+    <table>
+      <thead><tr><th>Family</th><th>Sizes</th></tr></thead>
+      <tbody>
+        <tr><th>Qwen4</th><td>35B-A3B</td></tr>
+        <tr><th>Gemma 4</th><td>26B-A4B, 12B, E4B</td></tr>
+        <tr><th>Qwen3.5</th><td>9B, 4B</td></tr>
+        <tr><th>Any GGUF</th><td>you already have</td></tr>
+      </tbody>
+    </table>
+    <p class="note">Needs 8 GB of memory or more.</p>
+  </section>
 </div>
 </body>
 </html>
