@@ -29,7 +29,9 @@ Two-step sign-in (TOTP, shiel/accounts/totp.py) and the remote Code gate (shiel/
   POST /api/auth/2fa/recovery/regenerate {code} -> {"recovery_codes": [10]}   (400 wrong code)
   GET  /api/auth/stepup       -> {"required", "fresh", "idle_left_s", "max_left_s", "methods", "enroll_required"}
   POST /api/auth/stepup       {code | recovery | password} -> {"ok", "expires_in"}   (400 wrong, 429 too many)
-  GET  /api/auth/me           also {"two_factor": {"enabled", "recovery_left", "required"}}
+  GET  /api/auth/me           also {"two_factor": {"enabled", "recovery_left", "required"}}, and
+                              "password_reset_at": when the password was last reset with a link, at a
+                              sign-in after that one, until POST /api/auth/password-reset-seen
   Gated routes answer 403 {"error": "reauth_required" | "enroll_required", "message", "methods", "enroll"}.
 """
 import argparse
@@ -43,6 +45,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import sys
 import threading
@@ -172,6 +175,10 @@ MIGRATIONS = (
     ("users", "can_unfiltered", "INTEGER NOT NULL DEFAULT 0"),
     ("invites", "can_unfiltered", "INTEGER NOT NULL DEFAULT 0"),
     ("whitelist", "can_unfiltered", "INTEGER NOT NULL DEFAULT 0"),
+    # a password reset by link the member hasn't been told about: when (the first such), and the time
+    # of the latest one, so that only a sign-in after it is told
+    ("users", "reset_notice_at", "REAL"),
+    ("users", "reset_notice_after", "REAL"),
 )
 PENDING_TTL_S = 300
 PENDING_COOKIE = "shiel_pending"
@@ -302,6 +309,47 @@ def origin_of(h, cfg):
         host = f"{cfg.get('listen', '127.0.0.1')}:{cfg.get('port', 8090)}"
     scheme = "https" if is_https(h, cfg) else "http"
     return f"{scheme}://{host}"
+
+
+def _is_loopback_url(url):
+    name = urllib.parse.urlsplit(url).netloc
+    return not name or access.host_is_loopback(name) or name.startswith(("0.0.0.0", "[::]"))
+
+
+def _lan_ip():
+    """This computer's address on its network, or "" (a UDP connect picks a route; nothing is sent)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.0.2.1", 9))
+        ip = s.getsockname()[0]
+    except OSError:
+        return ""
+    finally:
+        s.close()
+    return "" if ip.startswith(("127.", "0.")) else ip
+
+
+def share_origin(h, cfg):
+    """(origin, local_only) for a link someone else will open: an invite or password reset.
+    In order: webui.json "public_url"; the address the signed-in admin's browser is on (its Origin
+    header, never Host); the network address Shiel listens on. local_only: none of those, so the
+    link only works on this computer. h may be None (the command line)."""
+    pub = str(cfg.get("public_url") or "").strip().rstrip("/")
+    if pub and not _is_loopback_url(pub):
+        return pub, False
+    if h is not None:
+        origin = (h.headers.get("Origin") or "").strip()
+        parts = urllib.parse.urlsplit(origin)
+        same = h.headers.get("Sec-Fetch-Site") == "same-origin" or parts.netloc == (h.headers.get("Host") or "").strip()
+        if (same and parts.scheme in ("http", "https") and not _is_loopback_url(origin)
+                and re.fullmatch(r"[A-Za-z0-9.:\[\]-]+", parts.netloc)):
+            return f"{parts.scheme}://{parts.netloc}", False
+    port = cfg.get("port", 8090)
+    listen = str(cfg.get("listen") or "127.0.0.1").strip()
+    host = _lan_ip() if listen in ("0.0.0.0", "::") else listen
+    if host and not access.host_is_loopback(f"[{host}]" if ":" in host else host):
+        return f"http://{f'[{host}]' if ':' in host else host}:{port}", False
+    return f"http://127.0.0.1:{port}", True
 
 
 def is_local_direct(h, cfg=None):
@@ -784,6 +832,25 @@ class AuthStore:
                 self.db.execute("UPDATE sessions SET revoked=1 WHERE user_id=? AND id!=?", (uid, revoke_other_session))
             else:
                 self.db.execute("UPDATE sessions SET revoked=1 WHERE user_id=?", (uid,))
+
+    def mark_password_reset(self, uid):
+        """Call after the reset link's own sign-in was made, so that session is never the one told."""
+        now = time.time()
+        with self.lock:
+            self.db.execute("UPDATE users SET reset_notice_at=COALESCE(reset_notice_at, ?), reset_notice_after=? "
+                            "WHERE id=?", (now, now, uid))
+
+    def password_reset_notice(self, uid, session):
+        """When this account's password was reset with a link, if this sign-in should be told; else None."""
+        with self.lock:
+            r = self.db.execute("SELECT reset_notice_at, reset_notice_after FROM users WHERE id=?", (uid,)).fetchone()
+        if not r or not r["reset_notice_at"] or not session or (session.get("created") or 0) <= r["reset_notice_after"]:
+            return None
+        return r["reset_notice_at"]
+
+    def clear_password_reset_notice(self, uid):
+        with self.lock:
+            self.db.execute("UPDATE users SET reset_notice_at=NULL, reset_notice_after=NULL WHERE id=?", (uid,))
 
     def check_password(self, email, password):
         row = self._raw_user_by_email(email)
@@ -1520,7 +1587,13 @@ class AuthController:
                 "password_enabled": cfg["password_enabled"],
                 "sessions": sessions,
                 "two_factor": self._two_factor_info(user),
+                "password_reset_at": self.store.password_reset_notice(user["id"], sess),
             })
+            return True
+        if method == "POST" and path == "/api/auth/password-reset-seen":
+            if self.store.password_reset_notice(user["id"], sess):
+                self.store.clear_password_reset_notice(user["id"])
+            h._json(200, {"ok": True})
             return True
         if method == "POST" and path == "/api/auth/password":
             body = h._json_body(4096)
@@ -1984,6 +2057,7 @@ class AuthController:
                 return
             self._signed_out(user["email"])
             self._login_user(h, self.store.get_user(user["id"]), "password", extra_json={"next": "/"})
+            self.store.mark_password_reset(user["id"])
             return
 
         # Standard invite acceptance with password
@@ -2245,10 +2319,11 @@ class AuthController:
             except ValueError as e:
                 h._json(400, {"error": str(e)})
                 return True
-            url = origin_of(h, self.cfg) + f"/auth/invite/{raw}"
+            origin, local_only = share_origin(h, self.cfg)
+            url = origin + f"/auth/invite/{raw}"
             if self.tele:
                 self.tele.activity(user["email"], "auth.invite_create", {"email": meta["email"]}, sess["id"] if sess else None)
-            h._json(201, {**meta, "url": url})
+            h._json(201, {**meta, "url": url, "local_only": local_only})
             return True
 
         m = re.match(r"^invites/([a-f0-9]+)$", sub)
@@ -2357,8 +2432,8 @@ class AuthController:
                 return True
             raw, meta = self.store.create_invite(purpose="reset", email=target["email"],
                                                  created_by=user["email"], expires_hours=24)
-            url = origin_of(h, self.cfg) + f"/auth/invite/{raw}"
-            h._json(201, {**meta, "url": url})
+            origin, local_only = share_origin(h, self.cfg)
+            h._json(201, {**meta, "url": origin + f"/auth/invite/{raw}", "local_only": local_only})
             return True
 
         m = re.match(r"^sessions/([a-f0-9]+)$", sub)
@@ -2377,6 +2452,13 @@ class AuthController:
 
 
 # ---------------------------------------------------------------- CLI
+def _print_link(cfg, raw):
+    origin, local_only = share_origin(None, cfg)
+    print(f"{origin}/auth/invite/{raw}")
+    if local_only:
+        print("This link only works on this computer", file=sys.stderr)
+
+
 def main(argv=None):
     data_dir = os.path.abspath(os.path.expanduser(hostos.env("DATA_DIR") or os.path.join(ROOT, "data")))
     cfg_path = hostos.env("WEBUI_CONFIG") or hostos.config_path("webui.json")
@@ -2430,16 +2512,14 @@ def main(argv=None):
         raw, meta = st.create_invite(purpose="invite", email=args.email, is_admin=args.admin,
                                      can_code=args.code, can_api=args.api, can_unfiltered=args.unfiltered,
                                      created_by="cli", expires_hours=args.days * 24)
-        base = str(cfg.get("public_url") or f"http://{cfg.get('listen', '127.0.0.1')}:{cfg.get('port', 8090)}").rstrip("/")
-        print(f"{base}/auth/invite/{raw}")
+        _print_link(cfg, raw)
         return 0
     if args.cmd == "reset-password":
         u = st.get_user_by_email(args.email)
         if not u:
             sys.exit(f"No account for {args.email}")
         raw, _ = st.create_invite(purpose="reset", email=u["email"], created_by="cli", expires_hours=24)
-        base = str(cfg.get("public_url") or f"http://{cfg.get('listen', '127.0.0.1')}:{cfg.get('port', 8090)}").rstrip("/")
-        print(f"{base}/auth/invite/{raw}")
+        _print_link(cfg, raw)
         return 0
     if args.cmd == "reset-2fa":
         u = st.get_user_by_email(args.email)

@@ -16,6 +16,8 @@ Everyone else gets 404, so other accounts don't learn the dashboard exists.
   DELETE /api/admin/accounts/:email  clear an account's configured roles & revoke its API key
   POST /api/admin/accounts/:email/revoke-api-key   revoke an account's personal API key
   PUT /api/admin/policy              update wildcard Code/API access policies
+  GET|PUT /api/admin/code-sandbox    webui.json code_sandbox.accept_unsandboxed (GET: also whether Code is on
+                                     and this computer has a working sandbox; PUT {"accept_unsandboxed": bool})
   GET|POST /api/admin/providers, GET /api/admin/providers/:id/models, POST|DELETE /api/admin/providers/:id
                                      API keys for OpenAI, Anthropic, Google, OpenRouter or any OpenAI-compatible
                                      service (shiel/runtime/providers.py has the shapes; keys are never returned)
@@ -33,6 +35,7 @@ import urllib.request
 from shiel.accounts import account_data
 from shiel.accounts import api_keys
 from shiel.accounts import auth
+from shiel.code import code_sandbox
 from shiel.ops import sysstats
 from shiel.ops import telemetry
 from shiel.runtime import providers
@@ -680,6 +683,42 @@ def _handle_kept_data(h, method, sub, email, ctx):
     return True
 
 
+def _code_on(email, ctx):
+    """True when anyone here can use Code."""
+    cfg, auth_ctl = ctx["cfg"], ctx.get("auth")
+    if cfg.get("code_users") or ctx["codemode"].allowed(email, cfg):
+        return True
+    return bool(auth_ctl) and any(u["can_code"] and not u["disabled"] for u in auth_ctl.store.list_users())
+
+
+def _handle_code_sandbox(h, method, sub, email, ctx):
+    """/api/admin/code-sandbox: an admin's "I accept the risk" for running Code with no sandbox."""
+    if sub != "code-sandbox":
+        return False
+    if method == "PUT":
+        body = h._json_body(1024)
+        if body is None:
+            return True
+        want = body.get("accept_unsandboxed") if isinstance(body, dict) else None
+        if not isinstance(want, bool):
+            h._json(400, {"error": "Expected accept_unsandboxed: true or false."})
+            return True
+        if want and not _code_on(email, ctx):
+            h._json(400, {"error": "Code is off."})
+            return True
+        raw = ctx["cfg"].get("code_sandbox")
+        _persist_cfg(ctx, {"code_sandbox": {**(raw if isinstance(raw, dict) else {}), "accept_unsandboxed": want}})
+        ctx["tele"].activity(auth.normalize_email(email) or email or "local", "admin.code_sandbox",
+                             {"accept_unsandboxed": want})
+    elif method != "GET":
+        h._json(405, {"error": "Method not allowed."})
+        return True
+    s = code_sandbox.settings(ctx["cfg"])
+    h._json(200, {"code_on": _code_on(email, ctx), "accept_unsandboxed": s["accept_unsandboxed"],
+                  "sandbox": bool(code_sandbox.backend()), "mode": s["mode"]})
+    return True
+
+
 def handle(h, method, path, q, email, ctx):
     """ctx: dict with tele, cfg, api_key(), jobs, jobs_lock, imagegen, codemode, data_dir, html(path).
     Returns True when the request was an admin route (answered, or refused with 404)."""
@@ -709,6 +748,8 @@ def handle(h, method, path, q, email, ctx):
     if _handle_user_mgmt(h, method, sub, email, ctx, now):
         return True
     if _handle_kept_data(h, method, sub, email, ctx):
+        return True
+    if _handle_code_sandbox(h, method, sub, email, ctx):
         return True
     if method != "GET":
         h._json(405, {"error": "Read only."})

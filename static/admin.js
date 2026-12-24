@@ -402,6 +402,7 @@
     "admin.user_update": ["Updated user roles", (d) => formatUserChanges(d)],
     "admin.user_remove": ["Cleared user roles", (d) => d.target || ""],
     "admin.api_key_revoke": ["Revoked an API key", (d) => d.target || ""],
+    "admin.code_sandbox": ["Changed Code without a sandbox", (d) => (d.accept_unsandboxed ? "Allowed" : "Not allowed")],
     "admin.policy_update": ["Updated access policy", (d) => {
       const bits = [];
       if ("code_all" in d) bits.push(`Code: ${d.code_all ? "everyone" : "selected"}`);
@@ -677,10 +678,45 @@
   // ------------------------------------------------------------ users & access
   let authBanner = null;
   let rerenderUserTable = null;
-  function showAuthNotice(text, copyUrl = null, isError = false) {
+  let newInvite = null;   // the link just made, shown under Create invite until dismissed
+  // A link for someone else: the address, Copy, Share where the browser has it, and a warning when
+  // only this computer can open it
+  function linkRow(url, localOnly) {
+    const wrap = el("div", "new-link");
+    const value = el("code", "copy-value", url);
+    const acts = el("div", "btn-row");
+    const cp = el("button", "btn small", "Copy");
+    cp.type = "button";
+    cp.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(url); }
+      catch {   // plain http on a network address has no clipboard API
+        const range = document.createRange(); range.selectNodeContents(value);
+        const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range);
+        if (!document.execCommand("copy")) { cp.textContent = "Select and copy"; return; }
+      }
+      cp.textContent = "Copied"; setTimeout(() => { cp.textContent = "Copy"; }, 1800);
+    });
+    acts.append(cp);
+    if (navigator.share) {
+      const sh = el("button", "btn small", "Share");
+      sh.type = "button";
+      sh.addEventListener("click", () => { navigator.share({ url }).catch(() => {}); });
+      acts.append(sh);
+    }
+    wrap.append(value, acts);
+    if (localOnly) wrap.append(el("p", "new-link-warn", "This link only works on this computer"));
+    return wrap;
+  }
+  function revealLink(node) {
+    if (!node) return;
+    window.Anim?.enter(node, "fade");
+    node.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  }
+
+  function showAuthNotice(text, copyUrl = null, isError = false, localOnly = false) {
     const box = $("authNotice");
     if (!text) { box.hidden = true; box.replaceChildren(); authBanner = null; return; }
-    authBanner = { text, copyUrl, isError };
+    authBanner = { text, copyUrl, isError, localOnly };
     box.className = "auth-notice" + (isError ? " error" : "");
     box.replaceChildren();
     const top = el("div", "auth-notice-top");
@@ -690,18 +726,7 @@
     close.addEventListener("click", () => showAuthNotice(null));
     top.append(close);
     box.append(top);
-    if (copyUrl) {
-      const row = el("div", "copy-row");
-      row.append(el("code", "copy-value", copyUrl));
-      const cp = el("button", "btn small", "Copy link");
-      cp.type = "button";
-      cp.addEventListener("click", async () => {
-        try { await navigator.clipboard.writeText(copyUrl); cp.textContent = "Copied"; setTimeout(() => { cp.textContent = "Copy link"; }, 1800); }
-        catch { cp.textContent = "Select & copy"; }
-      });
-      row.append(cp);
-      box.append(row);
-    }
+    if (copyUrl) box.append(linkRow(copyUrl, localOnly));
     box.hidden = false;
   }
 
@@ -754,7 +779,7 @@
     const ask = {
       is_admin: [`Make ${email} an admin? Admins can manage everyone's accounts, reset their passwords and change settings on this computer.`, "Make admin"],
       can_code: [`Let ${email} use Code? Code mode can run commands on this computer.`, "Allow Code"],
-      can_unfiltered: [`Allow Unfiltered content for ${email}? They can use the Unfiltered adapter, turn off the image filter and see NSFW results on Civitai. Keep it off for anyone under 18.`, "Allow"],
+      can_unfiltered: [`Allow Unfiltered content for ${email}? They can use the Unfiltered adapter, turn off Discourage explicit content, and see NSFW results on Civitai. Keep it off for anyone under 18.`, "Allow"],
     }[field];
     return !ask || Dialog.confirm(ask[0], { ok: ask[1] });
   }
@@ -841,7 +866,7 @@
 
     const adminCount = d.users.filter((u) => u.is_admin).length;
     $("usersSummary").textContent = `${d.users.length} account${d.users.length === 1 ? "" : "s"} · ${adminCount} admin${adminCount === 1 ? "" : "s"} · Cloudflare Access`;
-    if (authBanner) showAuthNotice(authBanner.text, authBanner.copyUrl, authBanner.isError);
+    if (authBanner) showAuthNotice(authBanner.text, authBanner.copyUrl, authBanner.isError, authBanner.localOnly);
 
     const rolePill = (u, field, label) => {
       const byRole = field === "can_unfiltered" && u.is_admin;
@@ -1031,7 +1056,7 @@
 
     const activeAdmins = d.users.filter((u) => u.is_admin && !u.disabled).length;
     $("usersSummary").textContent = `${d.users.length} account${d.users.length === 1 ? "" : "s"} · ${activeAdmins} admin${activeAdmins === 1 ? "" : "s"} · ${d.config.access_mode === "open" ? "Open access" : "Whitelist mode"}`;
-    if (authBanner) showAuthNotice(authBanner.text, authBanner.copyUrl, authBanner.isError);
+    if (authBanner) showAuthNotice(authBanner.text, authBanner.copyUrl, authBanner.isError, authBanner.localOnly);
 
     const rolePill = (u, field, label) => {
       const on = !!u[field];
@@ -1127,8 +1152,10 @@
               resetBtn.disabled = true;
               try {
                 const r = await authReq("POST", `users/${encodeURIComponent(u.id)}/reset-link`, {});
-                showAuthNotice(`One-time password reset link for ${u.email} (valid 24 hours):`, r.url);
+                newInvite = null;
+                showAuthNotice(`One-time password reset link for ${u.email} (valid 24 hours):`, r.url, false, r.local_only);
                 await loadBuiltinUsers();
+                revealLink($("authNotice"));
               } catch (e) { showAuthNotice(e.message, null, true); resetBtn.disabled = false; }
             });
             g.append(resetBtn);
@@ -1236,11 +1263,23 @@
       try {
         const r = await authReq("POST", "invites", { email: invEmail.value.trim() || null, expires_days: Number(invDays.value) || 7, ...invRoles.values() });
         invEmail.value = ""; invRoles.reset();
-        showAuthNotice(`Invite link created${r.email ? ` for ${r.email}` : ""}:`, r.url);
+        showAuthNotice(null);
+        newInvite = r;
         await loadBuiltinUsers();
+        revealLink($("newInvite"));
       } catch (err) { showAuthNotice(err.message, null, true); invBtn.disabled = false; }
     });
     invSec.append(invForm);
+    if (newInvite && !d.invites.some((i) => i.id === newInvite.id)) newInvite = null;   // used or revoked
+    if (newInvite) {
+      const made = el("div", "auth-notice"); made.id = "newInvite"; made.setAttribute("role", "status");
+      const top = el("div", "auth-notice-top");
+      const close = el("button", "btn-quiet small", "Dismiss"); close.type = "button";
+      close.addEventListener("click", () => { newInvite = null; made.remove(); });
+      top.append(el("span", null, `Invite link created${newInvite.email ? ` for ${newInvite.email}` : ""}`), close);
+      made.append(top, linkRow(newInvite.url, newInvite.local_only));
+      invSec.append(made);
+    }
 
     if (d.invites.length) {
       const ul = el("ul", "rows auth-list");
@@ -2013,7 +2052,7 @@
   function provRender() {
     const target = $("providersList");
     if (!prov.list.length) {
-      empty(target, "No providers connected. Add an API key from OpenAI, Anthropic, Google Gemini, OpenRouter or any OpenAI-compatible service to use its models in Chat and Code. Chats with those models are sent to the provider.");
+      empty(target, "No providers connected. Add an API key from OpenAI, Anthropic, Google Gemini, OpenRouter or any OpenAI-compatible service to use its models in Code, and in Chat when Chat goes through the API proxy. What you send those models goes to the provider.");
       return;
     }
     table(target, [
@@ -2108,9 +2147,43 @@
     if (state.tab === "system") go(); else { location.hash = "system"; setTimeout(go, 400); }
   });
 
+  // Code with no working sandbox: off until an admin accepts it (webui.json code_sandbox.accept_unsandboxed)
+  let sandboxBusy = false;
+  function paintSandbox(d) {
+    $("codeSandboxPanel").hidden = !d.code_on;
+    $("acceptUnsandboxed").checked = d.accept_unsandboxed;
+    $("codeSandboxState").textContent = d.mode === "off" ? "The sandbox is turned off in webui.json, so this has no effect"
+      : d.sandbox ? "This computer has a working sandbox, so this has no effect now"
+      : d.accept_unsandboxed ? "This computer has no working sandbox. Code agents run without one"
+      : "This computer has no working sandbox. Code is limited to Manual and Plan modes";
+  }
+  async function loadSandbox() {
+    if (sandboxBusy) return;
+    try {
+      const d = await adminReq("GET", "code-sandbox");
+      if (!sandboxBusy) paintSandbox(d);
+    } catch { $("codeSandboxPanel").hidden = true; }
+  }
+  $("acceptUnsandboxed").addEventListener("change", async (e) => {
+    const box = e.target, want = box.checked;
+    sandboxBusy = true;
+    box.disabled = true;
+    try {
+      if (want && !await Dialog.confirm("Allow Code without a sandbox? Code agents' commands can then read and change anything the account running Shiel can.", { ok: "Allow", danger: true })) {
+        box.checked = false;
+        return;
+      }
+      paintSandbox(await adminReq("PUT", "code-sandbox", { accept_unsandboxed: want }));
+    } catch (err) {
+      box.checked = !want;
+      $("codeSandboxState").textContent = err.message;
+    } finally { sandboxBusy = false; box.disabled = false; }
+  });
+
   async function loadSystem() {
     const runtimePromise = loadRuntime();
     provLoad();
+    loadSandbox();
     const d = await get("system", { window: state.window });
     const c = d.current || {}, mem = c.memory || {}, host = d.host || {};
     const F = Object.fromEntries(d.fields.map((f, i) => [f, i]));

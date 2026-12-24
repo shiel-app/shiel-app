@@ -98,7 +98,7 @@ DEFAULT_CFG = {
 DEFAULTS = {
     "width": 1280, "height": 1280, "steps": 18, "cfg": 6.0,
     "sampler": "euler_ancestral", "scheduler": "normal",
-    "negative": "bad quality,worst quality,worst detail,sketch,censor",
+    "negative": "bad quality,worst quality,worst detail,sketch",
     "quality_tags": True, "sfw": True, "seed": -1, "loras": [], "mix_lora_families": False,
 }
 PER_MODEL = ("width", "height", "steps", "cfg", "sampler", "scheduler", "negative", "quality_tags", "loras")
@@ -149,7 +149,7 @@ BUILTIN_MODELS = {
                   # 2.2 GB peak against ComfyUI's ~2.3 s and 11 GB (measured 2026-12-05 beside an idle Qwen)
                   "drawthings": "waiillustrioussdxl_v170_f16.ckpt"},
         "defaults": {"width": 1280, "height": 1280, "steps": 18, "cfg": 6.0, "sampler": "euler_ancestral",
-                     "scheduler": "normal", "negative": "bad quality,worst quality,worst detail,sketch,censor",
+                     "scheduler": "normal", "negative": "bad quality,worst quality,worst detail,sketch",
                      "quality_tags": True},
         "prompt": "tags", "loras": "sdxl", "sizes": SDXL_SIZES, "step_s": 3.8, "overhead_s": 2.5,
         "dt_step_s": 2.55, "dt_overhead_s": 6.0, "dt_config": {"clipSkip": 2},

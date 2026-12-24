@@ -150,6 +150,10 @@
       </header>
       <div class="auth-notice" id="authNotice" role="status" hidden></div>
       <div class="table-wrap" id="authUsersTable" data-skel="table:4"></div>
+      <p class="field-hint users-links">
+        <span>Unfiltered content: <a href="https://shiel.app/acceptable-use/" target="_blank" rel="noopener noreferrer">Acceptable use</a></span>
+        <a href="https://docs.shiel.app/sharing/" target="_blank" rel="noopener noreferrer">Phones and sharing</a>
+      </p>
     </article>
 
     <article class="tile panel c12" id="keptPanel" hidden>
@@ -230,6 +234,16 @@
       </header>
       <div class="table-wrap" id="providersList"></div>
       <div class="prov-form" id="providerForm" hidden></div>
+    </article>
+    <article class="tile panel c12" id="codeSandboxPanel" hidden>
+      <header class="panel-head"><h2>Code sandbox</h2></header>
+      <label class="switch-row sandbox-row">
+        <span class="switch-text">
+          <span class="field-label">Allow Code without a sandbox</span>
+          <span class="field-hint" id="codeSandboxState"></span>
+        </span>
+        <input type="checkbox" class="switch" id="acceptUnsandboxed" role="switch">
+      </label>
     </article>
     <article class="tile panel c6">
       <header class="panel-head"><h2>Memory</h2><span class="hint" id="memHint"></span></header>

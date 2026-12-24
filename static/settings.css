@@ -437,6 +437,7 @@
 }
 
 /* --------------------------------------------------------- built-in auth (Settings -> Account) */
+#view-settings .set-doclink { display: inline-flex; align-self: flex-start; align-items: center; min-height: 2.5rem; font-size: var(--t-sm); }
 #view-settings .auth-account { display: flex; flex-direction: column; gap: var(--s5); padding-top: var(--s4); border-top: 1px solid var(--line); }
 #view-settings .auth-sub { display: flex; flex-direction: column; gap: var(--s3); padding-top: var(--s4); border-top: 1px solid var(--line); }
 #view-settings .auth-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); flex-wrap: wrap; }

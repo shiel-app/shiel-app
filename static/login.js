@@ -435,6 +435,9 @@
       stack.append(form);
     }
 
+    stack.append(el("p", "auth-privacy",
+      "Other members can't see your chats, but whoever runs this computer can read stored data and reset your password"));
+
     bodyEl.replaceChildren(stack);
     const focusable = stack.querySelector("input:not([disabled])");
     if (focusable) focusable.focus();

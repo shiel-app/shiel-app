@@ -236,6 +236,11 @@
     const agents = agentsSection();
     window.Api.req("GET", "/api/config").then((c) => {
       account = c.user || ""; authMode = c.auth_mode || "local"; paintAccount(authMode);
+      if (authMode === "builtin" || authMode === "cloudflare") {
+        shared.textContent = "Other members can't see your chats, but whoever runs this computer can read stored data"
+          + (authMode === "builtin" ? " and reset your password" : "");
+        shared.hidden = false;
+      }
       if (c.version) { verText.textContent = "Shiel " + c.version; checkUpd.hidden = false; }
       if (authMode === "builtin") loadAuthAccount(authBox);
       if (authMode === "builtin" || authMode === "cloudflare") {
@@ -347,7 +352,11 @@
     const vault = vaultSection();
     const importSec = window.Importer ? window.Importer.section() : el("section");
     main.append(importSec);
-    const data = section("Data", el("p", "field-hint", "Chats, settings, and attachments are stored on this server under your account."), row, acct);
+    // what whoever runs this computer can see, for accounts that share it
+    const shared = el("p", "field-hint shared-note"); shared.hidden = true;
+    const phones = el("a", "set-doclink", "Phones and sharing");
+    phones.href = "https://docs.shiel.app/sharing/"; phones.target = "_blank"; phones.rel = "noopener noreferrer";
+    const data = section("Data", el("p", "field-hint", "Chats, settings, and attachments are stored on this server under your account."), shared, row, acct, phones);
     data.append(authBox);
     data.append(ver);
     main.append(image, vault, data);
@@ -500,6 +509,18 @@
     wipeDevice();
     location.href = "/cdn-cgi/access/logout";
   }
+
+  // Once, at the first sign-in after someone set a new password with a reset link
+  async function passwordResetNotice() {
+    let me;
+    try { me = await window.Api.req("GET", "/api/auth/me"); }
+    catch { return; }   // sign-in off, or Cloudflare Access: no passwords here
+    if (!me.password_reset_at) return;
+    const when = new Date(me.password_reset_at * 1000).toLocaleString(UI_LANG, { dateStyle: "long", timeStyle: "short" });
+    await window.Dialog.confirm(`Your password was reset with a link from an admin on ${when}.`, { title: "Password reset", ok: "OK", cancel: "Close" });
+    window.Api.req("POST", "/api/auth/password-reset-seen", {}).catch(() => {});
+  }
+  passwordResetNotice();
 
   async function loadAuthAccount(host) {
     let me;

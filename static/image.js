@@ -474,7 +474,8 @@
     const qt = toggle("Add quality tags", `Appends “${cfg.quality_tags}”`, () => s.quality_tags, (v) => (s.quality_tags = v));
     // without the "Unfiltered content" permission the filter stays on (the server enforces it)
     const locked = cfg.unfiltered === false;
-    const sfw = toggle("Filter explicit content", locked ? "Your admin manages this" : "Adds “nsfw” to the negative prompt",
+    const sfw = toggle("Discourage explicit content", locked ? "Your admin manages this"
+      : "Only adds “nsfw” to the negative prompt. No effect on FLUX.2 and Krea 2",
       () => locked || s.sfw, (v) => (s.sfw = v), "sfw-row");
     if (locked) sfw.el.querySelector("input").disabled = true;
     const reset = h("button", { type: "button", class: "link", onclick: () => {

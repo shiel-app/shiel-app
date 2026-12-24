@@ -542,6 +542,13 @@ tbody tr.pick:focus-visible { outline: 2px solid var(--accent); outline-offset: 
 }
 .auth-notice.error { background: var(--danger-soft); color: var(--danger); }
 .auth-notice-top { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); flex-wrap: wrap; }
+.new-link { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
+.new-link .btn { min-height: 2.5rem; }
+.new-link-warn { margin: 0; font-weight: 600; color: var(--danger); }
+#newInvite { margin: 0; }
+.users-links { display: flex; flex-wrap: wrap; gap: 0 var(--s5); margin-top: var(--s3); }
+.users-links a { display: inline-flex; align-items: center; min-height: 2.5rem; }
+.sandbox-row { min-height: 2.5rem; }
 .auth-acct { display: flex; flex-direction: column; gap: 2px; }
 .auth-acct-email { font-weight: 500; color: var(--ink); }
 .auth-tags, .auth-actions { display: flex; flex-wrap: wrap; gap: var(--s1); align-items: center; }

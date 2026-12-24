@@ -49,7 +49,7 @@ medium only if asked.
 - Quality tags (masterpiece, best quality, amazing quality) come from the quality_tags setting —
   never write them by hand.
 - The negative prompt carries what to avoid; the default is "bad quality, worst quality, worst
-  detail, sketch, censor". Add whatever the user explicitly doesn't want.
+  detail, sketch". Add whatever the user explicitly doesn't want.
 - Fix the tags danbooru_prompt flags before generating.
 
 ### Multiple characters and regional prompting
