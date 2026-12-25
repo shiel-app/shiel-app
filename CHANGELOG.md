@@ -25,9 +25,9 @@ computer, outside model providers, and a signed and notarized Mac app that can u
 There is no Windows build in this release. Beta 1 and beta 2 of the Mac app can't update themselves: download this
 one and replace the app. `SHA256SUMS.txt` lists the checksum of every file.
 
-### Build of December 24, 2026
+### Build of December 25, 2026
 
-This release was rebuilt on December 24 with the fixes below. If you installed 0.1.0-beta.3 before then, the app and
+This release was rebuilt on December 25 with the fixes below. If you installed 0.1.0-beta.3 before then, the app and
 `shiel update` see the same version number and don't offer the new build: download the app again, and run
 `shiel update --version v0.1.0-beta.3` to replace the server. Your chats and settings stay.
 
