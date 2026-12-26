@@ -897,6 +897,8 @@ class AcpAdapter:
                                                          exe=cmd, path_dirs=path.split(os.pathsep),
                                                          relay_dir=os.path.join(self.state_dir, "relay"),
                                                          worktrees=".qwen" if str(self.name).startswith("qwen") else None)
+            if s.relay:
+                s.relay.on_notice(lambda text: self._emit(s, {"type": "notice", "text": text}))
             rpc = Rpc(argv, env, project, on_notify=lambda m, p: self._notify(s, rpc, m, p),
                       on_request=lambda m, i, p: self._request(s, rpc, m, i, p),
                       on_exit=lambda code: self._exited(s, rpc, key, code))

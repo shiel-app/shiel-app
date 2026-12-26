@@ -777,6 +777,8 @@ class ClaudeAdapter:
                 exe=cmd, path_dirs=path.split(os.pathsep),
                 relay_dir=os.path.join(self.state_dir, "relay"), worktrees=".claude",
             )
+            if s.relay:
+                s.relay.on_notice(lambda text: self._emit(s, {"type": "notice", "text": text}))
             s.launch_sandbox = s.sandbox_on
             s.tasks, s.jobs, s.background = {}, {}, set()
             proc = _StreamProc(

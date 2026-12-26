@@ -58,6 +58,7 @@ Admin settings (webui.json, see the Linux guide at docs.shiel.app and this docst
                    "daemon": false}         deploy/shiel-code.sh: run the shared qwen serve in a
                                             Seatbelt profile too (macOS, off by default)
 """
+import ctypes
 import dataclasses
 import functools
 import hashlib
@@ -288,6 +289,8 @@ class Plan:
     network: str = "model"
     ports: list = dataclasses.field(default_factory=list)
     relay: str = None              # bwrap "model": the unix socket the in-sandbox relay talks to
+    found: tuple = None            # (git folders, settings) in the project, when code_watch has already looked
+    marker: str = None             # Seatbelt: the file only this launch's processes may write to (_lives_on)
     stat_all: bool = False         # file metadata readable everywhere (the daemon: its log files are inherited)
 
 
@@ -328,12 +331,12 @@ def plan(project, tmp, agent_dir, s, *, home=None, exe=None, path_dirs=(), prote
 # A project is writable, but some of what is in it is run or obeyed later by the user's own git, editor or
 # coding agent, outside any sandbox: git hooks and config, agent settings, editor tasks. Those stay
 # read-only inside, so git add / commit / branch / worktree work and planting does not.
-# Not covered: a new folder with such files moved into the project as a whole (only the moved folder's own
-# name is checked), and files that are the project's own code (package.json scripts, Makefile).
-# Because of this, "git init" and "git clone" into the project fail inside the sandbox on macOS.
-# On Linux bwrap can only lock what exists, so Shiel puts empty stand-ins there for the length of a launch
-# (_stand_ins). Not covered there: a new GUARDED_FILES file (an empty one would be committed by "git add -A"),
-# and a new agent or editor folder, or a new repository, below the project's top folder.
+# Not covered: files that are the project's own code (package.json scripts, Makefile).
+# Because of this, "git init" and "git clone" into the project fail inside the sandbox on macOS, and "git init" at
+# the top of a project that isn't a repository on Linux.
+# On Linux bwrap can only lock what exists, so Shiel puts empty stand-ins at the project's top for the length of a
+# launch (_stand_ins). What neither sandbox can refuse is watched for while the agent runs, and set aside:
+# code_watch says what, and what its limits are.
 GUARDED_DIRS = (".claude", ".qwen", ".opencode", ".codex", ".gemini", ".agents", ".vscode", ".husky", ".githooks")
 GUARDED_FILES = ("opencode.json", "opencode.jsonc", ".mcp.json")
 _NO_COMMONDIR = ".\n"      # a commondir file that changes nothing: the git folder is its own common folder
@@ -384,6 +387,36 @@ def _git_extras(root):
     return out
 
 
+def _nested_extras(p, root):
+    """The same for the repositories below the project's top, when code_watch has found them."""
+    gits = p.found[0] if p.found and root == p.project else []
+    return [(x, d) for g in gits if os.path.dirname(g) != root for x, d in _git_extras(os.path.dirname(g))
+            if _inside_exact(x, root)]
+
+
+def _above(root, paths):
+    """Every folder between root and each of paths that is inside it, outermost first."""
+    out = set()
+    for x in paths:
+        up = os.path.dirname(x)
+        while up != root and _inside_exact(up, root) and up not in out:
+            out.add(up)
+            up = os.path.dirname(up)
+    return sorted(out)
+
+
+def _pinned(p, root):
+    """The folders above settings and hooks folders in the project, root itself, and what is above it but still
+    writable."""
+    out = {root, *_above(root, p.found[1] if p.found and root == p.project else []),
+           *_above(root, [x for x, _ in _git_extras(root) + _nested_extras(p, root)])}
+    up = os.path.dirname(root)
+    while any(_inside_exact(up, w) for w in [p.project, *p.write]):
+        out.add(up)
+        up = os.path.dirname(up)
+    return sorted(out)
+
+
 def _any_case(name):
     """A Seatbelt-safe regular expression for name in any letter case (APFS ignores case)."""
     return "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else "[.]" if c == "." else
@@ -410,15 +443,18 @@ def _seatbelt_guards(p, ref):
         lines.append(f"(allow file-write* {rx('/(.*/)?[.](qwen|claude)/worktrees(/|$)')})")
         lines.append(f"(allow file-write* {rx('/(.*/)?node_modules/')})")
         inside_git = f"/(.*/)?{git}/"
-        lines.append(f"(deny file-write* {rx(inside_git + f'({modules}/(.*/)?)?({hooks}(/|$)|{config}([.]worktree|[.]lock)?$|info/attributes$)')})")
+        lines.append(f"(deny file-write* {rx(inside_git + f'(worktrees/[^/]+/)?({modules}/(.*/)?)?({hooks}(/|$)|{config}([.]worktree|[.]lock)?$|info/attributes$)')})")
         lines.append(f"(deny file-write* {rx(inside_git + f'worktrees/[^/]+/({config}[.]worktree$|{hooks}(/|$))')})")
-        lines.append(f"(deny file-write* {rx(inside_git + 'commondir$')})")
+        lines.append(f"(deny file-write* {rx(inside_git + f'((worktrees/[^/]+/)?{modules}/(.*/)?)?commondir$')})")
         # the .git entry itself: moved away or swapped, the rules above would not matter. Deeper down only
         # a folder is refused: "git worktree add" writes a .git file
         lines.append(f"(deny file-write* {literal(os.path.join(root, '.git'))} {rx(f'/{git}$')})")
         lines.append(f"(deny file-write* (require-all {rx(f'/(.*/)?{git}$')} (vnode-type DIRECTORY)))")
         lines += [f"(deny file-write* {literal(step)})" for step in _module_steps(os.path.join(root, ".git"))]
-        extras = _git_extras(root)
+        # moved out of the project, edited where no rule applies and moved back, a folder would be the same as before:
+        # the root stays where it is, and so does all that leads to settings in it
+        lines += [f"(deny file-write-unlink {literal(x)})" for x in _pinned(p, root)]
+        extras = _git_extras(root) + _nested_extras(p, root)
         if ".git" in root.split("/"):        # a granted folder inside a repository (worktree sessions)
             extras += [(os.path.join(root, n), n == "hooks") for n in ("hooks", "config", "config.worktree", "commondir")]
         for path, is_dir in extras:
@@ -458,12 +494,15 @@ def _module_dirs(git):
     """The git folders of submodules, .git/modules/<name> (a name may hold slashes, and they nest). Known by their
     config alone: it is the file an agent can't delete to make the folder go unnoticed at the next launch."""
     out = []
-    for top, subs, names in os.walk(os.path.join(git, "modules")):
-        if "config" in names:
-            out.append(top)
-            subs[:] = [n for n in subs if n == "modules"]
-        if len(out) > 200:
-            break
+    trees = os.path.join(git, "worktrees")             # a worktree keeps its own submodules
+    own = [os.path.join(trees, n, "modules") for n in (sorted(os.listdir(trees)) if os.path.isdir(trees) else [])]
+    for start in [os.path.join(git, "modules"), *own]:
+        for top, subs, names in os.walk(start):
+            if "config" in names:
+                out.append(top)
+                subs[:] = [n for n in subs if n == "modules"]
+            if len(out) > 200:
+                break
     return out
 
 
@@ -499,6 +538,7 @@ def _stand_ins(p):
         if not os.path.isdir(root):
             continue
         gits, _ = _walk_guarded(root)
+        gits = [g for g in gits if not _is_stand_in(g)]
         for d in [d for g in _top_gits(root, gits) for d in [g, *_module_dirs(g)]]:
             want[os.path.join(d, "commondir")] = _NO_COMMONDIR
             try:
@@ -512,6 +552,8 @@ def _stand_ins(p):
                 want[path] = None
         if root == p.project:
             want.update({os.path.join(root, n): None for n in _guarded_names()[0]})
+            # git looks past an empty .git, and "git init" can't write to a locked one
+            want[os.path.join(root, ".git")] = None
     mine = []
     with _HELD_LOCK:
         for path, text in want.items():
@@ -554,6 +596,17 @@ def _stand_ins(p):
     return drop
 
 
+def _is_stand_in(path):
+    """True for the empty folder _stand_ins made where there was none (until the user puts something in it)."""
+    with _HELD_LOCK:
+        if path not in _HELD or _HELD[path][0] is not None:
+            return False
+    try:
+        return not os.listdir(path)
+    except OSError:
+        return False
+
+
 def _read_text(path):
     try:
         if os.path.islink(path):
@@ -564,14 +617,63 @@ def _read_text(path):
         return None
 
 
-class _Cleanup:
-    """What launch() returns in place of a HostRelay when there is only something to put away."""
+def _locks(argv):
+    """{path: (device, inode)} of what these bwrap arguments make read-only in place."""
+    out = {}
+    for i, a in enumerate(argv):
+        if a == "--":
+            break
+        if a == "--ro-bind" and argv[i + 1] == argv[i + 2] != "/":
+            try:
+                st = os.lstat(argv[i + 1])
+                out[argv[i + 1]] = (st.st_dev, st.st_ino)
+            except OSError:
+                pass
+    return out
 
-    def __init__(self, drop):
-        self._drop = drop
+
+def _lives_on(marker):
+    """macOS: True while a process of the launch this marker file was made for runs. Its profile alone allows writing to
+    the file, and nothing may remove it, so the kernel's answer tells. One that left its agent's process group outlives
+    it, still in the sandbox (Linux ends all of a launch's processes with it)."""
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    check = lib.sandbox_check
+    check.argtypes, check.restype = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int], ctypes.c_int
+    quiet, by_path = 0x40000000, 1                     # SANDBOX_CHECK_NO_REPORT, SANDBOX_FILTER_PATH
+    size = lib.proc_listallpids(None, 0)
+    pids = (ctypes.c_int * (size + 64))()
+    n = lib.proc_listallpids(pids, ctypes.sizeof(pids))
+    path = ctypes.c_char_p(os.fsencode(marker))
+    for pid in pids[:max(0, n)]:
+        if pid > 0 and check(pid, None, quiet) == 1 and check(pid, b"file-write-data", by_path | quiet, path) == 0 \
+                and check(pid, b"file-write-data", by_path | quiet, ctypes.c_char_p(os.fsencode(os.path.dirname(marker)))) == 1:
+            return True
+    try:
+        os.unlink(marker)
+    except OSError:
+        pass
+    return False
+
+
+class Ending:
+    """What launch() returns to close() when the agent has ended: a last look at what it left (code_watch), then the
+    stand-ins go. on_notice(fn): fn(text) hears, in plain words, of what was set aside."""
+
+    def __init__(self):
+        self.runs = []             # code_watch._Run of the project, and of what else the agent may write to
+        self.drop = None           # puts away what _stand_ins made for this launch
+
+    def on_notice(self, fn):
+        for run in self.runs:
+            run.on_notice(fn)
 
     def close(self):
-        self._drop()
+        try:
+            for run in self.runs:
+                run.close()
+        finally:
+            if self.drop:
+                self.drop()
 
 
 def _bwrap_guards(p):
@@ -585,7 +687,17 @@ def _bwrap_guards(p):
     for root in dict.fromkeys([p.project] + list(p.write)):
         if not os.path.isdir(root):
             continue
-        gits, guarded = _walk_guarded(root)
+        gits, guarded = p.found if p.found and root == p.project else _walk_guarded(root)
+        # a mount point can't be moved aside, for another hooks folder in its place. First: it would cover what is in it
+        for up in _above(root, [x for x, _ in _git_extras(root) + _nested_extras(p, root)]):
+            if os.path.isdir(up) and ".git" not in up[len(root):].split("/"):
+                a.extend(["--bind", up, up])
+        dot = os.path.join(root, ".git")
+        if os.path.isfile(dot) and not os.path.islink(dot):      # a worktree's or submodule's: where git goes from here
+            hold(dot, False)
+        for git in [g for g in gits if _is_stand_in(g)]:
+            hold(git, True)
+        gits = [g for g in gits if not _is_stand_in(g)]
         for path in guarded:
             hold(path, os.path.isdir(path))
             trees = os.path.join(path, "worktrees")
@@ -604,7 +716,7 @@ def _bwrap_guards(p):
                     hold(os.path.join(mod, n), False)
         inside = [(os.path.join(root, n), n == "hooks") for n in ("hooks", "config", "config.worktree", "commondir")] \
             if ".git" in root.split("/") else []
-        for path, is_dir in _git_extras(root) + inside:
+        for path, is_dir in _git_extras(root) + _nested_extras(p, root) + inside:
             if _inside(path, root) and os.path.exists(path):
                 hold(path, is_dir)
     return a
@@ -677,6 +789,8 @@ def seatbelt(p):
     rule("deny", "file-read* file-write*", "D", p.deny)
     lines.extend(_seatbelt_guards(p, ref))
     rule("allow", "file-read* file-write*", "S", [p.tmp, p.agent_dir])
+    if p.marker:
+        rule("allow", "file-write-data", "K", [p.marker], kind="literal")
     if p.network == "all":
         lines.append(_NET_ALL)
     elif p.network == "model":
@@ -748,12 +862,12 @@ def relay_prefix(p):
             "/run/shiel/model.sock", "--"]
 
 
-class HostRelay:
+class HostRelay(Ending):
     """Shiel's side of the bwrap "model" relay: a unix socket forwarded to the model's loopback port."""
 
     def __init__(self, path, port):
+        super().__init__()
         self.path, self.port = path, port
-        self.drop = None           # puts away what _stand_ins made for this launch
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.bind(path)
         os.chmod(path, 0o600)
@@ -780,8 +894,7 @@ class HostRelay:
             os.unlink(self.path)
         except OSError:
             pass
-        if self.drop:
-            self.drop()
+        super().close()
 
 
 def _pipe(a, b):
@@ -906,9 +1019,8 @@ class Box:
 
     def launch(self, argv, project, tmp, agent_dir, agents_root, exe=None, path_dirs=(), relay_dir=None,
                worktrees=None):
-        """(argv to run, Plan or None, something to close() when the agent has ended, or None: a HostRelay on Linux
-        with network "model", else what puts away the stand-ins). Files the agent's own arguments name (a script it
-        runs) are readable."""
+        """(argv to run, Plan or None, the Ending to close() when the agent has ended or None: a HostRelay on Linux
+        with network "model"). Files the agent's own arguments name (a script it runs) are readable."""
         self.check()
         if not self.active:
             return list(argv), None, None
@@ -918,7 +1030,7 @@ class Box:
                                                                      and os.path.isabs(a) and os.path.isfile(a)])
         p = plan(project, tmp, agent_dir, s, exe=exe, path_dirs=path_dirs, protect=self.protect,
                  others=self.others(project), agents_root=agents_root, ports=self.ports)
-        relay = None
+        end = Ending()
         if self.have == "bwrap" and p.network == "model" and p.ports and relay_dir:
             os.makedirs(relay_dir, mode=0o700, exist_ok=True)
             p.relay = os.path.join(relay_dir, hashlib.sha256(tmp.encode()).hexdigest()[:12] + ".sock")
@@ -926,20 +1038,39 @@ class Box:
                 os.unlink(p.relay)
             except OSError:
                 pass
-            relay = HostRelay(p.relay, p.ports[0])
-        if self.have == "bwrap":
-            drop = _stand_ins(p)
-            if relay:
-                relay.drop = drop
-            else:
-                relay = _Cleanup(drop)
-        return wrap(argv, p, self.have, relay_script=os.path.abspath(__file__)), p, relay
+            end = HostRelay(p.relay, p.ports[0])
+        try:
+            from shiel.code import code_watch         # not at the top: the bwrap relay runs this file alone
+            if self.have == "bwrap":
+                end.drop = _stand_ins(p)
+            if self.have == "seatbelt":
+                fd, p.marker = tempfile.mkstemp(prefix="shiel-alive-")
+                os.close(fd)
+                p.marker = os.path.realpath(p.marker)
+            for root in dict.fromkeys([p.project, *p.write]):
+                # of a repository's own folder only a worktree's part has anything that decides what git runs
+                if os.path.isdir(root) and (".git" not in root.split("/") or os.path.isfile(os.path.join(root, "commondir"))):
+                    seen = code_watch.watch(root, _guarded_names(), by_name=self.have == "seatbelt")
+                    run = seen.start([p.tmp, p.agent_dir, p.project, *p.write])
+                    end.runs.append(run)
+                    if root == p.project:
+                        p.found = seen.found()
+                    if self.have == "seatbelt":
+                        run.lives = lambda: _lives_on(p.marker)
+            out = wrap(argv, p, self.have, relay_script=os.path.abspath(__file__))
+            for run in end.runs:
+                run.locks = _locks(out) if self.have == "bwrap" else {}
+        except BaseException:
+            end.close()
+            raise
+        return out, p, end
 
 
 def _make_worktrees_folder(project, agent_dir):
     """<project>/<agent_dir>/worktrees, made before the launch: inside the sandbox the agent's folder can't be
     created (it holds its settings), only what is under worktrees. git ignores the empty folder."""
-    if os.path.lexists(os.path.join(project, ".git")):
+    from shiel.code import code_watch
+    if code_watch.has_repository(project):
         try:
             os.makedirs(os.path.join(project, agent_dir, "worktrees"), exist_ok=True)
         except OSError:
@@ -1062,7 +1193,7 @@ def note(tmp, network="model"):
         "The real home folder, other projects, and Shiel's own data and config folders are hidden: "
         "\"Operation not permitted\" there is the sandbox, not a fault to fix. So is it for git hooks, git "
         "config and agent or editor settings in the project, which are read-only (git init and git clone into "
-        "the project fail).",
+        "the project fail, or what they make is renamed when it could run something outside the sandbox).",
         net,
         "Your own options to bypass a sandbox (such as a dangerouslyDisableSandbox setting or an unsandboxed "
         "retry) do not lift this one. Don't retry with them and don't look for ways around it.",

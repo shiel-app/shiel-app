@@ -8,6 +8,12 @@ pre-releases.
 
 ## [Unreleased]
 
+### Code mode
+
+- Shiel now watches a project while a sandboxed agent works, for things the sandbox can't refuse that git, an editor or another agent would run later outside it: a planted repository or a pointer to one, a hook, a git setting that runs a program, and new agent or editor settings. It checks about every two seconds and once more when the agent stops, renames what it finds to a name with `set-aside` in it, and says so in the session. Nothing is deleted. Something you add yourself while an agent works can be renamed too
+- On a Mac, a sandboxed agent can't move the project folder, or a folder with agent or editor settings in it, out of its place. It could change protected files that way
+- On Linux, `git init` at the top of a project that isn't a repository yet is refused in the sandbox, as on macOS. A new repository deeper in the project works, as long as nothing in it runs a program
+
 ## [0.1.0-beta.3] - 2026-12-22
 
 Several models at once, coding agents with subagents and sessions of their own, Code on folders on your own

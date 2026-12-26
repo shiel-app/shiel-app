@@ -44,6 +44,7 @@ import threading
 import time
 
 import hostos
+from shiel.code import code_watch
 
 # Command-line `-c` settings beat every config file, so these hold even if the agent rewrites the repo's
 # config after unsafe_config() looked at it: no hooks (core.hooksPath is added by _neutral()), no file-system
@@ -95,7 +96,7 @@ def _config_files(path):
     d = os.path.abspath(path)
     while True:
         dot = os.path.join(d, ".git")
-        if os.path.lexists(dot):
+        if code_watch.has_repository(d):
             break
         up = os.path.dirname(d)
         if up == d:
@@ -192,7 +193,7 @@ def _driver_names(path):
     files = list(cfgs)
     files += [os.path.join(os.path.dirname(c), "info", "attributes") for c in cfgs if os.path.basename(c) == "config"]
     top = os.path.abspath(path)
-    while not os.path.lexists(os.path.join(top, ".git")) and os.path.dirname(top) != top:
+    while not code_watch.has_repository(top) and os.path.dirname(top) != top:
         top = os.path.dirname(top)
     files.append(os.path.join(top, ".gitattributes"))
     for f in files:
@@ -262,7 +263,7 @@ def is_git_root(path):
     """True when path is the top folder of a Git work tree (a `.git` folder, or a worktree's `.git` file).
     Cheap: no process is started."""
     try:
-        return os.path.lexists(os.path.join(path, ".git"))
+        return code_watch.has_repository(path)
     except OSError:
         return False
 

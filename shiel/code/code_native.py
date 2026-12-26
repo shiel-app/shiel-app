@@ -3714,6 +3714,8 @@ class NativeAdapter:
                 argv, st.cwd, st.tmp, st.home_dir, self.homes_root,
                 path_dirs=path_dirs, relay_dir=relay_dir,
             )
+            if relay is not None:
+                relay.on_notice(lambda text: self._emit(st, {"type": "notice", "text": text}))
 
         try:
             proc = subprocess.Popen(

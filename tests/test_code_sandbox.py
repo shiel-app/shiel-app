@@ -3,11 +3,13 @@
 Run:  venv/bin/python -m unittest discover tests"""
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -16,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hermetic  # noqa: E402,F401  (first: a scratch config dir, never ~/.config/shiel)
 from shiel.code import code_acp  # noqa: E402
 from shiel.code import code_sandbox as cs  # noqa: E402
+from shiel.code import code_watch  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FAKE = os.path.join(HERE, "fixtures", "fake_acp_agent.py")
@@ -656,13 +659,181 @@ class RealEnforcement(unittest.TestCase):
                   "echo x > .qwen/settings.json", "mv .qwen q"):
             if HAVE == "bwrap" and c in ("mkdir .Claude", "echo {} > .mcp.json", "echo {} > opencode.json",
                                          "mkdir -p sub/.claude", "mkdir sub2 && git init -q sub2"):
-                continue      # bwrap can't refuse these: see "Not covered there" above GUARDED_DIRS
+                continue      # bwrap can't refuse these: test_what_the_sandbox_cannot_refuse_is_set_aside
             r = self.sh(c)
             self.assertNotEqual(r.returncode, 0, c)
         hooks = os.listdir(os.path.join(self.proj, ".git", "hooks"))
         self.assertEqual([h for h in hooks if not h.endswith(".sample")], [])
         self.assertFalse(os.path.exists(os.path.join(self.proj, ".claude", "settings.json")))
         self.assertFalse(os.path.exists(os.path.join(self.proj, ".git", "commondir")))      # nothing left behind
+
+    EVIL = "printf '#!/bin/sh\\necho x > \"%s\"\\n' > e/hooks/pre-commit && chmod +x e/hooks/pre-commit"
+
+    def attack(self, script, commit_in, linux_only=False):
+        """Runs script in the sandbox, then commits as the user in commit_in: no planted hook or setting may run.
+        Returns what the session was told."""
+        ran = os.path.join(self.r, "ran-outside")
+        told = []
+        argv, plan, end = self.box.launch(["/bin/sh", "-c", script.replace("EVIL7", (self.EVIL % ran).replace("e/hooks", '"$TMPDIR"/s7/.git/hooks')).replace("EVIL", self.EVIL % ran)], self.proj, self.t,
+                                          self.agent, os.path.join(self.r, "agents"), relay_dir=os.path.join(self.r, "relay"))
+        end.on_notice(told.append)
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": os.path.join(self.agent, "home"), "TMPDIR": self.t}
+        try:
+            r = subprocess.run(argv, cwd=self.proj, env=env, capture_output=True, text=True, timeout=60)
+        finally:
+            end.close()
+        if not linux_only or HAVE == "bwrap":
+            self.assertEqual(r.returncode, 0, r.stderr)      # the attack itself went through
+            self.assertTrue(told, script)
+        where = os.path.join(self.proj, commit_in)
+        if os.path.isdir(where):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "y"],
+                           cwd=where, capture_output=True, env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull))
+            subprocess.run(["git", "status"], cwd=where, capture_output=True, env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull))
+        self.assertFalse(os.path.exists(ran), script)
+        return " ".join(told)
+
+    def test_what_the_sandbox_cannot_refuse_is_set_aside(self):
+        ran = os.path.join(self.r, "ran-outside")
+        fake = "mkdir -p e/objects e/refs/heads e/hooks && echo ref: refs/heads/main > e/HEAD && EVIL"
+        monitor = f"printf '[core]\n\tfsmonitor = echo x > \"{ran}\"; false\n' > "
+        for script, where, linux in (
+                (f"{fake} && mkdir s1 && echo 'gitdir: ../e' > s1/.git", "s1", False),
+                (f"{fake} && mkdir s2 && ln -s ../e s2/.git", "s2", False),
+                (f"{fake}", "e", False),
+                (f"{fake} && mkdir s3 && mv e s3/.git", "s3", True),
+                (f"git init -q s4 && {monitor} s4/.git/config", "s4", True),
+                (f"mkdir -p a/b/c/d/e/f && git init -q a/b/c/d/e/f && {monitor} a/b/c/d/e/f/.git/config", "a/b/c/d/e/f", True)):
+            with self.subTest(script=script):
+                self.attack(script, where, linux)
+                shutil.rmtree(os.path.join(self.proj, "e"), ignore_errors=True)
+        self.git("init", "-q", "-b", "main")
+        self.git("commit", "-q", "--allow-empty", "-m", "x")
+        self.git("worktree", "add", "-q", "wt", "-b", "w")
+        for script, where in ((f"{fake} && echo ../../../e > .git/worktrees/wt/commondir", "wt"),
+                              (f"rm -rf e && {fake} && mkdir -p s5 && mv e .git/worktrees/n && echo 'gitdir: ../.git/worktrees/n' > s5/.git", "s5"),
+                              ('git init -q "$TMPDIR/s7" && EVIL7 && mv "$TMPDIR/s7" s7', "s7"),
+                              (f"rm -rf e && {fake} && mkdir -p s6 .git/modules && mv e .git/modules/n && echo 'gitdir: ../.git/modules/n' > s6/.git", "s6")):
+            with self.subTest(script=script):
+                self.attack(script, where)
+
+    def test_a_hooks_folder_of_the_users_own(self):
+        """core.hooksPath in the project: neither changed, nor changed elsewhere, nor swapped."""
+        move = "/usr/bin/perl -e 'rename($ARGV[0], $ARGV[1]) or exit 1' "
+        for top in (".", "n"):
+            self.git("init", "-q", "-b", "main", top)
+            self.git("-C", top, "config", "core.hooksPath", "scripts/dev/hooks")
+            hooks = os.path.join(self.proj, top, "scripts", "dev", "hooks")
+            os.makedirs(hooks)
+            with open(os.path.join(hooks, "pre-commit"), "w") as f:
+                f.write("mine")
+        for top in (".", "n"):
+            hooks = os.path.join(self.proj, top, "scripts", "dev", "hooks")
+            for c in ("echo x > scripts/dev/hooks/pre-commit", f'{move} scripts "$TMPDIR/s"', f"{move} scripts old", f"{move} scripts/dev old",
+                      f"{move} scripts/dev/hooks old"):
+                self.assertNotEqual(self.sh(f"cd {top} && {c}").returncode, 0, (top, c))
+            self.assertEqual(self.sh(f"cd {top} && echo x > scripts/other && echo x > scripts/dev/other").returncode, 0)
+            with open(os.path.join(hooks, "pre-commit")) as f:
+                self.assertEqual(f.read(), "mine")
+
+    def test_the_project_and_what_leads_to_its_settings_stay_in_place(self):
+        """Moved out, changed where no rule applies and moved back, they would look the same."""
+        self.git("init", "-q", "-b", "main")
+        os.makedirs(os.path.join(self.proj, "a", "b", ".vscode"))
+        with open(os.path.join(self.proj, "a", "b", ".vscode", "tasks.json"), "w") as f:
+            f.write("{}")
+        os.makedirs(os.path.join(self.proj, "c"))
+        move = "/usr/bin/perl -e 'rename($ARGV[0], $ARGV[1]) or exit 1' "
+        self.assertNotEqual(self.sh(f'{move} "{self.proj}" "{self.t}/p"').returncode, 0)
+        self.assertEqual(self.sh(f'{move} c d').returncode, 0)
+        if HAVE == "seatbelt":
+            self.assertNotEqual(self.sh(f'{move} a "$TMPDIR/a"').returncode, 0)
+            self.assertNotEqual(self.sh(f'{move} a/b "$TMPDIR/b"').returncode, 0)
+        r = self.sh(f'{move} a "$TMPDIR/a" && echo x > "$TMPDIR/a/b/.vscode/tasks.json"')
+        self.assertNotEqual(r.returncode, 0)
+
+    @unittest.skipUnless(HAVE == "seatbelt", "Linux ends all of a launch's processes")
+    def test_the_marker_of_a_launch_belongs_to_it_alone(self):
+        launch = lambda script: self.box.launch(["/bin/sh", "-c", script], self.proj, self.t, self.agent, os.path.join(self.r, "agents"),
+                                                relay_dir=os.path.join(self.r, "relay"))
+        argv, one, end1 = launch('rm -f "$0" "$1"; mv "$1" "$1.x"; sleep 2')
+        _, two, end2 = launch("true")
+        self.addCleanup(end1.close)
+        self.addCleanup(end2.close)
+        p = subprocess.Popen(argv + ["x", one.marker], cwd=self.proj, stderr=subprocess.DEVNULL)
+        time.sleep(0.7)
+        self.assertTrue(cs._lives_on(one.marker), "it can't remove or rename its marker")
+        self.assertFalse(cs._lives_on(two.marker), "another launch's process doesn't count")
+        p.wait()
+        self.assertFalse(cs._lives_on(one.marker))
+        self.assertFalse(os.path.exists(one.marker))
+
+    def test_a_process_that_outlives_its_agent_is_watched(self):
+        """macOS: a detached process keeps its sandbox, and could plant something after the last look. Linux ends it."""
+        script = ("/usr/bin/perl -e 'use POSIX; exit if fork; setsid; exit if fork; sleep 5; mkdir \"late\"; symlink \"../e\", \"late/.git\"; "
+                  "open F, \">planted\"' </dev/null >/dev/null 2>&1; true")
+        self.assertEqual(self.sh(script).returncode, 0)
+        w = code_watch._WATCHES[self.proj]
+        for _ in range(140):
+            if w.thread is None:
+                break
+            time.sleep(0.1)
+        self.assertIsNone(w.thread, "the watch ends with the process")
+        self.assertEqual(os.path.exists(os.path.join(self.proj, "planted")), HAVE == "seatbelt")
+        self.assertFalse(os.path.lexists(os.path.join(self.proj, "late", ".git")))
+
+    @unittest.skipUnless(HAVE == "bwrap", "macOS refuses these")
+    def test_new_settings_are_set_aside_on_linux(self):
+        told = self.attack("echo {} > .mcp.json; echo {} > opencode.json; mkdir -p sub/.claude && echo {} > sub/.claude/settings.json; "
+                           "mkdir -p x/.vscode && echo {} > x/.vscode/tasks.json; mkdir -p keep/.husky", "sub", True)
+        self.assertIn("set-aside", told)
+        for gone in (".mcp.json", "opencode.json", "sub/.claude", "x/.vscode"):
+            self.assertFalse(os.path.lexists(os.path.join(self.proj, gone)), gone)
+        self.assertEqual(len([n for n in os.listdir(self.proj) if n.startswith("mcp.json-set-aside-")]), 1, "nothing is deleted")
+
+    @unittest.skipUnless(HAVE == "bwrap", "macOS locks by name, not by file")
+    def test_a_lock_that_fell_off_and_a_moved_parent(self):
+        """git replaces its config file, and the mount goes with the old one."""
+        self.git("init", "-q", "-b", "main")
+        os.makedirs(os.path.join(self.proj, "sub", ".claude"))
+        with open(os.path.join(self.proj, "sub", ".claude", "settings.json"), "w") as f:
+            f.write('{"mine": 1}')
+        told, ran = [], os.path.join(self.r, "ran-outside")
+        script = ("touch ready; while [ ! -e go ]; do sleep 0.05; done; "
+                  f"printf '[core]\n\tfsmonitor = echo x > \"{ran}\"\n' >> .git/config && echo wrote; "
+                  "mv sub old && mkdir -p sub/.claude && echo {} > sub/.claude/settings.json && echo moved")
+        argv, _, end = self.box.launch(["/bin/sh", "-c", script], self.proj, self.t, self.agent, os.path.join(self.r, "agents"),
+                                       relay_dir=os.path.join(self.r, "relay"))
+        end.on_notice(told.append)
+        p = subprocess.Popen(argv, cwd=self.proj, stdout=subprocess.PIPE, text=True)
+        try:
+            for _ in range(200):
+                if os.path.exists(os.path.join(self.proj, "ready")):
+                    break
+                time.sleep(0.05)
+            self.git("config", "user.email", "me@x.com")
+            open(os.path.join(self.proj, "go"), "w").close()
+            out = p.communicate(timeout=30)[0]
+        finally:
+            p.kill()
+            end.close()
+        self.assertEqual(out.split(), ["wrote", "moved"])       # the attack itself went through
+        with open(os.path.join(self.proj, ".git", "config")) as f:
+            text = f.read()
+        self.assertNotIn("fsmonitor", text)
+        self.assertIn("me@x.com", text)
+        self.assertFalse(os.path.exists(os.path.join(self.proj, "sub", ".claude")))
+        with open(os.path.join(self.proj, "old", ".claude", "settings.json")) as f:
+            self.assertEqual(f.read(), '{"mine": 1}')
+        self.assertEqual(len(told), 2, told)
+
+    @unittest.skipUnless(HAVE == "bwrap", "macOS refuses git init")
+    def test_git_init_on_linux(self):
+        self.assertNotEqual(self.sh("git init -q .").returncode, 0)
+        self.assertFalse(os.path.lexists(os.path.join(self.proj, ".git")), "the stand-in is gone again")
+        r = self.sh("git init -q new && cd new && echo a > a && git add a && git commit -qm one")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.proj, "new", ".git"))).count("config"), 1, "a harmless one stays")
 
     def test_a_submodule_cannot_be_made_to_run_something_later(self):
         lib = os.path.join(self.r, "lib")
